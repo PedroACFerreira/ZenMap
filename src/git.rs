@@ -103,7 +103,7 @@ fn entry_oid_state(
     idx_sec: i64,
     idx_nsec: u32,
 ) -> Option<([u8; 20], u8)> {
-    if e.mtime_sec == 0 || meta.size != e.size as u64 || (meta.mtime_sec as u32) != e.mtime_sec {
+    if e.mtime_sec == 0 || (meta.mtime_sec as u32) != e.mtime_sec {
         return None;
     }
     if e.mtime_nsec != 0 && meta.mtime_nsec != e.mtime_nsec {
@@ -119,6 +119,12 @@ fn entry_oid_state(
         {
             return None;
         }
+    }
+    if e.size == 0 && meta.size != 0 {
+        return (!e.is_sha256).then_some((e.oid, GIT_OID_RACY));
+    }
+    if meta.size != e.size as u64 {
+        return None;
     }
     let eff_nsec = if e.mtime_nsec == 0 { 0 } else { meta.mtime_nsec };
     if is_racy_against_git_index(meta.mtime_sec, eff_nsec, idx_sec, idx_nsec) {
@@ -1822,6 +1828,22 @@ fn porcelain_rel_path(s: &str) -> String {
     }
 }
 
+#[inline]
+fn git_cli_path(p: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(s) = p.to_str() {
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\")
+            && rest.as_bytes().get(1) == Some(&b':')
+        {
+            return PathBuf::from(rest);
+        }
+    }
+    p.to_path_buf()
+}
+
 /// Returns relative `/` paths currently modified vs `HEAD` (or vs `.git/index` stat-cleanliness if
 /// `git` is absent or `.git/config` defines custom filters/includes/promisors), used by `zmap impact --git-diff`.
 pub fn git_dirty_paths(ws: &WorkspaceInfo) -> HashSet<String> {
@@ -1857,14 +1879,16 @@ pub fn git_dirty_paths(ws: &WorkspaceInfo) -> HashSet<String> {
         if !keep_index_env {
             cmd.env_remove("GIT_INDEX_FILE");
         }
+        let (cli_cd, cli_gd, cli_wt) = (git_cli_path(cd), git_cli_path(gd), git_cli_path(&ws.root));
         if let Ok(out) = cmd
-            .env("GIT_COMMON_DIR", cd)
+            .current_dir(&cli_wt)
+            .env("GIT_COMMON_DIR", &cli_cd)
             .env("GIT_NO_LAZY_FETCH", "1")
             .env("GIT_TERMINAL_PROMPT", "0")
             .args(["-c", "core.fsmonitor=", "--no-optional-locks", "--git-dir"])
-            .arg(gd)
+            .arg(&cli_gd)
             .arg("--work-tree")
-            .arg(&ws.root)
+            .arg(&cli_wt)
             .args(["status", "--porcelain=v1", "-z", "-uall", "--ignore-submodules=all"])
             .output()
             && out.status.success()

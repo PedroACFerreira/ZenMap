@@ -611,6 +611,26 @@ pub fn git_blob_sha1(content: &[u8]) -> [u8; 20] {
     out
 }
 
+/// Verifies `content` against a 20-byte Git SHA-1 blob OID, falling back to CRLF->LF normalization
+/// when `content` contains `\r\n` (`core.autocrlf = true` on Windows).
+#[inline]
+pub fn git_blob_matches(content: &[u8], expected: &[u8; 20]) -> bool {
+    if &git_blob_sha1(content) == expected {
+        return true;
+    }
+    if !content.contains(&b'\r') {
+        return false;
+    }
+    let mut lf = Vec::with_capacity(content.len());
+    for (i, &b) in content.iter().enumerate() {
+        if b == b'\r' && content.get(i + 1) == Some(&b'\n') {
+            continue;
+        }
+        lf.push(b);
+    }
+    &git_blob_sha1(&lf) == expected
+}
+
 /// Pure-Rust FIPS 180-4 streaming SHA-256 hex digest (`64` lowercase hex chars).
 pub(crate) fn sha256_hex(mut src: impl std::io::Read) -> std::io::Result<String> {
     const K: [u32; 64] = [

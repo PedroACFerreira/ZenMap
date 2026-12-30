@@ -492,13 +492,8 @@ pub fn build_workspace_index(
                                 let safe_for_zero_read = !is_sha256
                                     || df.meta.mtime_sec < build_start_sec.saturating_sub(2);
                                 if safe_for_zero_read {
-                                    let git_pk = PoolKey::new(
-                                        KEY_GIT_OID,
-                                        df.lang,
-                                        &df.rel_slash,
-                                        df.meta.size as u32,
-                                        oid,
-                                    );
+                                    let git_pk =
+                                        PoolKey::new(KEY_GIT_OID, df.lang, &df.rel_slash, 0, oid);
                                     if let Some(pool) = pool_ref {
                                         if pool.get_unit(&git_pk, df.lang, &df.rel_slash, &mut unit)
                                         {
@@ -569,16 +564,10 @@ pub fn build_workspace_index(
                     if !unchanged_since_walk {
                         clean_oid = None;
                     } else if let Some(roid) = racy_candidate_oid
-                        && crate::auth::git_blob_sha1(&read_buf) == roid
+                        && crate::auth::git_blob_matches(&read_buf, &roid)
                     {
                         clean_oid = Some(roid);
-                        let git_pk = PoolKey::new(
-                            KEY_GIT_OID,
-                            df.lang,
-                            &df.rel_slash,
-                            read_buf.len() as u32,
-                            roid,
-                        );
+                        let git_pk = PoolKey::new(KEY_GIT_OID, df.lang, &df.rel_slash, 0, roid);
                         if let Some(pool) = pool_ref {
                             if pool.get_unit(&git_pk, df.lang, &df.rel_slash, &mut unit) {
                                 batch.pool_hits += 1;
@@ -703,7 +692,7 @@ pub fn build_workspace_index(
                     );
                     let new_pk = if save_to_pool && !torn {
                         let pk = if let Some(oid) = clean_oid {
-                            PoolKey::new(KEY_GIT_OID, df.lang, &df.rel_slash, src_len_u32, oid)
+                            PoolKey::new(KEY_GIT_OID, df.lang, &df.rel_slash, 0, oid)
                         } else {
                             fp_key.unwrap_or_else(|| {
                                 PoolKey::new(

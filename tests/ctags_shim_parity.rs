@@ -242,13 +242,14 @@ fn ctags_etags_readtags_differential_parity_and_loop_safe_fallback() {
         .unwrap();
     assert!(devnull_st.success(), "ctags -f /dev/null must succeed cleanly");
 
+    let umbrella_arg = if cfg!(windows) { r"C:\Users" } else { "/home" };
     let umbrella_out = Command::new(shim_bin_dir.join("ctags"))
         .current_dir(&repo)
         .env("ZMAP_CACHE_DIR", &cache)
-        .args(["-R", "-f", "bad.tags", "/home"])
+        .args(["-R", "-f", "bad.tags", umbrella_arg])
         .output()
         .unwrap();
-    assert!(!umbrella_out.status.success(), "ctags -R /home must refuse umbrella scan");
+    assert!(!umbrella_out.status.success(), "ctags -R {umbrella_arg} must refuse umbrella scan");
 
     // 8. `ctags -e -a` (`etags` append mode) preserves unregenerated file sections
     let et1 = Command::new(shim_bin_dir.join("ctags"))
