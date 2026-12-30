@@ -133,7 +133,7 @@ finish_install() {
   fi
 }
 
-SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
 if [ -x "${SCRIPT_DIR}/zmap" ] && [ "${VERSION}" = "latest" ] && [ -z "${ZMAP_FORCE_DOWNLOAD:-}" ]; then
   if [ "${DRY_RUN}" -eq 1 ]; then
     echo "[dry-run] Would install local ${SCRIPT_DIR}/zmap into ${INSTALL_DIR}/zmap"
