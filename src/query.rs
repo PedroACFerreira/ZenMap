@@ -17,7 +17,7 @@ use crate::{
         SYM_FLAG_REEXPORT, SYM_FLAG_TEST, SymKind,
     },
     simd::{active_tier, build_line_offsets},
-    sys::{MAX_SOURCE_FILE_BYTES, json_escape, sanitize_tty_str},
+    sys::{self, MAX_SOURCE_FILE_BYTES, json_escape_into, sanitize_tty_str},
 };
 
 #[derive(Clone, Debug)]
@@ -57,21 +57,72 @@ fn disp(raw: &str, tty: bool) -> std::borrow::Cow<'_, str> {
     sanitize_tty_str(raw, tty)
 }
 
+#[inline]
+fn push_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    json_escape_into(s, out);
+    out.push('"');
+}
+
+macro_rules! jput_one {
+    ($out:expr, ($s:expr)) => {
+        push_json_str($out, $s)
+    };
+    ($out:expr, [$fmt:literal $(, $arg:expr)*]) => {
+        let _ = write!($out, $fmt $(, $arg)*);
+    };
+    ($out:expr, $lit:literal) => {
+        $out.push_str($lit)
+    };
+}
+
+macro_rules! jput {
+    ($out:expr $(, $part:tt)+) => {{
+        $( jput_one!($out, $part); )+
+    }};
+}
+
+#[inline]
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
+}
+
+/// Checks whether `sig` already contains `scope::` or `scope.` at an identifier boundary
+/// (e.g. `void User::save()` or `User.save = ...`), without falsely matching `fn check(id: &UserId)`.
+fn sig_has_scope_prefix(sig: &str, scope: &str) -> bool {
+    if scope.is_empty() || sig.len() <= scope.len() {
+        return false;
+    }
+    let sb = sig.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = sig[start..].find(scope) {
+        let pos = start + rel;
+        let end = pos + scope.len();
+        let left_ok = pos == 0 || !is_ident_byte(sb[pos - 1]);
+        if left_ok && (sb[end..].starts_with(b"::") || sb[end..].starts_with(b".")) {
+            return true;
+        }
+        start = pos + 1;
+        while start < sig.len() && !sig.is_char_boundary(start) {
+            start += 1;
+        }
+    }
+    false
+}
+
 fn split_qualified_query(q: &str) -> (Option<&str>, &str) {
     if let Some((lhs, rhs)) = q.rsplit_once("::")
         && !lhs.is_empty()
         && !rhs.is_empty()
     {
-        let last_seg = lhs.rsplit("::").next().unwrap_or(lhs);
-        return (Some(last_seg), rhs);
+        return (Some(lhs.rsplit("::").next().unwrap_or(lhs)), rhs);
     }
     if let Some((lhs, rhs)) = q.rsplit_once('.')
         && !lhs.is_empty()
         && !rhs.is_empty()
         && !rhs.contains('/')
     {
-        let last_seg = lhs.rsplit('.').next().unwrap_or(lhs);
-        return (Some(last_seg), rhs);
+        return (Some(lhs.rsplit('.').next().unwrap_or(lhs)), rhs);
     }
     (None, q)
 }
@@ -86,11 +137,11 @@ pub fn run_outline(
 ) -> Result<String, IndexCorruptError> {
     let total_files = idx.trailer.files.count as usize;
     // Fast path: reuse precomputed `FILE_FLAG_DIRTY` bit on `DiskFile` (ZERO RAM & ZERO I/O!)
-    // unless `.git/index` was modified strictly AFTER `idx.trailer.created_unix_sec` (e.g. `git add`/`commit`).
+    // unless `.git/index` was modified at or after `idx.trailer.created_unix_sec` (e.g. `git add`/`commit`).
     let git_idx = if opts.token_budget.is_some()
         && let Some(gd) = &ws.git_dir
-        && crate::sys::stat_nofollow(&gd.join("index"))
-            .is_ok_and(|m| m.mtime_sec > idx.trailer.created_unix_sec)
+        && sys::stat_nofollow(&gd.join("index"))
+            .is_ok_and(|m| m.mtime_sec >= idx.trailer.created_unix_sec)
     {
         crate::git::parse_git_index(gd, ws.common_git_dir.as_deref())
     } else {
@@ -119,8 +170,7 @@ pub fn run_outline(
             if df.sym_count == 0 {
                 return Ok(true);
             }
-            let is_dirty = (df.flags & FILE_FLAG_DIRTY) != 0;
-            let diff_mult: u64 = if is_dirty { 300 } else { 100 };
+            let diff_mult: u64 = if (df.flags & FILE_FLAG_DIRTY) != 0 { 300 } else { 100 };
             let test_div: u64 = if (df.flags & FILE_FLAG_TEST) != 0 { 4 } else { 1 };
             let file_upper = ((df.pagerank_milli as u64).max(50) * diff_mult) / test_div;
             eligible_files.push((fid, df, "", file_upper));
@@ -145,8 +195,7 @@ pub fn run_outline(
             } else {
                 rel.strip_prefix(scope_norm).unwrap_or(rel).trim_start_matches('/')
             };
-            let slash_cnt = sub.bytes().filter(|&b| b == b'/').count();
-            if slash_cnt >= md {
+            if sub.bytes().filter(|&b| b == b'/').count() >= md {
                 return Ok(true);
             }
         }
@@ -169,26 +218,22 @@ pub fn run_outline(
     };
 
     if scope_norm.is_empty() {
-        let all_files = idx.all_files()?;
-        for (fid, &df) in all_files.iter().enumerate() {
+        for (fid, &df) in idx.all_files()?.iter().enumerate() {
             let _ = push_if_eligible(fid as u32, df)?;
         }
     } else {
-        let mut lo = 0usize;
-        let mut hi = total_files;
+        let (mut lo, mut hi) = (0usize, total_files);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let df_mid = idx.file(mid as u32)?;
-            let rel = idx.str_span(df_mid.path)?;
-            if rel < scope_norm {
+            if idx.str_span(df_mid.path)? < scope_norm {
                 lo = mid + 1;
             } else {
                 hi = mid;
             }
         }
         for fid in lo..total_files {
-            let df = idx.file(fid as u32)?;
-            if !push_if_eligible(fid as u32, df)? {
+            if !push_if_eligible(fid as u32, idx.file(fid as u32)?)? {
                 break;
             }
         }
@@ -198,7 +243,9 @@ pub fn run_outline(
         && eligible_files.len() > 1_024
     {
         let keep_files = (budget / 2).clamp(384, 2_048).min(eligible_files.len());
-        eligible_files.select_nth_unstable_by(keep_files - 1, |a, b| b.3.cmp(&a.3));
+        eligible_files.select_nth_unstable_by(keep_files - 1, |a, b| {
+            b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0))
+        });
         eligible_files.truncate(keep_files);
     }
 
@@ -210,15 +257,13 @@ pub fn run_outline(
 
     let mut cands: Vec<CandSym<'_>> = Vec::new();
     for &(fid, ref df, rel, file_upper) in &eligible_files {
-        let syms = idx.file_syms(df)?;
-        for &s in syms {
+        for &s in idx.file_syms(df)? {
             if opts.exported_only && (s.flags & SYM_FLAG_EXPORTED) == 0 {
                 continue;
             }
             // Read inline `Span32.len` directly from `DiskSym` without faulting `arena` pages
             // for thousands of symbols that `--budget` will discard!
-            let sig_len = s.sig.len as usize;
-            let doc_len = s.doc.len as usize;
+            let (sig_len, doc_len) = (s.sig.len as usize, s.doc.len as usize);
             let line_bytes = if opts.json {
                 sig_len + doc_len + (s.name.len as usize) + 72
             } else {
@@ -227,7 +272,6 @@ pub fn run_outline(
             let est_toks = (line_bytes * 2).div_ceil(7).max(4);
             let exp_mult: u64 = if (s.flags & SYM_FLAG_EXPORTED) != 0 { 150 } else { 85 };
             let prio = (file_upper * (s.rank_score as u64).max(10) * exp_mult) / 10_000;
-
             cands.push(CandSym { fid, rel_path: rel, sym: s, priority: prio, est_toks });
         }
     }
@@ -246,16 +290,13 @@ pub fn run_outline(
         for c in cands {
             let file_hdr_toks = if seen_files.contains(&c.fid) {
                 0
-            } else if opts.json {
-                estimate_tokens(c.rel_path) + 12
             } else {
-                estimate_tokens(c.rel_path) + 2
+                estimate_tokens(c.rel_path) + if opts.json { 12 } else { 2 }
             };
-            if used_toks + file_hdr_toks + c.est_toks > budget && !kept.is_empty() {
-                continue;
-            }
-            if used_toks + file_hdr_toks + c.est_toks > budget && kept.is_empty() {
-                // Always emit at least top symbol if budget > 0
+            if used_toks + file_hdr_toks + c.est_toks > budget {
+                if !kept.is_empty() {
+                    continue;
+                }
                 if budget == 0 {
                     break;
                 }
@@ -277,26 +318,25 @@ pub fn run_outline(
         let mut out = String::with_capacity(cands.len() * 128 + 64);
         out.push_str("{\"files\":[");
         let mut cur_fid = u32::MAX;
-        let mut first_file = true;
-        let mut first_sym = true;
+        let (mut first_file, mut first_sym) = (true, true);
         for c in &cands {
             if c.fid != cur_fid {
                 if !first_file {
-                    out.push_str("]}");
-                }
-                if !first_file {
-                    out.push(',');
+                    out.push_str("]},");
                 }
                 first_file = false;
                 cur_fid = c.fid;
                 first_sym = true;
                 let df = idx.file(c.fid)?;
-                let _ = write!(
-                    out,
-                    "{{\"path\":\"{}\",\"lang\":\"{}\",\"pagerank\":{},\"symbols\":[",
-                    json_escape(c.rel_path),
-                    df.lang_enum().as_str(),
-                    df.pagerank_milli
+                jput!(
+                    &mut out,
+                    "{\"path\":",
+                    (c.rel_path),
+                    [
+                        ",\"lang\":\"{}\",\"pagerank\":{},\"symbols\":[",
+                        df.lang_enum().label(),
+                        df.pagerank_milli
+                    ]
                 );
             }
             if !first_sym {
@@ -304,29 +344,30 @@ pub fn run_outline(
             }
             first_sym = false;
             let s = &c.sym;
-            let name = idx.str_span(s.name)?;
-            let scope = idx.str_span(s.scope)?;
-            let sig = idx.str_span(s.sig)?;
-            let doc = idx.str_span(s.doc)?;
-            let route = idx.str_span(s.route)?;
-            let _ = write!(
-                out,
-                "{{\"name\":\"{}\",\"kind\":\"{}\",\"line\":{},\"end_line\":{},\"exported\":{}",
-                json_escape(name),
-                s.sym_kind().label(),
-                s.decl_line,
-                s.end_line,
-                (s.flags & SYM_FLAG_EXPORTED) != 0
+            let (name, scope) = (idx.str_span(s.name)?, idx.str_span(s.scope)?);
+            let (sig, doc, route) =
+                (idx.str_span(s.sig)?, idx.str_span(s.doc)?, idx.str_span(s.route)?);
+            jput!(
+                &mut out,
+                "{\"name\":",
+                (name),
+                [
+                    ",\"kind\":\"{}\",\"line\":{},\"end_line\":{},\"exported\":{}",
+                    s.sym_kind().label(),
+                    s.decl_line,
+                    s.end_line,
+                    (s.flags & SYM_FLAG_EXPORTED) != 0
+                ]
             );
             if !scope.is_empty() {
-                let _ = write!(out, ",\"scope\":\"{}\"", json_escape(scope));
+                jput!(&mut out, ",\"scope\":", (scope));
             }
             if !route.is_empty() {
-                let _ = write!(out, ",\"route\":\"{}\"", json_escape(route));
+                jput!(&mut out, ",\"route\":", (route));
             }
-            let _ = write!(out, ",\"sig\":\"{}\"", json_escape(sig));
+            jput!(&mut out, ",\"sig\":", (sig));
             if !doc.is_empty() {
-                let _ = write!(out, ",\"doc\":\"{}\"", json_escape(doc));
+                jput!(&mut out, ",\"doc\":", (doc));
             }
             out.push('}');
         }
@@ -348,16 +389,14 @@ pub fn run_outline(
             let _ = writeln!(out, "{}:", disp(c.rel_path, tty));
         }
         let s = &c.sym;
-        let scope = idx.str_span(s.scope)?;
-        let sig = idx.str_span(s.sig)?;
-        let route = idx.str_span(s.route)?;
-        let doc = idx.str_span(s.doc)?;
+        let (scope, sig) = (idx.str_span(s.scope)?, idx.str_span(s.sig)?);
+        let (route, doc) = (idx.str_span(s.route)?, idx.str_span(s.doc)?);
         let indent = if scope.is_empty() { "  " } else { "    " };
         let _ = write!(out, "{indent}{:>4}: ", s.decl_line);
         if !route.is_empty() {
             let _ = write!(out, "[{}] ", disp(route, tty));
         }
-        if !scope.is_empty() && !sig.contains(scope) {
+        if !scope.is_empty() && !sig_has_scope_prefix(sig, scope) {
             let _ = write!(out, "{}.", disp(scope, tty));
         }
         let _ = write!(out, "{}", disp(sig, tty));
@@ -444,10 +483,10 @@ pub fn run_def(
 ) -> Result<(String, bool), IndexCorruptError> {
     let defs = find_ranked_defs(idx, symbol)?;
     if defs.is_empty() {
-        if json {
-            return Ok(("{\"definitions\":[]}\n".to_string(), false));
-        }
-        return Ok((String::new(), false));
+        return Ok((
+            if json { "{\"definitions\":[]}\n".to_string() } else { String::new() },
+            false,
+        ));
     }
 
     if json {
@@ -457,30 +496,34 @@ pub fn run_def(
             if i > 0 {
                 out.push(',');
             }
-            let path = idx.str_span(d.file.path)?;
-            let name = idx.str_span(d.sym.name)?;
-            let scope = idx.str_span(d.sym.scope)?;
-            let sig = idx.str_span(d.sym.sig)?;
-            let doc = idx.str_span(d.sym.doc)?;
-            let _ = write!(
-                out,
-                "{{\"path\":\"{}\",\"line\":{},\"end_line\":{},\"kind\":\"{}\",\"name\":\"{}\",\"exported\":{},\"test\":{},\"reexport\":{},\"prototype\":{}",
-                json_escape(path),
-                d.sym.decl_line,
-                d.sym.end_line,
-                d.sym.sym_kind().label(),
-                json_escape(name),
-                (d.sym.flags & SYM_FLAG_EXPORTED) != 0,
-                (d.sym.flags & SYM_FLAG_TEST) != 0,
-                (d.sym.flags & SYM_FLAG_REEXPORT) != 0,
-                (d.sym.flags & SYM_FLAG_PROTOTYPE) != 0,
+            let (path, name) = (idx.str_span(d.file.path)?, idx.str_span(d.sym.name)?);
+            let (scope, sig, doc) =
+                (idx.str_span(d.sym.scope)?, idx.str_span(d.sym.sig)?, idx.str_span(d.sym.doc)?);
+            jput!(
+                &mut out,
+                "{\"path\":",
+                (path),
+                [
+                    ",\"line\":{},\"end_line\":{},\"kind\":\"{}\",\"name\":",
+                    d.sym.decl_line,
+                    d.sym.end_line,
+                    d.sym.sym_kind().label()
+                ],
+                (name),
+                [
+                    ",\"exported\":{},\"test\":{},\"reexport\":{},\"prototype\":{}",
+                    (d.sym.flags & SYM_FLAG_EXPORTED) != 0,
+                    (d.sym.flags & SYM_FLAG_TEST) != 0,
+                    (d.sym.flags & SYM_FLAG_REEXPORT) != 0,
+                    (d.sym.flags & SYM_FLAG_PROTOTYPE) != 0
+                ]
             );
             if !scope.is_empty() {
-                let _ = write!(out, ",\"scope\":\"{}\"", json_escape(scope));
+                jput!(&mut out, ",\"scope\":", (scope));
             }
-            let _ = write!(out, ",\"sig\":\"{}\"", json_escape(sig));
+            jput!(&mut out, ",\"sig\":", (sig));
             if !doc.is_empty() {
-                let _ = write!(out, ",\"doc\":\"{}\"", json_escape(doc));
+                jput!(&mut out, ",\"doc\":", (doc));
             }
             out.push('}');
         }
@@ -490,10 +533,8 @@ pub fn run_def(
 
     let mut out = String::with_capacity(defs.len() * 96);
     for d in &defs {
-        let path = idx.str_span(d.file.path)?;
-        let scope = idx.str_span(d.sym.scope)?;
-        let sig = idx.str_span(d.sym.sig)?;
-        let doc = idx.str_span(d.sym.doc)?;
+        let (path, scope) = (idx.str_span(d.file.path)?, idx.str_span(d.sym.scope)?);
+        let (sig, doc) = (idx.str_span(d.sym.sig)?, idx.str_span(d.sym.doc)?);
         let mut tag_str = String::new();
         if (d.sym.flags & SYM_FLAG_REEXPORT) != 0 {
             tag_str.push_str(" [re-export]");
@@ -503,7 +544,7 @@ pub fn run_def(
         if (d.sym.flags & SYM_FLAG_TEST) != 0 {
             tag_str.push_str(" [test]");
         }
-        let qual_pfx = if !scope.is_empty() && !sig.contains(scope) {
+        let qual_pfx = if !scope.is_empty() && !sig_has_scope_prefix(sig, scope) {
             format!("{}.", disp(scope, tty))
         } else {
             String::new()
@@ -572,8 +613,7 @@ pub fn run_refs(
         idx.lookup_syms_by_name(base_name, &mut sids)?;
         let mut scs = Vec::with_capacity(sids.len());
         for sid in sids {
-            let ds = idx.sym(sid)?;
-            let sc = idx.str_span(ds.scope)?;
+            let sc = idx.str_span(idx.sym(sid)?.scope)?;
             if !sc.is_empty() && !scs.iter().any(|x| x == sc) {
                 scs.push(sc.to_string());
             }
@@ -591,10 +631,8 @@ pub fn run_refs(
         kind: RefKind,
     }
 
-    let mut impls: Vec<RefRow<'_>> = Vec::new();
-    let mut reexports: Vec<RefRow<'_>> = Vec::new();
-    let mut callers_prod: Vec<RefRow<'_>> = Vec::new();
-    let mut callers_test: Vec<RefRow<'_>> = Vec::new();
+    let (mut impls, mut reexports) = (Vec::new(), Vec::new());
+    let (mut callers_prod, mut callers_test) = (Vec::new(), Vec::new());
 
     for rid in ref_ids {
         let r = idx.rref(rid)?;
@@ -609,8 +647,7 @@ pub fn run_refs(
         {
             continue;
         }
-        let f = idx.file(r.file_id)?;
-        let path = idx.str_span(f.path)?;
+        let path = idx.str_span(idx.file(r.file_id)?.path)?;
         let enclosing = if r.enclosing_sym != u32::MAX {
             idx.str_span(idx.sym(r.enclosing_sym)?.name)?
         } else {
@@ -644,23 +681,41 @@ pub fn run_refs(
             && (!callers_prod.is_empty() || (!opts.no_tests && !callers_test.is_empty())));
 
     if opts.json {
+        let write_callers_json = |out: &mut String, rows: &[RefRow<'_>]| {
+            for (i, r) in rows.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                jput!(
+                    out,
+                    "{\"path\":",
+                    (r.path),
+                    [",\"line\":{},\"enclosing\":", r.line],
+                    (r.enclosing),
+                    "}"
+                );
+            }
+        };
+
         let mut out = String::with_capacity(512);
-        out.push('{');
-        out.push_str("\"definitions\":[");
+        out.push_str("{\"definitions\":[");
         if show_defs {
             for (i, d) in visible_defs.iter().enumerate() {
                 if i > 0 {
                     out.push(',');
                 }
-                let path = idx.str_span(d.file.path)?;
-                let sig = idx.str_span(d.sym.sig)?;
-                let _ = write!(
-                    out,
-                    "{{\"path\":\"{}\",\"line\":{},\"kind\":\"{}\",\"sig\":\"{}\"}}",
-                    json_escape(path),
-                    d.sym.decl_line,
-                    d.sym.sym_kind().label(),
-                    json_escape(sig)
+                let (path, sig) = (idx.str_span(d.file.path)?, idx.str_span(d.sym.sig)?);
+                jput!(
+                    &mut out,
+                    "{\"path\":",
+                    (path),
+                    [
+                        ",\"line\":{},\"kind\":\"{}\",\"sig\":",
+                        d.sym.decl_line,
+                        d.sym.sym_kind().label()
+                    ],
+                    (sig),
+                    "}"
                 );
             }
         }
@@ -670,7 +725,7 @@ pub fn run_refs(
                 if i > 0 {
                     out.push(',');
                 }
-                let _ = write!(out, "{{\"path\":\"{}\",\"line\":{}}}", json_escape(r.path), r.line);
+                jput!(&mut out, "{\"path\":", (r.path), [",\"line\":{}}}", r.line]);
             }
         }
         out.push_str("],\"implementations\":[");
@@ -679,56 +734,48 @@ pub fn run_refs(
                 if i > 0 {
                     out.push(',');
                 }
-                let _ = write!(
-                    out,
-                    "{{\"path\":\"{}\",\"line\":{},\"kind\":\"{}\",\"type\":\"{}\"}}",
-                    json_escape(r.path),
-                    r.line,
-                    r.kind.label(),
-                    json_escape(r.qualifier)
+                jput!(
+                    &mut out,
+                    "{\"path\":",
+                    (r.path),
+                    [",\"line\":{},\"kind\":\"{}\",\"type\":", r.line, r.kind.label()],
+                    (r.qualifier),
+                    "}"
                 );
             }
         }
         out.push_str("],\"callers_prod\":[");
         if show_callers {
-            for (i, r) in callers_prod.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                let _ = write!(
-                    out,
-                    "{{\"path\":\"{}\",\"line\":{},\"enclosing\":\"{}\"}}",
-                    json_escape(r.path),
-                    r.line,
-                    json_escape(r.enclosing)
-                );
-            }
+            write_callers_json(&mut out, &callers_prod);
         }
         out.push_str("],\"callers_tests\":[");
         if show_callers && !opts.no_tests {
-            for (i, r) in callers_test.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                let _ = write!(
-                    out,
-                    "{{\"path\":\"{}\",\"line\":{},\"enclosing\":\"{}\"}}",
-                    json_escape(r.path),
-                    r.line,
-                    json_escape(r.enclosing)
-                );
-            }
+            write_callers_json(&mut out, &callers_test);
         }
         out.push_str("]}\n");
         return Ok((out, found_any));
     }
 
+    let write_callers_text = |out: &mut String, label: &str, rows: &[RefRow<'_>]| {
+        if !rows.is_empty() {
+            let _ = writeln!(out, "Callers ({label}, {}):", rows.len());
+            for r in rows {
+                let _ = writeln!(
+                    out,
+                    "  {}:{}\tin {}",
+                    disp(r.path, tty),
+                    r.line,
+                    disp(r.enclosing, tty)
+                );
+            }
+        }
+    };
+
     let mut out = String::with_capacity(512);
     if show_defs && !visible_defs.is_empty() {
         out.push_str("Definitions:\n");
         for d in &visible_defs {
-            let path = idx.str_span(d.file.path)?;
-            let sig = idx.str_span(d.sym.sig)?;
+            let (path, sig) = (idx.str_span(d.file.path)?, idx.str_span(d.sym.sig)?);
             let _ = writeln!(
                 out,
                 "  {}:{}\t[{}]\t{}",
@@ -758,18 +805,10 @@ pub fn run_refs(
             let _ = writeln!(out, "  {}:{}", disp(r.path, tty), r.line);
         }
     }
-    if show_callers && !callers_prod.is_empty() {
-        let _ = writeln!(out, "Callers (prod, {}):", callers_prod.len());
-        for r in &callers_prod {
-            let _ =
-                writeln!(out, "  {}:{}\tin {}", disp(r.path, tty), r.line, disp(r.enclosing, tty));
-        }
-    }
-    if show_callers && !opts.no_tests && !callers_test.is_empty() {
-        let _ = writeln!(out, "Callers (tests, {}):", callers_test.len());
-        for r in &callers_test {
-            let _ =
-                writeln!(out, "  {}:{}\tin {}", disp(r.path, tty), r.line, disp(r.enclosing, tty));
+    if show_callers {
+        write_callers_text(&mut out, "prod", &callers_prod);
+        if !opts.no_tests {
+            write_callers_text(&mut out, "tests", &callers_test);
         }
     }
     Ok((out, found_any))
@@ -805,31 +844,77 @@ fn normalize_user_rel_path(
     }
     let root_rel = raw.trim_start_matches("./").replace('\\', "/");
     let wd_rel = work_dir.and_then(|wd| {
-        let joined = wd.join(raw);
-        if let Ok(canon) = std::fs::canonicalize(&joined)
+        if let Ok(canon) = std::fs::canonicalize(wd.join(raw))
             && let Ok(rel) = canon.strip_prefix(ws_root)
         {
             return Some(rel.to_string_lossy().replace('\\', "/"));
         }
         let canon_wd = std::fs::canonicalize(wd).ok()?;
-        let sub = canon_wd.strip_prefix(ws_root).ok()?;
-        let sub_s = sub.to_string_lossy().replace('\\', "/");
-        if sub_s.is_empty() {
-            None
-        } else {
-            Some(format!("{}/{}", sub_s.trim_matches('/'), root_rel))
-        }
+        let sub_s = canon_wd.strip_prefix(ws_root).ok()?.to_string_lossy().replace('\\', "/");
+        (!sub_s.is_empty()).then(|| format!("{}/{}", sub_s.trim_matches('/'), root_rel))
     });
     (root_rel, wd_rel)
 }
 
 fn wd_prefix_slash(ws_root: &Path, work_dir: Option<&Path>) -> Option<String> {
-    let wd = work_dir?;
-    let canon = std::fs::canonicalize(wd).ok()?;
-    let sub = canon.strip_prefix(ws_root).ok()?;
-    let s = sub.to_string_lossy().replace('\\', "/");
+    let canon = std::fs::canonicalize(work_dir?).ok()?;
+    let s = canon.strip_prefix(ws_root).ok()?.to_string_lossy().replace('\\', "/");
     let trimmed = s.trim_matches('/');
     (!trimmed.is_empty()).then(|| format!("{trimmed}/"))
+}
+
+fn looks_like_file_path(s: &str) -> bool {
+    s.contains('/') || s.contains('\\') || crate::model::Lang::from_path(Path::new(s)).is_some()
+}
+
+fn resolve_query_file_ids(
+    ws_root: &Path,
+    idx: &MappedIndex,
+    work_dir: Option<&Path>,
+    raw: &str,
+) -> Result<Vec<u32>, IndexCorruptError> {
+    let (norm, wd_cand) = normalize_user_rel_path(ws_root, work_dir, raw);
+    if let Some(ref wdc) = wd_cand
+        && let Some(fid) = idx.find_exact_file_id(wdc)?
+    {
+        return Ok(vec![fid]);
+    }
+    if let Some(fid) = idx.find_exact_file_id(&norm)? {
+        return Ok(vec![fid]);
+    }
+    if !looks_like_file_path(raw) {
+        return Ok(Vec::new());
+    }
+    let wd_pfx = wd_prefix_slash(ws_root, work_dir);
+    let (mut matched, mut fallback) = (Vec::new(), Vec::new());
+    for (fid, df) in idx.all_files()?.iter().enumerate() {
+        let rel = idx.str_span(df.path)?;
+        if rel_has_path_suffix(rel, &norm) {
+            if wd_pfx.as_deref().is_some_and(|pfx| rel.starts_with(pfx)) {
+                matched.push(fid as u32);
+            } else {
+                fallback.push(fid as u32);
+            }
+        }
+    }
+    Ok(if matched.is_empty() { fallback } else { matched })
+}
+
+fn seed_exported_syms_of_file(
+    idx: &MappedIndex,
+    fid: u32,
+    seed_files: &mut Vec<u32>,
+    seed_sym_names: &mut Vec<String>,
+) -> Result<(), IndexCorruptError> {
+    seed_files.push(fid);
+    let df = idx.file(fid)?;
+    for s in idx.file_syms(&df)? {
+        if (s.flags & SYM_FLAG_EXPORTED) != 0 {
+            let (sc, nm) = (idx.str_span(s.scope)?, idx.str_span(s.name)?);
+            seed_sym_names.push(if sc.is_empty() { nm.to_string() } else { format!("{sc}::{nm}") });
+        }
+    }
+    Ok(())
 }
 
 pub fn run_impact(
@@ -852,68 +937,18 @@ pub fn run_impact_in_dir(
     let mut seed_sym_names: Vec<String> = Vec::new();
 
     if opts.git_diff {
-        let dirty = git_dirty_paths(ws);
-        for drel in &dirty {
+        for drel in &git_dirty_paths(ws) {
             if let Some(fid) = idx.find_exact_file_id(drel)? {
-                seed_files.push(fid);
-                let df = idx.file(fid)?;
-                for s in idx.file_syms(&df)? {
-                    if (s.flags & SYM_FLAG_EXPORTED) != 0 {
-                        let sc = idx.str_span(s.scope)?;
-                        let nm = idx.str_span(s.name)?;
-                        if sc.is_empty() {
-                            seed_sym_names.push(nm.to_string());
-                        } else {
-                            seed_sym_names.push(format!("{sc}::{nm}"));
-                        }
-                    }
-                }
+                seed_exported_syms_of_file(idx, fid, &mut seed_files, &mut seed_sym_names)?;
             }
         }
     }
 
     if let Some(tgt) = &opts.target {
-        let (norm, wd_cand) = normalize_user_rel_path(&ws.root, work_dir, tgt);
-        let mut matched_fids: Vec<u32> = Vec::new();
-        if let Some(ref wdc) = wd_cand
-            && let Some(fid) = idx.find_exact_file_id(wdc)?
-        {
-            matched_fids.push(fid);
-        } else if let Some(fid) = idx.find_exact_file_id(&norm)? {
-            matched_fids.push(fid);
-        } else if looks_like_file_path(tgt) {
-            let wd_pfx = wd_prefix_slash(&ws.root, work_dir);
-            let all_files = idx.all_files()?;
-            let mut fallback_fids: Vec<u32> = Vec::new();
-            for (fid, df) in all_files.iter().enumerate() {
-                let rel = idx.str_span(df.path)?;
-                if rel_has_path_suffix(rel, &norm) {
-                    if wd_pfx.as_deref().is_some_and(|pfx| rel.starts_with(pfx)) {
-                        matched_fids.push(fid as u32);
-                    } else {
-                        fallback_fids.push(fid as u32);
-                    }
-                }
-            }
-            if matched_fids.is_empty() {
-                matched_fids = fallback_fids;
-            }
-        }
+        let matched_fids = resolve_query_file_ids(&ws.root, idx, work_dir, tgt)?;
         if !matched_fids.is_empty() {
             for fid in matched_fids {
-                seed_files.push(fid);
-                let df = idx.file(fid)?;
-                for s in idx.file_syms(&df)? {
-                    if (s.flags & SYM_FLAG_EXPORTED) != 0 {
-                        let sc = idx.str_span(s.scope)?;
-                        let nm = idx.str_span(s.name)?;
-                        if sc.is_empty() {
-                            seed_sym_names.push(nm.to_string());
-                        } else {
-                            seed_sym_names.push(format!("{sc}::{nm}"));
-                        }
-                    }
-                }
+                seed_exported_syms_of_file(idx, fid, &mut seed_files, &mut seed_sym_names)?;
             }
         } else {
             let defs = find_ranked_defs(idx, tgt)?;
@@ -944,22 +979,17 @@ pub fn run_impact_in_dir(
     seed_sym_names.dedup();
 
     if seed_files.is_empty() && seed_sym_names.is_empty() {
+        const EMPTY_JSON: &str =
+            "{\"impacted_callers\":[],\"impacted_files\":[],\"reexports\":[],\"tests\":[]}\n";
         if opts.git_diff && opts.target.is_none() {
-            let clean_out = if opts.json {
-                "{\"impacted_callers\":[],\"impacted_files\":[],\"reexports\":[],\"tests\":[]}\n"
-                    .to_string()
+            let out = if opts.json {
+                EMPTY_JSON.to_string()
             } else {
                 "No uncommitted git changes found.\n".to_string()
             };
-            return Ok((clean_out, true));
+            return Ok((out, true));
         }
-        let empty = if opts.json {
-            "{\"impacted_callers\":[],\"impacted_files\":[],\"reexports\":[],\"tests\":[]}\n"
-                .to_string()
-        } else {
-            String::new()
-        };
-        return Ok((empty, false));
+        return Ok((if opts.json { EMPTY_JSON.to_string() } else { String::new() }, false));
     }
 
     // 1. Transitive caller BFS up to `opts.max_depth` (scope-aware so `Foo::new` never fans into `Bar::new`!)
@@ -990,12 +1020,11 @@ pub fn run_impact_in_dir(
             let mut scs: Vec<String> = Vec::with_capacity(def_ids.len());
             for &dsid in &def_ids {
                 let ds = idx.sym(dsid)?;
-                if (ds.flags & SYM_FLAG_PROTOTYPE) != 0 {
-                    continue;
-                }
-                let dsc = idx.str_span(ds.scope)?;
-                if !scs.iter().any(|x| x == dsc) {
-                    scs.push(dsc.to_string());
+                if (ds.flags & SYM_FLAG_PROTOTYPE) == 0 {
+                    let dsc = idx.str_span(ds.scope)?;
+                    if !scs.iter().any(|x| x == dsc) {
+                        scs.push(dsc.to_string());
+                    }
                 }
             }
             sym_lookup_cache.insert(sym_name.clone(), (rids, scs));
@@ -1034,11 +1063,8 @@ pub fn run_impact_in_dir(
                 }
                 if r_qual.is_empty() && is_ambiguous_method {
                     // Check if call is inside the same type's impl block; otherwise skip ambiguous bare call
-                    let same_scope = if r.enclosing_sym != u32::MAX {
-                        idx.str_span(idx.sym(r.enclosing_sym)?.scope)? == req_scope
-                    } else {
-                        false
-                    };
+                    let same_scope = r.enclosing_sym != u32::MAX
+                        && idx.str_span(idx.sym(r.enclosing_sym)?.scope)? == req_scope;
                     if !same_scope {
                         continue;
                     }
@@ -1080,11 +1106,7 @@ pub fn run_impact_in_dir(
         fq.push_back((sf, 0));
     }
     for &(rfid, re_d) in &reexport_files {
-        let should_seed = match file_depth.get(&rfid) {
-            None => true,
-            Some(&prev_d) => re_d < prev_d,
-        };
-        if should_seed {
+        if file_depth.get(&rfid).is_none_or(|&prev_d| re_d < prev_d) {
             file_depth.insert(rfid, re_d);
             if re_d < opts.max_depth {
                 fq.push_back((rfid, re_d));
@@ -1092,10 +1114,7 @@ pub fn run_impact_in_dir(
         }
     }
     while let Some((fid, d)) = fq.pop_front() {
-        if d >= opts.max_depth {
-            continue;
-        }
-        if file_depth.get(&fid).is_some_and(|&cur_d| d > cur_d) {
+        if d >= opts.max_depth || file_depth.get(&fid).is_some_and(|&cur_d| d > cur_d) {
             continue;
         }
         let next_d = d + 1;
@@ -1157,11 +1176,13 @@ pub fn run_impact_in_dir(
                 out.push(',');
             }
             first = false;
-            let _ = write!(
-                out,
-                "{{\"hop\":{hop},\"path\":\"{}\",\"line\":{ln},\"symbol\":\"{}\"}}",
-                json_escape(p),
-                json_escape(fn_n)
+            jput!(
+                &mut out,
+                ["{{\"hop\":{hop},\"path\":"],
+                (p),
+                [",\"line\":{ln},\"symbol\":"],
+                (fn_n),
+                "}"
             );
         }
         out.push_str("],\"impacted_files\":[");
@@ -1169,26 +1190,21 @@ pub fn run_impact_in_dir(
             if i > 0 {
                 out.push(',');
             }
-            let _ = write!(out, "{{\"hop\":{hop},\"path\":\"{}\"}}", json_escape(p));
+            jput!(&mut out, ["{{\"hop\":{hop},\"path\":"], (p), "}");
         }
         out.push_str("],\"reexports\":[");
         for (i, (p, ln, sym)) in reexport_hits.iter().enumerate() {
             if i > 0 {
                 out.push(',');
             }
-            let _ = write!(
-                out,
-                "{{\"path\":\"{}\",\"line\":{ln},\"symbol\":\"{}\"}}",
-                json_escape(p),
-                json_escape(sym)
-            );
+            jput!(&mut out, "{\"path\":", (p), [",\"line\":{ln},\"symbol\":"], (sym), "}");
         }
         out.push_str("],\"tests\":[");
         for (i, tp) in sorted_tests.iter().enumerate() {
             if i > 0 {
                 out.push(',');
             }
-            let _ = write!(out, "\"{}\"", json_escape(tp));
+            push_json_str(&mut out, tp);
         }
         out.push_str("]}\n");
         return Ok((out, true));
@@ -1241,18 +1257,10 @@ pub fn parse_slice_spec(spec: &str) -> Option<(&str, &str)> {
     } else {
         0
     };
-    let rel_colon = spec[start..].find(':')?;
-    let colon_pos = start + rel_colon;
+    let colon_pos = start + spec[start..].find(':')?;
     let file_part = &spec[..colon_pos];
     let sel = spec[colon_pos + 1..].trim_start_matches(':');
-    if file_part.is_empty() || sel.is_empty() {
-        return None;
-    }
-    Some((file_part, sel))
-}
-
-fn looks_like_file_path(s: &str) -> bool {
-    s.contains('/') || s.contains('\\') || crate::model::Lang::from_path(Path::new(s)).is_some()
+    (!file_part.is_empty() && !sel.is_empty()).then_some((file_part, sel))
 }
 
 fn slice_miss(json: bool) -> (String, bool) {
@@ -1282,34 +1290,11 @@ pub fn run_slice_in_dir(
     // that is NOT in the workspace index, fail closed (`exit 1`) instead of slicing another file!
     let mut file_and_sel: Option<(u32, &str)> = None;
     if let Some((raw_file, selector)) = parse_slice_spec(spec) {
-        let (norm_q, wd_cand) = normalize_user_rel_path(&ws.root, work_dir, raw_file);
-        if let Some(ref wdc) = wd_cand
-            && let Some(fid) = idx.find_exact_file_id(wdc)?
-        {
-            file_and_sel = Some((fid, selector));
-        } else if let Some(fid) = idx.find_exact_file_id(&norm_q)? {
+        let fids = resolve_query_file_ids(&ws.root, idx, work_dir, raw_file)?;
+        if let Some(&fid) = fids.first() {
             file_and_sel = Some((fid, selector));
         } else if looks_like_file_path(raw_file) {
-            let wd_pfx = wd_prefix_slash(&ws.root, work_dir);
-            let all_files = idx.all_files()?;
-            let mut fallback_fid: Option<u32> = None;
-            for (fid, df) in all_files.iter().enumerate() {
-                let rel = idx.str_span(df.path)?;
-                if rel_has_path_suffix(rel, &norm_q) {
-                    if wd_pfx.as_deref().is_some_and(|pfx| rel.starts_with(pfx)) {
-                        file_and_sel = Some((fid as u32, selector));
-                        break;
-                    } else if fallback_fid.is_none() {
-                        fallback_fid = Some(fid as u32);
-                    }
-                }
-            }
-            if file_and_sel.is_none() {
-                file_and_sel = fallback_fid.map(|fid| (fid, selector));
-            }
-            if file_and_sel.is_none() {
-                return Ok(slice_miss(json));
-            }
+            return Ok(slice_miss(json));
         }
     }
 
@@ -1352,12 +1337,12 @@ pub fn run_slice_in_dir(
                 let (q_scope, q_name) = split_qualified_query(selector);
                 let mut best_match: Option<(usize, i32)> = None;
                 for (si, s) in syms.iter().enumerate() {
-                    let sname = idx.str_span(s.name)?;
-                    let sscope = idx.str_span(s.scope)?;
-                    if sname == q_name && q_scope.is_none_or(|qs| sscope == qs) {
+                    if idx.str_span(s.name)? == q_name
+                        && q_scope.is_none_or(|qs| idx.str_span(s.scope).is_ok_and(|sc| sc == qs))
+                    {
                         // Prefer real implementation body over 1-line TS overloads / C prototypes!
                         let mut score = s.rank_score as i32;
-                        if (s.flags & crate::model::SYM_FLAG_PROTOTYPE) == 0 {
+                        if (s.flags & SYM_FLAG_PROTOTYPE) == 0 {
                             score += 10_000;
                         }
                         if (s.flags & SYM_FLAG_REEXPORT) == 0 {
@@ -1368,9 +1353,7 @@ pub fn run_slice_in_dir(
                         }
                     }
                 }
-                let Some((si, _)) = best_match else {
-                    return Ok(slice_miss(json));
-                };
+                let Some((si, _)) = best_match else { return Ok(slice_miss(json)) };
                 matched_sym_idx = Some(si);
                 (syms[si].attr_start_line, syms[si].end_line)
             };
@@ -1383,15 +1366,22 @@ pub fn run_slice_in_dir(
             let rel_path = idx.str_span(df.path)?;
             let syms = idx.file_syms(&df)?;
             let local_si = (dm.sym_id - df.sym_start) as usize;
-            let matched = (local_si < syms.len()).then_some(local_si);
-            (df, rel_path, syms, matched, dm.sym.attr_start_line, dm.sym.end_line)
+            (
+                df,
+                rel_path,
+                syms,
+                (local_si < syms.len()).then_some(local_si),
+                dm.sym.attr_start_line,
+                dm.sym.end_line,
+            )
         };
 
     // Read current file bytes safely via workspace `RootDirHandle` (`openat2` / `O_NOFOLLOW`)
     let mut src_buf = Vec::new();
-    let rh = crate::sys::RootDirHandle::open(&ws.root);
-    let read_ok = rh.read_rel_bounded_into(rel_path, MAX_SOURCE_FILE_BYTES, &mut src_buf).is_ok();
-    if !read_ok || src_buf.is_empty() {
+    let rh = sys::RootDirHandle::open(&ws.root);
+    if rh.read_rel_bounded_into(rel_path, MAX_SOURCE_FILE_BYTES, &mut src_buf).is_err()
+        || src_buf.is_empty()
+    {
         return Ok(slice_miss(json));
     }
     let mut line_offs = Vec::new();
@@ -1410,30 +1400,24 @@ pub fn run_slice_in_dir(
     let s_ln = start_ln.clamp(1, actual_lines);
     let e_ln = end_ln.clamp(s_ln, actual_lines);
     let byte_s = line_offs[(s_ln - 1) as usize] as usize;
-    let byte_e = if (e_ln as usize) < line_offs.len() {
-        line_offs[e_ln as usize] as usize
-    } else {
-        src_buf.len()
-    };
+    let byte_e = line_offs.get(e_ln as usize).map_or(src_buf.len(), |&off| off as usize);
     let raw_slice = String::from_utf8_lossy(&src_buf[byte_s..byte_e]);
 
     // Collect same-file helper signature stubs called by `matched_sym_idx`!
     let mut helper_stubs: Vec<(u32, SymKind, &str)> = Vec::new();
     if let Some(si) = matched_sym_idx {
         let global_sid = df.sym_start + (si as u32);
-        let f_refs = idx.file_refs(&df)?;
         let mut called_names: HashSet<&str> = HashSet::new();
-        for r in f_refs {
+        for r in idx.file_refs(&df)? {
             if r.enclosing_sym == global_sid {
                 called_names.insert(idx.str_span(r.name())?);
             }
         }
         for (oi, os) in syms.iter().enumerate() {
-            if oi == si || (os.decl_line >= s_ln && os.end_line <= e_ln) {
-                continue;
-            }
-            let oname = idx.str_span(os.name)?;
-            if called_names.contains(oname) {
+            if oi != si
+                && !(os.decl_line >= s_ln && os.end_line <= e_ln)
+                && called_names.contains(idx.str_span(os.name)?)
+            {
                 helper_stubs.push((os.decl_line, os.sym_kind(), idx.str_span(os.sig)?));
             }
         }
@@ -1441,22 +1425,19 @@ pub fn run_slice_in_dir(
 
     if json {
         let mut out = String::with_capacity(raw_slice.len() + 256);
-        let _ = write!(
-            out,
-            "{{\"path\":\"{}\",\"start_line\":{s_ln},\"end_line\":{e_ln},\"code\":\"{}\",\"helper_stubs\":[",
-            json_escape(rel_path),
-            json_escape(&raw_slice)
+        jput!(
+            &mut out,
+            "{\"path\":",
+            (rel_path),
+            [",\"start_line\":{s_ln},\"end_line\":{e_ln},\"code\":"],
+            (raw_slice.as_ref()),
+            ",\"helper_stubs\":["
         );
         for (i, (ln, k, sig)) in helper_stubs.iter().enumerate() {
             if i > 0 {
                 out.push(',');
             }
-            let _ = write!(
-                out,
-                "{{\"line\":{ln},\"kind\":\"{}\",\"sig\":\"{}\"}}",
-                k.label(),
-                json_escape(sig)
-            );
+            jput!(&mut out, ["{{\"line\":{ln},\"kind\":\"{}\",\"sig\":", k.label()], (sig), "}");
         }
         out.push_str("]}\n");
         return Ok((out, true));

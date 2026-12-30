@@ -178,14 +178,7 @@ impl WorkerBatch {
         for im in &u.imports {
             let module_spec = self.intern_span(ua, im.module_spec, true);
             let imported_sym = self.intern_span(ua, im.imported_sym, true);
-            let local_alias = self.intern_span(ua, im.local_alias, true);
-            self.imports.push(ExtractedImport {
-                module_spec,
-                imported_sym,
-                local_alias,
-                line: im.line,
-                flags: im.flags,
-            });
+            self.imports.push(ExtractedImport::new(module_spec, imported_sym));
         }
         let slice_idx = self.files.len() as u32;
         let mut flags = if u.is_test_file { SLICE_FLAG_TEST } else { 0 };
@@ -339,12 +332,9 @@ pub fn configured_worker_threads(num_files: usize) -> usize {
     sys::worker_threads().min(num_files.div_ceil(16)).max(1)
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct BuildStats {
-    pub files_indexed: usize,
     pub pool_hits: usize,
-    pub syms_indexed: usize,
-    pub refs_indexed: usize,
 }
 
 /// 2-pass `O(N)` counting-scatter open-addressed posting table builder!
@@ -498,8 +488,7 @@ pub fn build_workspace_index(
                             crate::git::GIT_OID_CLEAN | crate::git::GIT_OID_CLEAN_SHA256 => {
                                 let oid = oids[fid];
                                 clean_oid = Some(oid);
-                                let is_sha256 =
-                                    present[fid] == crate::git::GIT_OID_CLEAN_SHA256;
+                                let is_sha256 = present[fid] == crate::git::GIT_OID_CLEAN_SHA256;
                                 let safe_for_zero_read = !is_sha256
                                     || df.meta.mtime_sec < build_start_sec.saturating_sub(2);
                                 if safe_for_zero_read {
@@ -511,12 +500,8 @@ pub fn build_workspace_index(
                                         oid,
                                     );
                                     if let Some(pool) = pool_ref {
-                                        if pool.get_unit(
-                                            &git_pk,
-                                            df.lang,
-                                            &df.rel_slash,
-                                            &mut unit,
-                                        ) {
+                                        if pool.get_unit(&git_pk, df.lang, &df.rel_slash, &mut unit)
+                                        {
                                             batch.pool_hits += 1;
                                             let rtag = if is_sha256 {
                                                 crate::git::RACY_TAG_STAT_ONLY
@@ -524,14 +509,8 @@ pub fn build_workspace_index(
                                                 super::git_oid_racy_tag(&oid)
                                             };
                                             batch.append_unit(
-                                                fid as u32,
-                                                wid as u16,
-                                                &unit,
-                                                None,
-                                                None,
-                                                false,
-                                                true,
-                                                rtag,
+                                                fid as u32, wid as u16, &unit, None, None, false,
+                                                true, rtag,
                                             );
                                             continue;
                                         } else if pool.contains(&git_pk) {
@@ -611,7 +590,7 @@ pub fn build_workspace_index(
                                     None,
                                     false,
                                     true,
-                                    super::content_racy_tag(&read_buf),
+                                    crate::auth::fast_racy_hash31(&read_buf),
                                 );
                                 continue;
                             } else if pool.contains(&git_pk) {
@@ -626,7 +605,7 @@ pub fn build_workspace_index(
                     let buf_racy_tag = if torn {
                         crate::git::RACY_TAG_UNVERIFIED
                     } else if eff_meta.mtime_sec >= min_wall_sec.saturating_sub(2) {
-                        super::content_racy_tag(&read_buf)
+                        crate::auth::fast_racy_hash31(&read_buf)
                     } else {
                         crate::git::RACY_TAG_STAT_ONLY
                     };
@@ -924,7 +903,6 @@ pub fn build_workspace_index(
         path_bytes_total.saturating_add(total_worker_arena_bytes / n_wb).saturating_add(4096);
     let mut interner =
         ArenaInterner::with_capacity(init_intern_bytes, (total_syms / 2).min(32_768));
-    let root_path_sp = interner.intern(&ws.root.to_string_lossy(), false);
     let mut disk_files: Vec<DiskFile> = Vec::with_capacity(num_files);
     let mut file_ctime_hashes: Vec<u32> = Vec::with_capacity(num_files);
     let mut file_racy_tags: Vec<u32> = vec![u32::MAX; num_files];
@@ -957,8 +935,8 @@ pub fn build_workspace_index(
 
     // Pass A: Drain `wb.syms` first (releasing each worker's `syms` Vec immediately) so
     // `unique_sym_by_hash` is ready BEFORE we stream `DiskRef`s directly to disk!
-    let mut disk_syms: Vec<DiskSym> = Vec::with_capacity(total_syms / n_wb);
-    let mut sym_name_hashes: Vec<u64> = Vec::with_capacity(total_syms / n_wb);
+    let mut disk_syms: Vec<DiskSym> = Vec::with_capacity(total_syms);
+    let mut sym_name_hashes: Vec<u64> = Vec::with_capacity(total_syms);
     for wb in &mut worker_batches {
         let syms_vec = std::mem::take(&mut wb.syms);
         let wb_arena = &wb.arena[..];
@@ -970,8 +948,6 @@ pub fn build_workspace_index(
                     .unwrap_or("")
             }
         };
-        disk_syms.reserve(syms_vec.len());
-        sym_name_hashes.reserve(syms_vec.len());
         for &mut (fid, ref mut sl) in &mut wb.files {
             let sym_start = disk_syms.len() as u32;
             let syms = &syms_vec[sl.sym_off as usize..(sl.sym_off + sl.sym_len) as usize];
@@ -1035,7 +1011,7 @@ pub fn build_workspace_index(
         let refs_byte_off = pw.align_to(8)?;
         let mut streamed_refs: u64 = 0;
         let mut ref_chunk: Vec<DiskRef> = Vec::with_capacity(256);
-        let mut ref_name_hashes: Vec<u64> = Vec::with_capacity(total_refs / n_wb);
+        let mut ref_name_hashes: Vec<u64> = Vec::with_capacity(total_refs);
         let mut pr_edges = dep_edges.clone();
         let mut sym_in_calls = vec![0u16; disk_syms.len()];
 
@@ -1055,7 +1031,6 @@ pub fn build_workspace_index(
             };
 
         for wb in worker_batches {
-            ref_name_hashes.reserve(wb.refs.len());
             for &(bfid, btag) in &wb.binary_racy_tags {
                 file_racy_tags[bfid as usize] = btag;
             }
@@ -1163,12 +1138,7 @@ pub fn build_workspace_index(
         }
         drop(sym_in_calls);
 
-        stats_out = BuildStats {
-            files_indexed: disk_files.len(),
-            pool_hits: total_pool_hits,
-            syms_indexed: disk_syms.len(),
-            refs_indexed: streamed_refs as usize,
-        };
+        stats_out = BuildStats { pool_hits: total_pool_hits };
 
         // Write & drop `disk_syms` (10+ MiB on 50k files) BEFORE staging `.dirs` and hash tables!
         let sec_syms = pw.write_pod_slice(&disk_syms)?;
@@ -1238,7 +1208,6 @@ pub fn build_workspace_index(
             arch_tag: ARCH_TAG,
             file_id_tag,
             created_unix_sec: build_start_sec,
-            root_path: root_path_sp,
             files: sec_files,
             syms: sec_syms,
             refs: sec_refs,
@@ -1252,7 +1221,6 @@ pub fn build_workspace_index(
             page_tags_off: 0,
             page_count: 0,
             tags_table_mac: 0,
-            trailer_mac: 0,
         };
         let _ = pw.finish(trailer)?;
         Ok(())

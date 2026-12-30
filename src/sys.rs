@@ -5,14 +5,17 @@
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 #[cfg(target_os = "linux")]
-use std::sync::{OnceLock, atomic::AtomicBool};
+use std::sync::atomic::AtomicBool;
 use std::{
     env,
-    fmt::Write as _,
+    ffi::OsString,
     fs::{self, File, OpenOptions},
     io::{self, ErrorKind, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU32, Ordering},
+    sync::{
+        OnceLock,
+        atomic::{AtomicU32, Ordering},
+    },
 };
 
 pub const MAX_SOURCE_FILE_BYTES: usize = 16 * 1024 * 1024;
@@ -22,14 +25,13 @@ static TEMP_SEQ: AtomicU32 = AtomicU32::new(1);
 macro_rules! int_at {
     ($name:ident, $ty:ty, $conv:ident, $n:literal) => {
         #[inline(always)]
-        pub fn $name(b: &[u8], off: usize) -> $ty {
+        pub(crate) fn $name(b: &[u8], off: usize) -> $ty {
             <$ty>::$conv(b[off..off + $n].try_into().unwrap())
         }
     };
 }
 int_at!(le_u16, u16, from_le_bytes, 2);
 int_at!(le_u32, u32, from_le_bytes, 4);
-int_at!(le_i32, i32, from_le_bytes, 4);
 int_at!(le_u64, u64, from_le_bytes, 8);
 int_at!(le_i64, i64, from_le_bytes, 8);
 int_at!(be_u16, u16, from_be_bytes, 2);
@@ -123,16 +125,6 @@ pub fn is_elevated_setid() -> bool {
     false
 }
 
-#[inline]
-pub fn is_privileged() -> bool {
-    #[cfg(unix)]
-    {
-        is_elevated_setid() || euid() == 0
-    }
-    #[cfg(not(unix))]
-    false
-}
-
 pub fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     if needle.is_empty() {
         return true;
@@ -163,13 +155,7 @@ pub fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
 // ==================== WINDOWS NATIVE KERNEL32 PRIMITIVES ====================
 #[cfg(windows)]
 mod win_ffi {
-    use std::{
-        ffi::c_void,
-        fs::File,
-        io,
-        os::windows::io::AsRawHandle,
-        path::Path,
-    };
+    use std::{ffi::c_void, fs::File, io, os::windows::io::AsRawHandle, path::Path};
 
     use super::FileMeta;
 
@@ -345,7 +331,7 @@ mod win_ffi {
         }
     }
 
-    pub fn final_path_u16_of_handle(file: &File) -> Option<Vec<u16>> {
+    fn with_final_path_u16<R>(file: &File, f: impl FnOnce(&[u16]) -> R) -> Option<R> {
         let mut stack = [0u16; 520];
         let n = unsafe {
             GetFinalPathNameByHandleW(
@@ -359,65 +345,33 @@ mod win_ffi {
             return None;
         }
         if n < stack.len() {
-            return Some(trim_trailing_sep_u16(&stack[..n]).to_vec());
+            return Some(f(trim_trailing_sep_u16(&stack[..n])));
         }
         let mut heap = vec![0u16; n + 16];
         let n2 = unsafe {
-            GetFinalPathNameByHandleW(
-                file.as_raw_handle(),
-                heap.as_mut_ptr(),
-                heap.len() as u32,
-                0,
-            ) as usize
+            GetFinalPathNameByHandleW(file.as_raw_handle(), heap.as_mut_ptr(), heap.len() as u32, 0)
+                as usize
         };
-        (n2 > 0 && n2 < heap.len()).then(|| trim_trailing_sep_u16(&heap[..n2]).to_vec())
+        (n2 > 0 && n2 < heap.len()).then(|| f(trim_trailing_sep_u16(&heap[..n2])))
+    }
+
+    pub fn final_path_u16_of_handle(file: &File) -> Option<Vec<u16>> {
+        with_final_path_u16(file, <[u16]>::to_vec)
     }
 
     pub fn is_handle_beneath_root(file: &File, norm_root_u16: &[u16]) -> bool {
         if norm_root_u16.is_empty() {
             return false;
         }
-        let mut stack = [0u16; 520];
-        let n = unsafe {
-            GetFinalPathNameByHandleW(
-                file.as_raw_handle(),
-                stack.as_mut_ptr(),
-                stack.len() as u32,
-                0,
-            ) as usize
-        };
-        if n == 0 {
-            // Fail closed when target handle lacks a resolvable DOS/UNC final path (e.g. junction to unmounted volume)
-            return false;
-        }
-        let check = |raw: &[u16]| -> bool {
-            let norm = trim_trailing_sep_u16(raw);
-            if norm.len() < norm_root_u16.len() {
-                return false;
-            }
-            if !norm[..norm_root_u16.len()].eq_ignore_ascii_case_u16(norm_root_u16) {
-                return false;
-            }
-            norm.len() == norm_root_u16.len()
-                || norm_root_u16.last() == Some(&0x005C)
-                || matches!(norm[norm_root_u16.len()], 0x005C | 0x002F)
-        };
-        if n < stack.len() {
-            return check(&stack[..n]);
-        }
-        let mut heap = vec![0u16; n + 16];
-        let n2 = unsafe {
-            GetFinalPathNameByHandleW(
-                file.as_raw_handle(),
-                heap.as_mut_ptr(),
-                heap.len() as u32,
-                0,
-            ) as usize
-        };
-        if n2 == 0 || n2 >= heap.len() {
-            return false;
-        }
-        check(&heap[..n2])
+        // Fail closed (`false`) when target handle lacks a resolvable DOS/UNC final path
+        with_final_path_u16(file, |norm| {
+            norm.len() >= norm_root_u16.len()
+                && norm[..norm_root_u16.len()].eq_ignore_ascii_case_u16(norm_root_u16)
+                && (norm.len() == norm_root_u16.len()
+                    || norm_root_u16.last() == Some(&0x005C)
+                    || matches!(norm[norm_root_u16.len()], 0x005C | 0x002F))
+        })
+        .unwrap_or(false)
     }
 
     pub fn peak_rss_kib() -> u64 {
@@ -430,52 +384,19 @@ mod win_ffi {
     }
 }
 
-pub fn open_nonblocking_ro(p: &Path) -> io::Result<File> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    opts.custom_flags(libc::O_NONBLOCK);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        opts.share_mode(7);
-    }
-    opts.open(p)
-}
-
 #[cfg(windows)]
 fn is_windows_reserved_device_path(p: &Path) -> bool {
-    let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
-        return false;
-    };
-    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
-    matches!(
-        stem.to_ascii_uppercase().as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "CONIN$"
-            | "CONOUT$"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    )
+    let Some(name) = p.file_name().and_then(|s| s.to_str()) else { return false };
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ').as_bytes();
+    match stem.len() {
+        3 => ["CON", "PRN", "AUX", "NUL"].iter().any(|r| stem.eq_ignore_ascii_case(r.as_bytes())),
+        4 if matches!(stem[3], b'1'..=b'9') => {
+            stem[..3].eq_ignore_ascii_case(b"COM") || stem[..3].eq_ignore_ascii_case(b"LPT")
+        }
+        6 => stem.eq_ignore_ascii_case(b"CONIN$"),
+        7 => stem.eq_ignore_ascii_case(b"CONOUT$"),
+        _ => false,
+    }
 }
 
 pub fn open_nosym_ro(p: &Path) -> io::Result<File> {
@@ -525,12 +446,7 @@ fn pread_into_spare(file: &File, target: usize, out: &mut Vec<u8>) -> io::Result
     while off < target {
         let chunk = (target - off).min(0x7fff_f000);
         let n = unsafe {
-            libc::pread(
-                fd,
-                base_ptr.add(off) as *mut libc::c_void,
-                chunk,
-                off as libc::off_t,
-            )
+            libc::pread(fd, base_ptr.add(off) as *mut libc::c_void, chunk, off as libc::off_t)
         };
         if n == 0 {
             break;
@@ -550,13 +466,11 @@ fn pread_into_spare(file: &File, target: usize, out: &mut Vec<u8>) -> io::Result
     Ok(())
 }
 
-/// Reads a mutable source file via bounded `pread` / `read` into a reusable buffer without `mmap`,
-/// without redundant userspace zero-filling, and with `O_NOFOLLOW` (guaranteeing SIGBUS immunity).
-pub fn read_source_bounded_into(
+fn read_nosym_with_stamp_into(
     path: &Path,
     max_bytes: usize,
     out: &mut Vec<u8>,
-) -> io::Result<()> {
+) -> io::Result<FileStamp> {
     out.clear();
     let file = open_nosym_ro(path)?;
     #[cfg(unix)]
@@ -569,60 +483,8 @@ pub fn read_source_bounded_into(
         if meta.size > max_bytes as u64 {
             return Err(io::Error::new(ErrorKind::InvalidData, "file exceeds max source size"));
         }
-        pread_into_spare(&file, (meta.size as usize).min(max_bytes), out)
-    }
-    #[cfg(not(unix))]
-    {
-        use std::io::Read;
-        let meta = file.metadata()?;
-        if !meta.is_file() {
-            return Err(io::Error::new(ErrorKind::InvalidInput, "not a regular file"));
-        }
-        let len = meta.len();
-        if len > max_bytes as u64 {
-            return Err(io::Error::new(ErrorKind::InvalidData, "file exceeds max source size"));
-        }
-        out.reserve((len as usize).min(max_bytes));
-        (&file).take((max_bytes + 1) as u64).read_to_end(out)?;
-        if out.len() > max_bytes {
-            out.clear();
-            return Err(io::Error::new(ErrorKind::InvalidData, "file grew past max source size"));
-        }
-        Ok(())
-    }
-}
-
-pub fn read_bounded_file(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    read_source_bounded_into(path, max_bytes, &mut buf)?;
-    Ok(buf)
-}
-
-/// Opens `path` once with `O_NOFOLLOW`, validates regular-file bounds on the opened descriptor,
-/// and returns `(bytes, FileStamp)` with zero double-open TOCTOU.
-pub fn read_bounded_file_with_stamp(
-    path: &Path,
-    max_bytes: usize,
-) -> io::Result<(Vec<u8>, FileStamp)> {
-    let file = open_nosym_ro(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        let meta = fstat_raw_fd(file.as_raw_fd())?;
-        if !meta.is_reg {
-            return Err(io::Error::new(ErrorKind::InvalidInput, "not a regular file"));
-        }
-        if meta.size > max_bytes as u64 {
-            return Err(io::Error::new(ErrorKind::InvalidData, "file exceeds max source size"));
-        }
-        let stamp = FileStamp {
-            mtime_sec: meta.mtime_sec,
-            mtime_nsec: meta.mtime_nsec,
-            size: meta.size,
-        };
-        let mut out = Vec::new();
-        pread_into_spare(&file, (meta.size as usize).min(max_bytes), &mut out)?;
-        Ok((out, stamp))
+        pread_into_spare(&file, (meta.size as usize).min(max_bytes), out)?;
+        Ok(FileStamp { mtime_sec: meta.mtime_sec, mtime_nsec: meta.mtime_nsec, size: meta.size })
     }
     #[cfg(not(unix))]
     {
@@ -636,13 +498,35 @@ pub fn read_bounded_file_with_stamp(
             return Err(io::Error::new(ErrorKind::InvalidData, "file exceeds max source size"));
         }
         let stamp = FileStamp::from_meta(&meta);
-        let mut out = Vec::with_capacity((len as usize).min(max_bytes));
-        (&file).take((max_bytes + 1) as u64).read_to_end(&mut out)?;
+        out.reserve((len as usize).min(max_bytes));
+        (&file).take((max_bytes + 1) as u64).read_to_end(out)?;
         if out.len() > max_bytes {
+            out.clear();
             return Err(io::Error::new(ErrorKind::InvalidData, "file grew past max source size"));
         }
-        Ok((out, stamp))
+        Ok(stamp)
     }
+}
+
+/// Reads a mutable source file via bounded `pread` / `read` into a reusable buffer without `mmap`,
+/// without redundant userspace zero-filling, and with `O_NOFOLLOW` (guaranteeing SIGBUS immunity).
+pub fn read_source_bounded_into(
+    path: &Path,
+    max_bytes: usize,
+    out: &mut Vec<u8>,
+) -> io::Result<()> {
+    read_nosym_with_stamp_into(path, max_bytes, out).map(|_| ())
+}
+
+/// Opens `path` once with `O_NOFOLLOW`, validates regular-file bounds on the opened descriptor,
+/// and returns `(bytes, FileStamp)` with zero double-open TOCTOU.
+pub fn read_bounded_file_with_stamp(
+    path: &Path,
+    max_bytes: usize,
+) -> io::Result<(Vec<u8>, FileStamp)> {
+    let mut out = Vec::new();
+    let stamp = read_nosym_with_stamp_into(path, max_bytes, &mut out)?;
+    Ok((out, stamp))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -697,9 +581,7 @@ impl FileMeta {
             && self.ctime_sec == other.ctime_sec
             && self.ctime_nsec == other.ctime_nsec
             && self.size == other.size
-            && (self.ino == 0
-                || other.ino == 0
-                || (self.dev == other.dev && self.ino == other.ino))
+            && (self.ino == 0 || other.ino == 0 || (self.dev == other.dev && self.ino == other.ino))
             && self.is_reg == other.is_reg
     }
 }
@@ -823,19 +705,14 @@ pub struct RootDirHandle {
 }
 
 #[cfg(target_os = "linux")]
-static STATX_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
-#[cfg(target_os = "linux")]
 static OPENAT2_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
 
-/// Test hook to exercise the older-Linux-kernel (`< 5.6` / `< 4.11`, Debian 9/10, RHEL 7/8,
+/// Test hook to exercise the older-Linux-kernel (`< 5.6`, Debian 9/10, RHEL 7/8,
 /// restricted seccomp container) `fstatat` + `openat_walk_nosym_unix` code path on modern hosts.
 #[doc(hidden)]
 pub fn set_force_legacy_syscalls_for_test(force: bool) {
     #[cfg(target_os = "linux")]
-    {
-        STATX_UNSUPPORTED.store(force, Ordering::SeqCst);
-        OPENAT2_UNSUPPORTED.store(force, Ordering::SeqCst);
-    }
+    OPENAT2_UNSUPPORTED.store(force, Ordering::SeqCst);
     #[cfg(not(target_os = "linux"))]
     let _ = force;
 }
@@ -907,11 +784,7 @@ pub(crate) fn fstatat_raw_fd(
 /// (`< 5.6`, e.g. Debian 9/10, RHEL 7/8, older Docker seccomp), paths >= 1020 bytes, macOS, and BSDs.
 /// Guarantees symlinks and `..` escapes are rejected at EVERY intermediate path component!
 #[cfg(unix)]
-fn openat_walk_nosym_unix(
-    root_fd: libc::c_int,
-    rel: &[u8],
-    leaf_is_dir: bool,
-) -> io::Result<File> {
+fn openat_walk_nosym_unix(root_fd: libc::c_int, rel: &[u8], leaf_is_dir: bool) -> io::Result<File> {
     use std::os::unix::io::{AsRawFd, FromRawFd};
     let mut cur_dir: Option<File> = None;
     let mut comps = rel.split(|&b| b == b'/').filter(|s| !s.is_empty() && *s != b".").peekable();
@@ -927,7 +800,11 @@ fn openat_walk_nosym_unix(
         let parent_fd = cur_dir.as_ref().map_or(root_fd, |f| f.as_raw_fd());
         let is_last = comps.peek().is_none();
         let flags = if is_last && !leaf_is_dir {
-            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOFOLLOW | OPEN_LARGEFILE_FLAG
+            libc::O_RDONLY
+                | libc::O_NONBLOCK
+                | libc::O_CLOEXEC
+                | libc::O_NOFOLLOW
+                | OPEN_LARGEFILE_FLAG
         } else {
             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW
         };
@@ -1507,11 +1384,7 @@ impl ParentDirFdCache {
                 Some(s) => (&bytes[..s], &bytes[s + 1..]),
                 None => (&b""[..], bytes),
             };
-            if !leaf.is_empty()
-                && leaf != b"."
-                && leaf != b".."
-                && leaf.len() < 511
-            {
+            if !leaf.is_empty() && leaf != b"." && leaf != b".." && leaf.len() < 511 {
                 match self.dir_fd_for(root_fd, parent) {
                     Ok(dfd) => {
                         let mut lbuf: std::mem::MaybeUninit<[u8; 512]> =
@@ -1539,7 +1412,9 @@ impl ParentDirFdCache {
                             return Err(err);
                         }
                     }
-                    Err(err) if !matches!(err.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) => {
+                    Err(err)
+                        if !matches!(err.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) =>
+                    {
                         return Err(err);
                     }
                     Err(_) => {}
@@ -1553,36 +1428,34 @@ impl ParentDirFdCache {
 #[cfg(unix)]
 #[inline]
 pub fn clear_errno() {
-    unsafe {
-        #[cfg(target_os = "linux")]
-        {
-            *libc::__errno_location() = 0;
-        }
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "freebsd",
-            target_os = "openbsd",
-            target_os = "dragonfly"
-        ))]
-        {
-            *libc::__error() = 0;
-        }
-        #[cfg(any(target_os = "netbsd", target_os = "android"))]
-        {
-            *libc::__errno() = 0;
-        }
-        #[cfg(any(target_os = "illumos", target_os = "solaris"))]
-        {
-            *libc::___errno() = 0;
-        }
-    }
+    #[cfg(any(target_os = "illumos", target_os = "solaris"))]
+    use libc::___errno as errno_loc;
+    #[cfg(any(target_os = "netbsd", target_os = "android"))]
+    use libc::__errno as errno_loc;
+    #[cfg(target_os = "linux")]
+    use libc::__errno_location as errno_loc;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
+    use libc::__error as errno_loc;
+    unsafe { *errno_loc() = 0 };
 }
 
 pub fn unix_now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::SystemTime::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+#[inline]
+pub(crate) fn modified_within(path: &Path, window: std::time::Duration) -> Option<bool> {
+    let m = stat_nofollow(path).ok()?;
+    let now = unix_now_secs();
+    Some(now.saturating_sub(m.mtime_sec.max(0) as u64) < window.as_secs())
 }
 
 pub fn unix_now_ns() -> (i64, u32) {
@@ -1614,21 +1487,25 @@ pub fn release_unused_heap() {
     }
 }
 
+pub(crate) fn cache_root_or(override_dir: Option<&Path>) -> io::Result<PathBuf> {
+    let dir = if let Some(custom) = override_dir {
+        validate_custom_cache_dir(custom.to_path_buf())
+    } else {
+        cache_root_dir()
+    };
+    dir.ok_or_else(|| {
+        io::Error::new(ErrorKind::PermissionDenied, "unsafe or unavailable cache root")
+    })
+}
+
 pub fn ensure_cache_root() -> io::Result<PathBuf> {
     ensure_cache_root_or(None)
 }
 
-pub fn ensure_cache_root_or(custom_override: Option<&Path>) -> io::Result<PathBuf> {
-    let dir = if let Some(custom) = custom_override {
-        validate_custom_cache_dir(custom.to_path_buf())
-    } else {
-        cache_root_dir()
-    }
-    .ok_or_else(|| {
-        io::Error::new(ErrorKind::PermissionDenied, "unsafe or unavailable cache root")
-    })?;
-    create_private_dir_all(&dir)?;
-    Ok(dir)
+pub fn ensure_cache_root_or(override_dir: Option<&Path>) -> io::Result<PathBuf> {
+    let p = cache_root_or(override_dir)?;
+    create_private_dir_all(&p)?;
+    Ok(p)
 }
 
 pub fn create_private_temp_file(dir: &Path, stem: &str) -> io::Result<(File, PathBuf)> {
@@ -1646,7 +1523,8 @@ pub fn open_private_cache_readonly(path: &Path) -> io::Result<(File, FileMeta)> 
     }
     #[cfg(windows)]
     {
-        let hm = win_ffi::handle_file_meta(&f).unwrap_or_else(|_| file_meta_from_std_meta_non_unix(&m));
+        let hm =
+            win_ffi::handle_file_meta(&f).unwrap_or_else(|_| file_meta_from_std_meta_non_unix(&m));
         Ok((f, hm))
     }
     #[cfg(all(not(unix), not(windows)))]
@@ -1663,13 +1541,14 @@ pub fn read_source_bounded(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>>
 
 /// Portable exclusive file lock supporting Linux, macOS, FreeBSD, NetBSD, OpenBSD, DragonFlyBSD,
 /// Illumos, Solaris (`fcntl` `F_SETLKW`), Android, and Windows, with automatic `EINTR` retry!
-pub fn lock_exclusive_blocking(file: &File) -> io::Result<()> {
+fn flock_or_fcntl(file: &File, blocking: bool) -> io::Result<()> {
     #[cfg(all(unix, not(target_os = "solaris")))]
     {
         use std::os::unix::io::AsRawFd;
         let fd = file.as_raw_fd();
+        let op = if blocking { libc::LOCK_EX } else { libc::LOCK_EX | libc::LOCK_NB };
         loop {
-            if unsafe { libc::flock(fd, libc::LOCK_EX) } == 0 {
+            if unsafe { libc::flock(fd, op) } == 0 {
                 return Ok(());
             }
             let err = io::Error::last_os_error();
@@ -1677,7 +1556,7 @@ pub fn lock_exclusive_blocking(file: &File) -> io::Result<()> {
                 continue;
             }
             if matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::EINVAL)) {
-                return fcntl_lock_unix(fd, true);
+                return fcntl_lock_unix(fd, blocking);
             }
             return Err(err);
         }
@@ -1685,42 +1564,20 @@ pub fn lock_exclusive_blocking(file: &File) -> io::Result<()> {
     #[cfg(target_os = "solaris")]
     {
         use std::os::unix::io::AsRawFd;
-        fcntl_lock_unix(file.as_raw_fd(), true)
+        fcntl_lock_unix(file.as_raw_fd(), blocking)
     }
     #[cfg(not(unix))]
     {
-        file.lock()
+        if blocking { file.lock() } else { file.try_lock().map_err(io::Error::from) }
     }
 }
 
+pub fn lock_exclusive_blocking(file: &File) -> io::Result<()> {
+    flock_or_fcntl(file, true)
+}
+
 pub fn try_lock_exclusive(file: &File) -> io::Result<()> {
-    #[cfg(all(unix, not(target_os = "solaris")))]
-    {
-        use std::os::unix::io::AsRawFd;
-        let fd = file.as_raw_fd();
-        loop {
-            if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                return Ok(());
-            }
-            let err = io::Error::last_os_error();
-            if err.kind() == ErrorKind::Interrupted {
-                continue;
-            }
-            if matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::EINVAL)) {
-                return fcntl_lock_unix(fd, false);
-            }
-            return Err(err);
-        }
-    }
-    #[cfg(target_os = "solaris")]
-    {
-        use std::os::unix::io::AsRawFd;
-        fcntl_lock_unix(file.as_raw_fd(), false)
-    }
-    #[cfg(not(unix))]
-    {
-        file.try_lock().map_err(io::Error::from)
-    }
+    flock_or_fcntl(file, false)
 }
 
 #[cfg(unix)]
@@ -1787,10 +1644,7 @@ pub fn is_executable_file(p: &Path) -> bool {
 pub fn open_private_rw(path: &Path, truncate: bool) -> io::Result<File> {
     #[cfg(windows)]
     if is_windows_reserved_device_path(path) {
-        return Err(io::Error::new(
-            ErrorKind::PermissionDenied,
-            "reserved Windows device name",
-        ));
+        return Err(io::Error::new(ErrorKind::PermissionDenied, "reserved Windows device name"));
     }
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create(true);
@@ -1823,7 +1677,10 @@ pub fn open_private_rw(path: &Path, truncate: bool) -> io::Result<File> {
     {
         let hm = win_ffi::handle_file_meta(&f)?;
         if hm.is_symlink || !hm.is_reg {
-            return Err(io::Error::new(ErrorKind::PermissionDenied, "non-regular or symlink cache file"));
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "non-regular or symlink cache file",
+            ));
         }
     }
     #[cfg(all(not(unix), not(windows)))]
@@ -1851,17 +1708,10 @@ pub fn open_private_ro_meta(path: &Path) -> Option<(File, fs::Metadata)> {
     Some((f, m))
 }
 
-pub fn open_private_ro(path: &Path) -> Option<File> {
-    open_private_ro_meta(path).map(|(f, _)| f)
-}
-
 pub fn open_private_temp(target: &Path, tag: &str) -> io::Result<(File, PathBuf)> {
     #[cfg(windows)]
     if is_windows_reserved_device_path(target) {
-        return Err(io::Error::new(
-            ErrorKind::PermissionDenied,
-            "reserved Windows device name",
-        ));
+        return Err(io::Error::new(ErrorKind::PermissionDenied, "reserved Windows device name"));
     }
     let pid = std::process::id();
     for _ in 0..32 {
@@ -1946,31 +1796,6 @@ pub fn atomic_write_private(
 }
 
 #[inline]
-pub fn read_exact_at_file(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
-    #[cfg(unix)]
-    return std::os::unix::fs::FileExt::read_exact_at(file, buf, offset);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::FileExt;
-        let (mut rem, mut cur_off) = (buf, offset);
-        while !rem.is_empty() {
-            match file.seek_read(rem, cur_off) {
-                Ok(0) => return Err(io::Error::new(ErrorKind::UnexpectedEof, "short read")),
-                Ok(n) => (rem, cur_off) = (&mut rem[n..], cur_off.saturating_add(n as u64)),
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(())
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = (file, buf, offset);
-        Err(io::Error::new(ErrorKind::Unsupported, "unsupported platform"))
-    }
-}
-
-#[inline]
 pub fn write_all_at_file(file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
     #[cfg(unix)]
     return std::os::unix::fs::FileExt::write_all_at(file, buf, offset);
@@ -2018,10 +1843,9 @@ pub fn create_private_dir_all(dir: &Path) -> io::Result<()> {
                 "cache directory is owned by a different user",
             ));
         }
-        let is_zmap_owned_name = dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n == "zmap" || n.starts_with("zmap-") || n == "cache" || n == "scratch");
+        let is_zmap_owned_name = dir.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+            n == "zmap" || n.starts_with("zmap-") || n == "cache" || n == "scratch"
+        });
         if (m.permissions().mode() & 0o077) != 0
             && (!existed || is_zmap_owned_name)
             && !is_umbrella_dir(dir)
@@ -2042,22 +1866,38 @@ pub fn user_home_dir() -> Option<PathBuf> {
     env_path("HOME").or_else(|| env_path("USERPROFILE")).filter(|p| p.is_absolute())
 }
 
+fn canonical_home_dir() -> Option<PathBuf> {
+    struct HomeCache {
+        home: Option<OsString>,
+        userprofile: Option<OsString>,
+        canon: Option<PathBuf>,
+    }
+    static STARTUP_HOME: OnceLock<HomeCache> = OnceLock::new();
+    let cur_h = env::var_os("HOME");
+    let cur_u = env::var_os("USERPROFILE");
+    let c = STARTUP_HOME.get_or_init(|| HomeCache {
+        home: env::var_os("HOME"),
+        userprofile: env::var_os("USERPROFILE"),
+        canon: user_home_dir().map(|p| fs::canonicalize(&p).unwrap_or(p)),
+    });
+    if cur_h == c.home && cur_u == c.userprofile {
+        return c.canon.clone();
+    }
+    user_home_dir().map(|p| fs::canonicalize(&p).unwrap_or(p))
+}
+
 pub fn is_ramdisk_prefix(p: &Path) -> bool {
     ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", "/dev/shm", "/run/shm"]
         .iter()
         .any(|x| p.starts_with(x))
 }
 
-pub fn is_scratch_workspace_path(p: &Path) -> bool {
-    let b = p.as_os_str().as_encoded_bytes();
-    is_ramdisk_prefix(p)
-        || contains_subslice(b, b"/.cache/scratch")
-        || contains_subslice(b, b"\\scratch\\")
-        || contains_subslice(b, b"/zmap-test-")
-}
-
-fn is_safe_cache_path(p: &Path) -> bool {
+pub(crate) fn is_safe_cache_path(p: &Path) -> bool {
     if !p.is_absolute() || is_ramdisk_prefix(p) {
+        return false;
+    }
+    #[cfg(windows)]
+    if is_windows_reserved_device_path(p) {
         return false;
     }
     let mut anc = p;
@@ -2100,13 +1940,7 @@ fn validate_custom_cache_dir(custom: PathBuf) -> Option<PathBuf> {
     Some(custom)
 }
 
-pub fn cache_root_dir() -> Option<PathBuf> {
-    if is_elevated_setid() {
-        return None;
-    }
-    if let Some(custom) = env_path("ZMAP_CACHE_DIR") {
-        return validate_custom_cache_dir(custom);
-    }
+fn resolve_default_cache_dir() -> Option<PathBuf> {
     if let Some(xdg) = env_path("XDG_CACHE_HOME") {
         let cand = xdg.join("zmap").join("v1");
         if is_safe_cache_path(&cand) {
@@ -2122,6 +1956,42 @@ pub fn cache_root_dir() -> Option<PathBuf> {
     }
     let cand = user_home_dir()?.join(".cache").join("zmap").join("v1");
     is_safe_cache_path(&cand).then_some(cand)
+}
+
+pub fn cache_root_dir() -> Option<PathBuf> {
+    if is_elevated_setid() {
+        return None;
+    }
+    if let Some(custom) = env_path("ZMAP_CACHE_DIR") {
+        return validate_custom_cache_dir(custom);
+    }
+    struct DefaultCacheSnap {
+        xdg: Option<OsString>,
+        localappdata: Option<OsString>,
+        home: Option<OsString>,
+        userprofile: Option<OsString>,
+        resolved: Option<PathBuf>,
+    }
+    static DEFAULT_CACHE: OnceLock<DefaultCacheSnap> = OnceLock::new();
+    let cur_xdg = env::var_os("XDG_CACHE_HOME");
+    let cur_la = env::var_os("LOCALAPPDATA");
+    let cur_h = env::var_os("HOME");
+    let cur_u = env::var_os("USERPROFILE");
+    let snap = DEFAULT_CACHE.get_or_init(|| DefaultCacheSnap {
+        xdg: env::var_os("XDG_CACHE_HOME"),
+        localappdata: env::var_os("LOCALAPPDATA"),
+        home: env::var_os("HOME"),
+        userprofile: env::var_os("USERPROFILE"),
+        resolved: resolve_default_cache_dir(),
+    });
+    if cur_xdg == snap.xdg
+        && cur_la == snap.localappdata
+        && cur_h == snap.home
+        && cur_u == snap.userprofile
+    {
+        return snap.resolved.clone();
+    }
+    resolve_default_cache_dir()
 }
 
 /// Checks whether `canon` is an umbrella filesystem root that must never be crawled unboundedly.
@@ -2182,8 +2052,7 @@ pub fn is_umbrella_dir(canon: &Path) -> bool {
     {
         return true;
     }
-    if let Some(home) = user_home_dir() {
-        let hc = fs::canonicalize(&home).unwrap_or(home);
+    if let Some(hc) = canonical_home_dir() {
         if canon == hc {
             return true;
         }
@@ -2312,24 +2181,62 @@ fn is_bidi_or_c1(ch: char) -> bool {
     )
 }
 
+#[inline]
+fn needs_json_escape_byte(b: u8) -> bool {
+    b < 0x20 || matches!(b, b'"' | b'\\' | 0x7F | 0xC2 | 0xD8 | 0xE2)
+}
+
 pub fn json_escape_into(s: &str, out: &mut String) {
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let Some(mut start) = s.bytes().position(needs_json_escape_byte) else {
+        out.push_str(s);
+        return;
+    };
+    while start > 0 && !s.is_char_boundary(start) {
+        start -= 1;
+    }
+    out.push_str(&s[..start]);
+    let mut clean = start;
+    for (off, ch) in s[start..].char_indices() {
+        let idx = start + off;
+        let esc = match ch {
+            '"' => "\\\"",
+            '\\' => "\\\\",
+            '\n' => "\\n",
+            '\r' => "\\r",
+            '\t' => "\\t",
             c if (c as u32) < 0x20 || is_bidi_or_c1(c) => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
+                if clean < idx {
+                    out.push_str(&s[clean..idx]);
+                }
+                let v = c as u32;
+                let u = [
+                    b'\\',
+                    b'u',
+                    HEX[((v >> 12) & 0xF) as usize],
+                    HEX[((v >> 8) & 0xF) as usize],
+                    HEX[((v >> 4) & 0xF) as usize],
+                    HEX[(v & 0xF) as usize],
+                ];
+                out.push_str(std::str::from_utf8(&u).unwrap());
+                clean = idx + ch.len_utf8();
+                continue;
             }
-            c => out.push(c),
+            _ => continue,
+        };
+        if clean < idx {
+            out.push_str(&s[clean..idx]);
         }
+        out.push_str(esc);
+        clean = idx + ch.len_utf8();
+    }
+    if clean < s.len() {
+        out.push_str(&s[clean..]);
     }
 }
 
 pub fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 4);
+    let mut out = String::with_capacity(s.len());
     json_escape_into(s, &mut out);
     out
 }

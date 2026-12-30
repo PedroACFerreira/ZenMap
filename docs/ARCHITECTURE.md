@@ -19,7 +19,7 @@
         |
         |  3. Atomic temp-write + fsync + rename under private ~/.cache/zmap/v1 (0700)
         v
-  ZMAPIDX1 v3 Zero-Copy mmap + ZMAPDIR8 Dir Stamps + ZMAPWTP8 2-Level Worktree Pool
+  ZMAPIDX1 v4 Zero-Copy mmap + ZMAPDIR8 Dir Stamps + ZMAPWTP9 2-Level Worktree Pool
         |
         |  4. Keyed 4 KiB per-page SipHash-2-4 MAC verification on mapped pages
         v
@@ -46,19 +46,19 @@ Allocating `Vec` or `String` containers per file or per function creates severe 
 
 All cache artifacts live under a private per-user root (`$XDG_CACHE_HOME/zmap/v1`, `~/.cache/zmap/v1`, or `%LOCALAPPDATA%\zmap\cache\v1`), never inside the target repository.
 
-### 3.1 `ZMAPIDX1` (`v3`) Structural Index
+### 3.1 `ZMAPIDX1` (`v4`) Structural Index
 
-- **64-byte aligned header:** Magic `ZMAPIDX1`, format version `3`, flags, file/symbol/edge/import counts, aligned section offsets, random 128-bit `header_salt`, and header MAC.
+- **Compact authenticated trailer (`224` bytes):** Magic `ZMAPIDX1`, format version `4`, flags, file/symbol/edge/import counts, aligned section offsets, random 64-bit `file_id_tag`, `page_tags_off`, and keyed `tags_table_mac` + trailer MAC.
 - **Zero-copy sections:** `FileEntry` table, `SymbolEntry` table (with pre-computed quantized PageRank, line spans, kind, visibility, parent symbol index, and string-table slices), sorted name-hash lookup table, CSR forward/reverse call-edge arrays, and deduplicated UTF-8 string arena (`<= 64B` FNV-1a byte-verified dedup including signatures).
-- **Per-page 4 KiB authentication:** Every 4 KiB page carries an 8-byte `SipHash-2-4` tag keyed by a per-user secret (`~/.cache/zmap/v1/.mac_key`, mode `0600`) mixed with `(header_salt, page_idx)`. Warm queries verify only the header plus the pages they touch; any mismatch triggers an automatic lock-serialized rebuild.
+- **Per-page 4 KiB authentication:** Every 4 KiB page carries an 8-byte `SipHash-2-4` tag keyed by a per-user secret (`~/.cache/zmap/v1/zmap.key`, mode `0600`) mixed with `(file_id_tag, page_idx)` and tracked in 64-page `AtomicU64` verification words. Warm queries verify only the trailer/tag directory plus the pages they touch; any mismatch triggers an automatic lock-serialized rebuild.
 
-### 3.2 `ZMAPDIR11` L1-Deduplicated Leaf Freshness Stamps
+### 3.2 `ZMAPDIR8` L1-Deduplicated Leaf Freshness Stamps
 
 - Stores sorted directory records plus `(parent_dir_id, leaf_cstr)` file/aux records (`-43%` smaller on disk) alongside `.gitignore`/`.ignore`/`.gitattributes` metadata and build timestamps (`build_start`, `build_finish`).
 - **1-hop integer-ID parent FD cache (`ParentDirFdCache`):** Warm queries verify 50,000+ paths via 1-cycle `cur_dir_id == parent_id` lookup + bare leaf `fstatat` (`AT_SYMLINK_NOFOLLOW`), cutting 50,000-file warm freshness + `def` lookup to **`5.6 ms`** at **`3.6–4.8 MiB` RSS**.
 - **Racy-clean guard:** Any directory or file whose timestamp falls inside the coarse kernel timer window around `[build_start .. build_finish]` is verified by content/directory digest (`SHA-1` Git OID tag or fast content tag) so same-millisecond edits immediately after indexing are never missed.
 
-### 3.3 `ZMAPWTP8` Two-Level 64-Worktree / 500-Process Swarm Pool (`src/index/pool.rs`)
+### 3.3 `ZMAPWTP9` Two-Level 64-Worktree / 500-Process Swarm Pool (`src/index/pool.rs`)
 
 Agent swarms routinely fan out across 16 to 64 linked `git worktree` checkouts sharing `>99%` of source blobs:
 
@@ -76,3 +76,10 @@ Agent swarms routinely fan out across 16 to 64 linked `git worktree` checkouts s
   - `statx` (Linux `4.11+`) automatically falls back to POSIX `fstatat(..., AT_SYMLINK_NOFOLLOW)`.
   - Portable `flock` + `EINTR` retry with automatic `fcntl(F_SETLK / F_SETLKW)` fallback on DragonFlyBSD, Solaris, and network filesystems returning `ENOSYS` / `EOPNOTSUPP`.
 - **Windows native VFS & lock resilience:** Uses `GetFileInformationByHandle` for real 64-bit `(VolumeSerialNumber, FileIndex)` cycle/freshness IDs, `GetFinalPathNameByHandleW` for zero-`canonicalize` reparse-point escape blocking, `K32GetProcessMemoryInfo` for Peak RSS reporting, and `FILE_FLAG_OPEN_REPARSE_POINT` on private cache files.
+
+---
+
+## 5. Verified GitHub Releases Self-Update & 24h Background Auto-Update (`src/self_update.rs`)
+
+- **Zero external crates:** Uses pure-Rust streaming FIPS 180-4 SHA-256 (`src/auth.rs`) to verify the downloaded archive against the release's `SHA256SUMS` before unpacking, inspects archive entries (`tar -tvzf` + `tar -tzf` or `ZipFile::OpenRead`) to block symlinks, devices, and path traversal, probes `<new_bin> --version`, atomically swaps `zmap` plus any standalone `ctags`/`etags`/`readtags` shims, and refreshes already-wired coding-agent `SKILL.md` files from the bundled release copy.
+- **24h non-blocking background updates:** Enabled by default for standalone user installs (`~/.local/bin`, persisted in `~/.config/zmap/autoupdate` or `%APPDATA%\zmap\autoupdate`) and automatically disabled for package managers (`Nix`, `Homebrew`, `cargo install`, `Scoop`, `Chocolatey`, `WinGet`, `/usr/bin`), local Cargo `target/` builds, CI environments, or `ZMAP_NO_AUTO_UPDATE=1`.

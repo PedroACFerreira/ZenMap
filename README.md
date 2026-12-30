@@ -50,7 +50,7 @@ irm https://raw.githubusercontent.com/PedroACFerreira/ZenMap/main/scripts/instal
 cargo install --git https://github.com/PedroACFerreira/ZenMap.git --locked
 ```
 
-Once installed, `zmap` automatically wires a compact instruction block into **Claude Code, Codex, Cursor, Grok Build, Antigravity, OpenCode, and Aider** (`--no-wire-agents` to skip, `zmap --unwire-agents` to remove cleanly).
+Once installed, `zmap` enables 24h non-blocking SHA-256-verified background auto-updates from GitHub Releases (`--no-auto-update` / `-NoAutoUpdate` to disable, or `zmap --auto-update off`) and wires a compact instruction block into **Claude Code, Codex, Cursor, Grok Build, Antigravity, OpenCode, and Aider** (`--no-wire-agents` to skip, `zmap --unwire-agents` to remove cleanly).
 
 ## Everyday usage
 
@@ -105,13 +105,15 @@ Deep-dive binary layouts and OS compatibility details across Linux (`x86_64`, `a
 ## Safety, diagnostics, & uninstall
 
 ```sh
-zmap --doctor          # Active SIMD tier, cache path, wired agent harnesses, companion tools
-zmap --verify          # Verify every 4 KiB MAC page of the workspace index
-zmap --bench           # Run interleaved cold-build + warm-query self-benchmark
-zmap --cache status    # Inspect, prune (--cache prune), or clear (--cache clear) ~/.cache/zmap/v1
-zmap --stats           # Show local query & token-savings ledger (--telemetry on|off|status)
-zmap --rebuild         # Force a clean index + worktree-pool rebuild
-zmap --unwire-agents   # Cleanly remove ZENMAP blocks from all agent config files
+zmap --update              # Self-update from GitHub Releases (SHA-256 verified; --check to inspect)
+zmap --auto-update status  # Inspect or toggle 24h background auto-update (on | off | status)
+zmap --doctor              # Active SIMD tier, cache path, auto-update, wired harnesses, companions
+zmap --verify              # Verify every 4 KiB MAC page of the workspace index
+zmap --bench               # Run interleaved cold-build + warm-query self-benchmark
+zmap --cache status        # Inspect, prune (--cache prune), or clear (--cache clear) ~/.cache/zmap/v1
+zmap --stats               # Show local query & token-savings ledger (--telemetry on|off|status)
+zmap --rebuild             # Force a clean index + worktree-pool rebuild
+zmap --unwire-agents       # Cleanly remove ZENMAP blocks from all agent config files
 ```
 
 To uninstall completely, run `install.sh --uninstall` on Linux/macOS or `install.ps1 -Uninstall` on Windows, then `rm -rf ~/.cache/zmap` (or `%LOCALAPPDATA%\zmap` on Windows).

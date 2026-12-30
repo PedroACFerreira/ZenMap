@@ -16,7 +16,7 @@ use crate::{
 };
 
 pub const INDEX_MAGIC: &[u8; 8] = b"ZMAPIDX1";
-pub const INDEX_VERSION: u32 = 3;
+pub const INDEX_VERSION: u32 = 4;
 pub const PAGE_SIZE: usize = 4096;
 
 #[cfg(target_endian = "little")]
@@ -204,7 +204,7 @@ pub struct SectionLoc {
     pub count: u64,
 }
 
-/// 128-byte authenticated trailer at the end of `ws_<hash>.zmi`.
+/// 224-byte authenticated trailer at the end of `ws_<hash>.zmi`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct IndexTrailer {
@@ -213,7 +213,6 @@ pub struct IndexTrailer {
     pub arch_tag: u32,
     pub file_id_tag: u64,
     pub created_unix_sec: i64,
-    pub root_path: Span32,
     pub files: SectionLoc,
     pub syms: SectionLoc,
     pub refs: SectionLoc,
@@ -227,12 +226,9 @@ pub struct IndexTrailer {
     pub page_tags_off: u64,
     pub page_count: u64,
     pub tags_table_mac: u64,
-    pub trailer_mac: u64,
 }
 
-// Wait: let's check exact size of IndexTrailer!
-// Let's serialize/deserialize IndexTrailer explicitly to fixed little-endian bytes so layout is 100% deterministic without padding surprises!
-pub const TRAILER_BYTES: usize = 232;
+pub const TRAILER_BYTES: usize = 224;
 
 pub fn encode_trailer(t: &IndexTrailer, key: &AuthKey) -> [u8; TRAILER_BYTES] {
     let mut b = [0u8; TRAILER_BYTES];
@@ -241,8 +237,6 @@ pub fn encode_trailer(t: &IndexTrailer, key: &AuthKey) -> [u8; TRAILER_BYTES] {
     b[12..16].copy_from_slice(&t.arch_tag.to_le_bytes());
     b[16..24].copy_from_slice(&t.file_id_tag.to_le_bytes());
     b[24..32].copy_from_slice(&t.created_unix_sec.to_le_bytes());
-    b[32..36].copy_from_slice(&t.root_path.off.to_le_bytes());
-    b[36..38].copy_from_slice(&t.root_path.len.to_le_bytes());
     let secs = [
         t.files,
         t.syms,
@@ -255,17 +249,17 @@ pub fn encode_trailer(t: &IndexTrailer, key: &AuthKey) -> [u8; TRAILER_BYTES] {
         t.rev_edges,
         t.arena,
     ];
-    let mut p = 40usize;
+    let mut p = 32usize;
     for s in secs {
         b[p..p + 8].copy_from_slice(&s.byte_off.to_le_bytes());
         b[p + 8..p + 16].copy_from_slice(&s.count.to_le_bytes());
         p += 16;
     }
-    b[200..208].copy_from_slice(&t.page_tags_off.to_le_bytes());
-    b[208..216].copy_from_slice(&t.page_count.to_le_bytes());
-    b[216..224].copy_from_slice(&t.tags_table_mac.to_le_bytes());
-    let mac = siphash24_keyed(key, &b[..224]);
-    b[224..232].copy_from_slice(&mac.to_le_bytes());
+    b[192..200].copy_from_slice(&t.page_tags_off.to_le_bytes());
+    b[200..208].copy_from_slice(&t.page_count.to_le_bytes());
+    b[208..216].copy_from_slice(&t.tags_table_mac.to_le_bytes());
+    let mac = siphash24_keyed(key, &b[..216]);
+    b[216..224].copy_from_slice(&mac.to_le_bytes());
     b
 }
 
@@ -273,47 +267,38 @@ pub fn decode_trailer(b: &[u8; TRAILER_BYTES], key: &AuthKey) -> Option<IndexTra
     if &b[0..8] != INDEX_MAGIC {
         return None;
     }
-    let expected = u64::from_le_bytes(b[224..232].try_into().ok()?);
-    let actual = siphash24_keyed(key, &b[..224]);
+    let expected = sys::le_u64(b, 216);
+    let actual = siphash24_keyed(key, &b[..216]);
     // Constant-time comparison
     if (expected ^ actual) != 0 {
         return None;
     }
-    let version = u32::from_le_bytes(b[8..12].try_into().ok()?);
-    let arch_tag = u32::from_le_bytes(b[12..16].try_into().ok()?);
+    let version = sys::le_u32(b, 8);
+    let arch_tag = sys::le_u32(b, 12);
     if version != INDEX_VERSION || arch_tag != ARCH_TAG {
         return None;
     }
-    let rd_sec = |off: usize| -> SectionLoc {
-        SectionLoc {
-            byte_off: u64::from_le_bytes(b[off..off + 8].try_into().unwrap()),
-            count: u64::from_le_bytes(b[off + 8..off + 16].try_into().unwrap()),
-        }
-    };
+    let rd_sec =
+        |off: usize| SectionLoc { byte_off: sys::le_u64(b, off), count: sys::le_u64(b, off + 8) };
     Some(IndexTrailer {
         magic: *INDEX_MAGIC,
         version,
         arch_tag,
-        file_id_tag: u64::from_le_bytes(b[16..24].try_into().ok()?),
-        created_unix_sec: i64::from_le_bytes(b[24..32].try_into().ok()?),
-        root_path: Span32::new(
-            u32::from_le_bytes(b[32..36].try_into().ok()?),
-            u16::from_le_bytes(b[36..38].try_into().ok()?),
-        ),
-        files: rd_sec(40),
-        syms: rd_sec(56),
-        refs: rd_sec(72),
-        sym_hash_slots: rd_sec(88),
-        sym_postings: rd_sec(104),
-        ref_hash_slots: rd_sec(120),
-        ref_postings: rd_sec(136),
-        dep_edges: rd_sec(152),
-        rev_edges: rd_sec(168),
-        arena: rd_sec(184),
-        page_tags_off: u64::from_le_bytes(b[200..208].try_into().ok()?),
-        page_count: u64::from_le_bytes(b[208..216].try_into().ok()?),
-        tags_table_mac: u64::from_le_bytes(b[216..224].try_into().ok()?),
-        trailer_mac: expected,
+        file_id_tag: sys::le_u64(b, 16),
+        created_unix_sec: sys::le_i64(b, 24),
+        files: rd_sec(32),
+        syms: rd_sec(48),
+        refs: rd_sec(64),
+        sym_hash_slots: rd_sec(80),
+        sym_postings: rd_sec(96),
+        ref_hash_slots: rd_sec(112),
+        ref_postings: rd_sec(128),
+        dep_edges: rd_sec(144),
+        rev_edges: rd_sec(160),
+        arena: rd_sec(176),
+        page_tags_off: sys::le_u64(b, 192),
+        page_count: sys::le_u64(b, 200),
+        tags_table_mac: sys::le_u64(b, 208),
     })
 }
 
@@ -343,11 +328,6 @@ impl PagedIndexWriter {
         // Leading 8-byte magic header so `file` / quick inspection identifies `ZMAPIDX1`
         w.write_bytes(INDEX_MAGIC)?;
         Ok(w)
-    }
-
-    #[inline]
-    pub fn position(&self) -> u64 {
-        self.pos
     }
 
     pub fn align_to(&mut self, align: usize) -> io::Result<u64> {
@@ -508,24 +488,45 @@ impl MappedIndex {
         }
         let first_page = byte_off / PAGE_SIZE;
         let last_page = (end - 1) / PAGE_SIZE;
+        let first_word = first_page >> 6;
+        let last_word = last_page >> 6;
         let tags_base = self.trailer.page_tags_off as usize;
 
-        for p in first_page..=last_page {
-            let word_idx = p >> 6;
-            let bit_mask = 1u64 << (p & 63);
-            if (self.verified_bits[word_idx].load(Ordering::Acquire) & bit_mask) == 0 {
+        for word_idx in first_word..=last_word {
+            let word = &self.verified_bits[word_idx];
+            let known = word.load(Ordering::Acquire);
+            if known == u64::MAX {
+                continue;
+            }
+            let lo_bit = if word_idx == first_word { first_page & 63 } else { 0 };
+            let hi_bit = if word_idx == last_word { last_page & 63 } else { 63 };
+            let width = (hi_bit - lo_bit + 1) as u32;
+            let span_mask = if width == 64 { u64::MAX } else { ((1u64 << width) - 1) << lo_bit };
+            let mut missing = span_mask & !known;
+            if missing == 0 {
+                continue;
+            }
+            let base_page = word_idx << 6;
+            let mut new_bits = 0u64;
+            while missing != 0 {
+                let bit = missing.trailing_zeros() as usize;
+                let p = base_page + bit;
                 let p_off = p * PAGE_SIZE;
                 let page_bytes = &self.mmap[p_off..p_off + PAGE_SIZE];
-                let tag_off = tags_base + p * 8;
-                let expected =
-                    u64::from_le_bytes(self.mmap[tag_off..tag_off + 8].try_into().unwrap());
+                let expected = sys::le_u64(&self.mmap, tags_base + p * 8);
                 let actual =
                     page_mac_tag(&self.key, self.trailer.file_id_tag, p as u32, page_bytes);
                 if (expected ^ actual) != 0 {
+                    if new_bits != 0 {
+                        word.fetch_or(new_bits, Ordering::Release);
+                    }
                     return Err(IndexCorruptError::BadPageMac(p as u32));
                 }
-                self.verified_bits[word_idx].fetch_or(bit_mask, Ordering::Release);
+                let mask = 1u64 << bit;
+                new_bits |= mask;
+                missing &= !mask;
             }
+            word.fetch_or(new_bits, Ordering::Release);
         }
         Ok(&self.mmap[byte_off..end])
     }
@@ -636,11 +637,6 @@ impl MappedIndex {
         self.pod_slice(self.trailer.dep_edges, df.imp_edge_start, df.imp_edge_count as u32)
     }
 
-    #[inline]
-    pub fn all_reverse_deps(&self) -> Result<&[DiskDepEdge], IndexCorruptError> {
-        self.pod_slice(self.trailer.rev_edges, 0, self.trailer.rev_edges.count as u32)
-    }
-
     /// Zero-heap `O(log E)` lookup of reverse import edges targeting `to_file` (faulting ONLY the
     /// matching 4-KiB page(s) instead of materializing a full-monorepo `HashMap`).
     pub fn reverse_importers_of(&self, to_file: u32) -> Result<&[DiskDepEdge], IndexCorruptError> {
@@ -715,14 +711,19 @@ impl MappedIndex {
         std::str::from_utf8(bytes).map_err(|_| IndexCorruptError::BadHeaderOrTrailer)
     }
 
-    /// Looks up all `sym_id`s whose symbol name hashes to `fnv1a_64(name)` AND byte-matches `name`.
-    pub fn lookup_syms_by_name(
+    fn lookup_by_name_hash<F>(
         &self,
+        slots_sec: SectionLoc,
+        postings_sec: SectionLoc,
         name: &str,
         out: &mut Vec<u32>,
-    ) -> Result<(), IndexCorruptError> {
-        let slots_cnt = usize::try_from(self.trailer.sym_hash_slots.count)
-            .map_err(|_| IndexCorruptError::OutOfBounds)?;
+        mut item_name_eq: F,
+    ) -> Result<(), IndexCorruptError>
+    where
+        F: FnMut(u32) -> Result<bool, IndexCorruptError>,
+    {
+        let slots_cnt =
+            usize::try_from(slots_sec.count).map_err(|_| IndexCorruptError::OutOfBounds)?;
         if slots_cnt == 0 || !slots_cnt.is_power_of_two() {
             return Ok(());
         }
@@ -730,17 +731,15 @@ impl MappedIndex {
         let mask = slots_cnt - 1;
         let mut idx = (h as usize) & mask;
         for _ in 0..slots_cnt {
-            let slot: HashPostingSlot = self.pod_item(self.trailer.sym_hash_slots, idx as u32)?;
+            let slot: HashPostingSlot = self.pod_item(slots_sec, idx as u32)?;
             if slot.key_hash == 0 {
                 break;
             }
             if slot.key_hash == h {
-                let ids: &[u32] =
-                    self.pod_slice(self.trailer.sym_postings, slot.start, slot.count)?;
-                for &sid in ids {
-                    let sym = self.sym(sid)?;
-                    if self.str_span(sym.name)? == name {
-                        out.push(sid);
+                let ids: &[u32] = self.pod_slice(postings_sec, slot.start, slot.count)?;
+                for &id in ids {
+                    if item_name_eq(id)? {
+                        out.push(id);
                     }
                 }
                 break;
@@ -748,6 +747,21 @@ impl MappedIndex {
             idx = (idx + 1) & mask;
         }
         Ok(())
+    }
+
+    /// Looks up all `sym_id`s whose symbol name hashes to `fnv1a_64(name)` AND byte-matches `name`.
+    pub fn lookup_syms_by_name(
+        &self,
+        name: &str,
+        out: &mut Vec<u32>,
+    ) -> Result<(), IndexCorruptError> {
+        self.lookup_by_name_hash(
+            self.trailer.sym_hash_slots,
+            self.trailer.sym_postings,
+            name,
+            out,
+            |sid| Ok(self.str_span(self.sym(sid)?.name)? == name),
+        )
     }
 
     /// Looks up all `ref_id`s whose referenced symbol name matches `name`.
@@ -756,36 +770,12 @@ impl MappedIndex {
         name: &str,
         out: &mut Vec<u32>,
     ) -> Result<(), IndexCorruptError> {
-        let slots_cnt = usize::try_from(self.trailer.ref_hash_slots.count)
-            .map_err(|_| IndexCorruptError::OutOfBounds)?;
-        if slots_cnt == 0 || !slots_cnt.is_power_of_two() {
-            return Ok(());
-        }
-        let h = non_zero_hash(fnv1a_64(name.as_bytes()));
-        let mask = slots_cnt - 1;
-        let mut idx = (h as usize) & mask;
-        for _ in 0..slots_cnt {
-            let slot: HashPostingSlot = self.pod_item(self.trailer.ref_hash_slots, idx as u32)?;
-            if slot.key_hash == 0 {
-                break;
-            }
-            if slot.key_hash == h {
-                let ids: &[u32] =
-                    self.pod_slice(self.trailer.ref_postings, slot.start, slot.count)?;
-                for &rid in ids {
-                    let r = self.rref(rid)?;
-                    if self.str_span(r.name())? == name {
-                        out.push(rid);
-                    }
-                }
-                break;
-            }
-            idx = (idx + 1) & mask;
-        }
-        Ok(())
-    }
-
-    pub fn byte_len(&self) -> u64 {
-        self.mmap.len() as u64
+        self.lookup_by_name_hash(
+            self.trailer.ref_hash_slots,
+            self.trailer.ref_postings,
+            name,
+            out,
+            |rid| Ok(self.str_span(self.rref(rid)?.name())? == name),
+        )
     }
 }

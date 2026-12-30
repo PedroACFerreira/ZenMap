@@ -18,6 +18,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Universal 16-target OS, CPU, and legacy-Linux portability:**
   - Zero-`glibc` static `musl` binaries (`x86_64`, `aarch64`, 32-bit `i686`, `armv7hf`, `riscv64gc`, `ppc64le`) alongside `gnu`, macOS (`arm64` / `x86_64`), Windows (`x86_64` / `aarch64` with native 64-bit `GetFileInformationByHandle` file IDs and `GetFinalPathNameByHandleW` reparse-escape protection), FreeBSD, NetBSD, OpenBSD, DragonFlyBSD, Illumos/Solaris (`fcntl` fallback), and Android Bionic.
   - Verified live on Debian 9 Stretch (`glibc 2.24`), Alpine Linux (`musl`), 32-bit `i686`, ARM64 `NEON`, ARMv7, 64-bit RISC-V, legacy `SSE2`-only `x86_64`, and Windows `x86_64`, with automatic syscall fallback for Linux kernels `< 5.6` (`openat2`) and `< 4.11` (`statx`).
-- **Companion ecosystem & legacy shims:**
+- **Companion ecosystem, verified GitHub Releases auto-update & legacy shims:**
+  - `--update [--check] [--force]` and 24h non-blocking `--auto-update [on|off|status]` backed by pure-Rust FIPS 180-4 SHA-256 archive verification (`SHA256SUMS`), pre-unpack symlink/traversal sanitization, and package-manager safety detection.
   - `--audit-agents [--fix]` and `--unwire-agents` idempotent marker-block wiring for Claude Code, Codex CLI, Cursor, Grok Build, Antigravity, OpenCode, and Aider.
   - `--doctor`, `--verify`, `--bench`, `--stats`, `--cache status|prune|clear`, `--rebuild`, and Universal Ctags (`ctags` / `etags`) + `readtags` `argv[0]` drop-in compatibility.

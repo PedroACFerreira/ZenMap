@@ -10,6 +10,7 @@ pub fn hex128(v: u128) -> String {
     format!("{v:032x}")
 }
 use std::{
+    fmt::Write as _,
     fs::{self, OpenOptions},
     io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
@@ -18,7 +19,8 @@ use std::{
 };
 
 use crate::sys::{
-    atomic_replace_file, create_private_dir_all, le_u64, open_private_rw, open_private_temp,
+    atomic_replace_file, create_private_dir_all, le_u64, open_nosym_ro, open_private_rw,
+    open_private_temp,
 };
 
 #[inline(always)]
@@ -48,17 +50,6 @@ pub const fn fnv1a_64_finish(h: u64) -> u64 {
 #[inline]
 pub const fn fnv1a_64(bytes: &[u8]) -> u64 {
     fnv1a_64_finish(fnv1a_64_step(FNV1A_64_INIT, bytes))
-}
-
-#[inline]
-pub const fn fnv1a_64_lower(bytes: &[u8]) -> u64 {
-    let (mut h, mut i) = (0xcbf2_9ce4_8422_2325u64, 0usize);
-    while i < bytes.len() {
-        let b = bytes[i].to_ascii_lowercase();
-        h = (h ^ (b as u64)).wrapping_mul(0x0000_0100_0000_01b3);
-        i += 1;
-    }
-    if h == 0 { 1 } else { h }
 }
 
 #[inline]
@@ -132,7 +123,7 @@ pub fn fast_racy_hash31(bytes: &[u8]) -> u32 {
 }
 
 /// Computes a collision-resistant 20-byte content fingerprint (`[nh0_le8, nh1_le8, len_le4 | 0x8000_0000]`)
-/// using two independent 256-bit NH-SipHash24 passes (`keyed_fast_hash64`, ~22 GB/s), tagged in byte 19
+/// using a single memory pass driving two independent 256-bit NH-SipHash24 accumulators, tagged in byte 19
 /// to stay domain-separated from 20-byte Git SHA-1 blob OIDs.
 pub fn content_fp20(bytes: &[u8]) -> [u8; 20] {
     const FP_KEY_A: [u8; 32] = [
@@ -145,8 +136,49 @@ pub fn content_fp20(bytes: &[u8]) -> [u8; 20] {
         0x6c, 0xc0, 0xac, 0x29, 0xb7, 0xc9, 0x7c, 0x50, 0xdd, 0x3f, 0x84, 0xd5, 0xb5, 0xb5, 0x47,
         0x09, 0x17,
     ];
-    let h0 = keyed_fast_hash64(&FP_KEY_A, 0x4650_3230_4100_0001, bytes);
-    let h1 = keyed_fast_hash64(&FP_KEY_B, 0x4650_3230_4200_0002, bytes);
+    const DOM_A: u64 = 0x4650_3230_4100_0001;
+    const DOM_B: u64 = 0x4650_3230_4200_0002;
+    const KA: [u64; 8] = nh_derive_keys(&FP_KEY_A, DOM_A);
+    const KB: [u64; 8] = nh_derive_keys(&FP_KEY_B, DOM_B);
+
+    let len64 = bytes.len() as u64;
+    let (mut a0, mut a1, mut a2, mut a3) =
+        (KA[0] ^ len64, KA[1].rotate_left(17), KA[2].rotate_left(33), KA[3].rotate_left(49));
+    let (mut b0, mut b1, mut b2, mut b3) =
+        (KB[0] ^ len64, KB[1].rotate_left(17), KB[2].rotate_left(33), KB[3].rotate_left(49));
+
+    let (blocks, rest) = bytes.as_chunks::<64>();
+    for b in blocks {
+        let (w0, w1, w2, w3) = (le_u64(b, 0), le_u64(b, 8), le_u64(b, 16), le_u64(b, 24));
+        let (w4, w5, w6, w7) = (le_u64(b, 32), le_u64(b, 40), le_u64(b, 48), le_u64(b, 56));
+        a0 = nh_acc(a0, 29, w0, KA[0], w1, KA[4]);
+        a1 = nh_acc(a1, 31, w2, KA[1], w3, KA[5]);
+        a2 = nh_acc(a2, 37, w4, KA[2], w5, KA[6]);
+        a3 = nh_acc(a3, 43, w6, KA[3], w7, KA[7]);
+        b0 = nh_acc(b0, 29, w0, KB[0], w1, KB[4]);
+        b1 = nh_acc(b1, 31, w2, KB[1], w3, KB[5]);
+        b2 = nh_acc(b2, 37, w4, KB[2], w5, KB[6]);
+        b3 = nh_acc(b3, 43, w6, KB[3], w7, KB[7]);
+    }
+    let (chunks, rem) = rest.as_chunks::<8>();
+    for (i, ch) in chunks.iter().enumerate() {
+        let w = u64::from_le_bytes(*ch);
+        let idx = 4 + (i & 3);
+        a0 = a0.rotate_left(23).wrapping_add(fold_mul128(w.wrapping_add(a0 ^ KA[0]), KA[idx]));
+        b0 = b0.rotate_left(23).wrapping_add(fold_mul128(w.wrapping_add(b0 ^ KB[0]), KB[idx]));
+    }
+    if !rem.is_empty() {
+        let tw = tail_u64(rem);
+        let rlen_hi = (rem.len() as u64) << 56;
+        a1 = a1
+            .rotate_left(19)
+            .wrapping_add(fold_mul128(tw.wrapping_add(a1 ^ KA[1]), KA[7] ^ rlen_hi));
+        b1 = b1
+            .rotate_left(19)
+            .wrapping_add(fold_mul128(tw.wrapping_add(b1 ^ KB[1]), KB[7] ^ rlen_hi));
+    }
+    let h0 = nh_finalize(&FP_KEY_A, [a0, a1, a2, a3, DOM_A, len64]);
+    let h1 = nh_finalize(&FP_KEY_B, [b0, b1, b2, b3, DOM_B, len64]);
     let mut out = [0u8; 20];
     out[0..8].copy_from_slice(&h0.to_le_bytes());
     out[8..16].copy_from_slice(&h1.to_le_bytes());
@@ -174,6 +206,47 @@ pub fn random_build_tag(seed_bytes: &[u8]) -> u64 {
 }
 
 #[inline(always)]
+const fn const_le_u64(b: &[u8; 32], off: usize) -> u64 {
+    u64::from_le_bytes([
+        b[off],
+        b[off + 1],
+        b[off + 2],
+        b[off + 3],
+        b[off + 4],
+        b[off + 5],
+        b[off + 6],
+        b[off + 7],
+    ])
+}
+
+#[inline(always)]
+const fn nh_derive_keys(secret: &[u8; 32], domain: u64) -> [u64; 8] {
+    let k0 = const_le_u64(secret, 0) ^ 0xa076_1d64_78bd_642f ^ domain;
+    let k1 = const_le_u64(secret, 8) ^ 0xe703_7ed1_a0b4_28db;
+    let k2 = const_le_u64(secret, 16) ^ 0x8ebc_6af0_9c88_c6e3 ^ domain.rotate_left(32);
+    let k3 = const_le_u64(secret, 24) ^ 0x5899_65cc_7537_4cc3;
+    [
+        k0,
+        k1,
+        k2,
+        k3,
+        k0.rotate_left(29).wrapping_add(0x1d8e_4e27_c47d_124f),
+        k1.rotate_left(31).wrapping_add(0x9e37_79b9_7f4a_7c15),
+        k2.rotate_left(37).wrapping_add(0xbf58_476d_1ce4_e5b9),
+        k3.rotate_left(43).wrapping_add(0x94d0_49bb_1331_11eb),
+    ]
+}
+
+#[inline(always)]
+fn nh_finalize(secret: &[u8; 32], words: [u64; 6]) -> u64 {
+    let mut out = [0u8; 48];
+    for (i, v) in words.into_iter().enumerate() {
+        out[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    siphash24_keyed(secret, &out)
+}
+
+#[inline(always)]
 fn nh_acc(s: u64, rot: u32, w0: u64, k_lo: u64, w1: u64, k_hi: u64) -> u64 {
     s.rotate_left(rot).wrapping_add(fold_mul128(w0.wrapping_add(s ^ k_lo), w1.wrapping_add(k_hi)))
 }
@@ -181,43 +254,31 @@ fn nh_acc(s: u64, rot: u32, w0: u64, k_lo: u64, w1: u64, k_hi: u64) -> u64 {
 /// 8-lane 64-byte superscalar NH-style multiply-fold hash keyed from 256-bit `secret` and
 /// finalized through `siphash24_keyed`.
 pub fn keyed_fast_hash64(secret: &[u8; 32], domain: u64, bytes: &[u8]) -> u64 {
-    let k0 = le_u64(secret, 0) ^ 0xa076_1d64_78bd_642f ^ domain;
-    let k1 = le_u64(secret, 8) ^ 0xe703_7ed1_a0b4_28db;
-    let k2 = le_u64(secret, 16) ^ 0x8ebc_6af0_9c88_c6e3 ^ domain.rotate_left(32);
-    let k3 = le_u64(secret, 24) ^ 0x5899_65cc_7537_4cc3;
-    let k4 = k0.rotate_left(29).wrapping_add(0x1d8e_4e27_c47d_124f);
-    let k5 = k1.rotate_left(31).wrapping_add(0x9e37_79b9_7f4a_7c15);
-    let k6 = k2.rotate_left(37).wrapping_add(0xbf58_476d_1ce4_e5b9);
-    let k7 = k3.rotate_left(43).wrapping_add(0x94d0_49bb_1331_11eb);
-
-    let mut s0 = k0 ^ (bytes.len() as u64);
-    let (mut s1, mut s2, mut s3) = (k1.rotate_left(17), k2.rotate_left(33), k3.rotate_left(49));
+    let k = nh_derive_keys(secret, domain);
+    let mut s0 = k[0] ^ (bytes.len() as u64);
+    let (mut s1, mut s2, mut s3) =
+        (k[1].rotate_left(17), k[2].rotate_left(33), k[3].rotate_left(49));
 
     let (blocks, rest) = bytes.as_chunks::<64>();
     for b in blocks {
-        s0 = nh_acc(s0, 29, le_u64(b, 0), k0, le_u64(b, 8), k4);
-        s1 = nh_acc(s1, 31, le_u64(b, 16), k1, le_u64(b, 24), k5);
-        s2 = nh_acc(s2, 37, le_u64(b, 32), k2, le_u64(b, 40), k6);
-        s3 = nh_acc(s3, 43, le_u64(b, 48), k3, le_u64(b, 56), k7);
+        s0 = nh_acc(s0, 29, le_u64(b, 0), k[0], le_u64(b, 8), k[4]);
+        s1 = nh_acc(s1, 31, le_u64(b, 16), k[1], le_u64(b, 24), k[5]);
+        s2 = nh_acc(s2, 37, le_u64(b, 32), k[2], le_u64(b, 40), k[6]);
+        s3 = nh_acc(s3, 43, le_u64(b, 48), k[3], le_u64(b, 56), k[7]);
     }
     let (chunks, rem) = rest.as_chunks::<8>();
     for (i, ch) in chunks.iter().enumerate() {
         let w = u64::from_le_bytes(*ch);
-        s0 = s0
-            .rotate_left(23)
-            .wrapping_add(fold_mul128(w.wrapping_add(s0 ^ k0), [k4, k5, k6, k7][i & 3]));
+        s0 =
+            s0.rotate_left(23).wrapping_add(fold_mul128(w.wrapping_add(s0 ^ k[0]), k[4 + (i & 3)]));
     }
     if !rem.is_empty() {
         s1 = s1.rotate_left(19).wrapping_add(fold_mul128(
-            tail_u64(rem).wrapping_add(s1 ^ k1),
-            k7 ^ ((rem.len() as u64) << 56),
+            tail_u64(rem).wrapping_add(s1 ^ k[1]),
+            k[7] ^ ((rem.len() as u64) << 56),
         ));
     }
-    let mut out = [0u8; 48];
-    for (i, v) in [s0, s1, s2, s3, domain, bytes.len() as u64].into_iter().enumerate() {
-        out[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
-    }
-    siphash24_keyed(secret, &out)
+    nh_finalize(secret, [s0, s1, s2, s3, domain, bytes.len() as u64])
 }
 
 pub fn siphash24_keyed(secret: &[u8; 32], data: &[u8]) -> u64 {
@@ -284,6 +345,48 @@ static SECRET_CACHE: Mutex<Option<(PathBuf, [u8; 32])>> = Mutex::new(None);
 fn fill_os_csprng(fresh: &mut [u8; 32]) -> bool {
     #[cfg(unix)]
     {
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "freebsd",
+            target_os = "dragonfly"
+        ))]
+        {
+            let mut off = 0usize;
+            while off < fresh.len() {
+                let n = unsafe {
+                    libc::getrandom(
+                        fresh.as_mut_ptr().add(off) as *mut libc::c_void,
+                        fresh.len() - off,
+                        0,
+                    )
+                };
+                if n > 0 {
+                    off += n as usize;
+                } else if n < 0 && std::io::Error::last_os_error().kind() == ErrorKind::Interrupted
+                {
+                    continue;
+                } else {
+                    break;
+                }
+            }
+            if off == fresh.len() && *fresh != [0u8; 32] {
+                return true;
+            }
+        }
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        ))]
+        {
+            let rc =
+                unsafe { libc::getentropy(fresh.as_mut_ptr() as *mut libc::c_void, fresh.len()) };
+            if rc == 0 && *fresh != [0u8; 32] {
+                return true;
+            }
+        }
         OpenOptions::new()
             .read(true)
             .open("/dev/urandom")
@@ -410,11 +513,6 @@ pub fn cache_secret_for_dir(dir: &Path) -> Option<[u8; 32]> {
     Some(k)
 }
 
-#[inline]
-pub fn cache_secret_for_file(cache_file: &Path) -> Option<[u8; 32]> {
-    cache_secret_for_dir(cache_file.parent()?)
-}
-
 /// Computes the exact 20-byte Git SHA-1 blob OID (`SHA1("blob <len>\0" || content)`) in pure
 /// allocation-free Rust so racy same-jiffy `.git/index` entries (`git worktree add`, `git commit`)
 /// verify cleanly against `.git/index` without spawning `git` or reparsing!
@@ -513,6 +611,112 @@ pub fn git_blob_sha1(content: &[u8]) -> [u8; 20] {
     out
 }
 
+/// Pure-Rust FIPS 180-4 streaming SHA-256 hex digest (`64` lowercase hex chars).
+pub(crate) fn sha256_hex(mut src: impl std::io::Read) -> std::io::Result<String> {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    #[inline(always)]
+    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for (i, &chunk) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(chunk);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (st, add) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *st = st.wrapping_add(add);
+        }
+    }
+
+    let mut state: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let mut blk = [0u8; 64];
+    let mut blk_len = 0usize;
+    let mut total_bytes = 0u64;
+    let mut io_buf = [0u8; 16 * 1024];
+
+    loop {
+        let n = match src.read(&mut io_buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        total_bytes = total_bytes.wrapping_add(n as u64);
+        let mut rem = &io_buf[..n];
+        if blk_len > 0 && blk_len + rem.len() >= 64 {
+            let take = 64 - blk_len;
+            blk[blk_len..64].copy_from_slice(&rem[..take]);
+            compress(&mut state, &blk);
+            rem = &rem[take..];
+            blk_len = 0;
+        }
+        if blk_len == 0 {
+            let (full, tail) = rem.as_chunks::<64>();
+            for b in full {
+                compress(&mut state, b);
+            }
+            rem = tail;
+        }
+        blk[blk_len..blk_len + rem.len()].copy_from_slice(rem);
+        blk_len += rem.len();
+    }
+
+    blk[blk_len] = 0x80;
+    blk_len += 1;
+    if blk_len > 56 {
+        blk[blk_len..64].fill(0);
+        compress(&mut state, &blk);
+        blk_len = 0;
+    }
+    blk[blk_len..56].fill(0);
+    blk[56..64].copy_from_slice(&(total_bytes.wrapping_mul(8)).to_be_bytes());
+    compress(&mut state, &blk);
+
+    let mut hex = String::with_capacity(64);
+    for word in state {
+        let _ = write!(hex, "{word:08x}");
+    }
+    Ok(hex)
+}
+
+pub(crate) fn sha256_file_hex(path: &Path) -> std::io::Result<String> {
+    sha256_hex(open_nosym_ro(path)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -525,5 +729,21 @@ mod tests {
         b[15] = 0x80; // 1u64 << 63 in word 1
         assert_ne!(fast_hash64_seeded(0, &a), fast_hash64_seeded(0, &b));
         assert_ne!(content_fp20(&a), content_fp20(&b));
+    }
+
+    #[test]
+    fn sha256_fips_180_4_vectors() {
+        assert_eq!(
+            sha256_hex(&b"abc"[..]).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(&b""[..]).unwrap(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(&b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"[..]).unwrap(),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
     }
 }

@@ -80,24 +80,43 @@ pub fn active_simd_label() -> &'static str {
     }
 }
 
+const IDENT_LUT: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let c = b as u8;
+        if c.is_ascii_alphabetic() || c == b'_' || c >= 0x80 {
+            t[b] |= 1;
+        }
+        if c.is_ascii_digit() {
+            t[b] |= 2;
+        }
+        if c == b'$' {
+            t[b] |= 4;
+        }
+        b += 1;
+    }
+    t
+};
+
 #[inline(always)]
 pub fn is_ident_start(b: u8) -> bool {
-    b.is_ascii_alphabetic() || b == b'_' || b == b'$' || b >= 0x80
+    (IDENT_LUT[b as usize] & 5) != 0
 }
 
 #[inline(always)]
 pub fn is_ident_cont(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
+    (IDENT_LUT[b as usize] & 7) != 0
 }
 
 #[inline(always)]
 pub fn is_ident_start_no_dollar(b: u8) -> bool {
-    b.is_ascii_alphabetic() || b == b'_' || b >= 0x80
+    (IDENT_LUT[b as usize] & 1) != 0
 }
 
 #[inline(always)]
 pub fn is_ident_cont_no_dollar(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
+    (IDENT_LUT[b as usize] & 3) != 0
 }
 
 // ==================== 64-BIT SWAR (8 B/ITER, ENDIAN-CLEAN) ====================
@@ -173,9 +192,8 @@ fn find_byte3_swar(hay: &[u8], b1: u8, b2: u8, b3: u8) -> usize {
     let (mut i, len) = (0usize, hay.len());
     while i + 8 <= len {
         let w = u64::from_le_bytes(hay[i..i + 8].try_into().unwrap());
-        let m = swar_has_zero_mask(w ^ v1)
-            | swar_has_zero_mask(w ^ v2)
-            | swar_has_zero_mask(w ^ v3);
+        let m =
+            swar_has_zero_mask(w ^ v1) | swar_has_zero_mask(w ^ v2) | swar_has_zero_mask(w ^ v3);
         if m != 0 {
             return i + (m.trailing_zeros() >> 3) as usize;
         }
@@ -202,10 +220,10 @@ unsafe fn neon_movemask_nibble(eq: core::arch::aarch64::uint8x16_t) -> u64 {
 }
 
 // ==================== X86_64 & X86 (AVX-512 / AVX2 / SSE2) ====================
-#[cfg(target_arch = "x86_64")]
-use core::arch::x86_64 as x86_intr;
 #[cfg(target_arch = "x86")]
 use core::arch::x86 as x86_intr;
+#[cfg(target_arch = "x86_64")]
+use core::arch::x86_64 as x86_intr;
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw")]
@@ -353,8 +371,7 @@ pub fn line_for_offset(line_offs: &[u32], byte_off: u32, hint: &mut usize) -> u3
 #[target_feature(enable = "sse2")]
 unsafe fn find_byte3_sse2_from(hay: &[u8], mut i: usize, b1: u8, b2: u8, b3: u8) -> usize {
     use x86_intr::*;
-    let (v1, v2, v3) =
-        (_mm_set1_epi8(b1 as i8), _mm_set1_epi8(b2 as i8), _mm_set1_epi8(b3 as i8));
+    let (v1, v2, v3) = (_mm_set1_epi8(b1 as i8), _mm_set1_epi8(b2 as i8), _mm_set1_epi8(b3 as i8));
     let len = hay.len();
     while i + 16 <= len {
         let chunk = unsafe { _mm_loadu_si128(hay.as_ptr().add(i) as *const __m128i) };
@@ -378,6 +395,29 @@ unsafe fn find_byte3_sse2_from(hay: &[u8], mut i: usize, b1: u8, b2: u8, b3: u8)
     len
 }
 
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[target_feature(enable = "avx2")]
+unsafe fn find_byte3_avx2_from(hay: &[u8], mut i: usize, b1: u8, b2: u8, b3: u8) -> Option<usize> {
+    use x86_intr::*;
+    let (v1, v2, v3) =
+        (_mm256_set1_epi8(b1 as i8), _mm256_set1_epi8(b2 as i8), _mm256_set1_epi8(b3 as i8));
+    let len = hay.len();
+    while i + 32 <= len {
+        let chunk = unsafe { _mm256_loadu_si256(hay.as_ptr().add(i) as *const __m256i) };
+        let any = _mm256_or_si256(
+            _mm256_or_si256(_mm256_cmpeq_epi8(chunk, v1), _mm256_cmpeq_epi8(chunk, v2)),
+            _mm256_cmpeq_epi8(chunk, v3),
+        );
+        let m = _mm256_movemask_epi8(any) as u32;
+        if m != 0 {
+            return Some(i + m.trailing_zeros() as usize);
+        }
+        i += 32;
+    }
+    let pos = unsafe { find_byte3_sse2_from(hay, i, b1, b2, b3) };
+    (pos < len).then_some(pos)
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx2")]
 unsafe fn find_byte3_avx512(hay: &[u8], b1: u8, b2: u8, b3: u8) -> usize {
@@ -395,44 +435,13 @@ unsafe fn find_byte3_avx512(hay: &[u8], b1: u8, b2: u8, b3: u8) -> usize {
         }
         i += 64;
     }
-    if i + 32 <= len {
-        let chunk = unsafe { _mm256_loadu_si256(hay.as_ptr().add(i) as *const __m256i) };
-        let any = _mm256_or_si256(
-            _mm256_or_si256(
-                _mm256_cmpeq_epi8(chunk, _mm256_set1_epi8(b1 as i8)),
-                _mm256_cmpeq_epi8(chunk, _mm256_set1_epi8(b2 as i8)),
-            ),
-            _mm256_cmpeq_epi8(chunk, _mm256_set1_epi8(b3 as i8)),
-        );
-        let m = _mm256_movemask_epi8(any) as u32;
-        if m != 0 {
-            return i + m.trailing_zeros() as usize;
-        }
-        i += 32;
-    }
-    unsafe { find_byte3_sse2_from(hay, i, b1, b2, b3) }
+    unsafe { find_byte3_avx2_from(hay, i, b1, b2, b3) }.unwrap_or(len)
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 #[target_feature(enable = "avx2")]
 unsafe fn find_byte3_avx2(hay: &[u8], b1: u8, b2: u8, b3: u8) -> usize {
-    use x86_intr::*;
-    let (v1, v2, v3) =
-        (_mm256_set1_epi8(b1 as i8), _mm256_set1_epi8(b2 as i8), _mm256_set1_epi8(b3 as i8));
-    let (mut i, len) = (0usize, hay.len());
-    while i + 32 <= len {
-        let chunk = unsafe { _mm256_loadu_si256(hay.as_ptr().add(i) as *const __m256i) };
-        let any = _mm256_or_si256(
-            _mm256_or_si256(_mm256_cmpeq_epi8(chunk, v1), _mm256_cmpeq_epi8(chunk, v2)),
-            _mm256_cmpeq_epi8(chunk, v3),
-        );
-        let m = _mm256_movemask_epi8(any) as u32;
-        if m != 0 {
-            return i + m.trailing_zeros() as usize;
-        }
-        i += 32;
-    }
-    unsafe { find_byte3_sse2_from(hay, i, b1, b2, b3) }
+    unsafe { find_byte3_avx2_from(hay, 0, b1, b2, b3) }.unwrap_or(hay.len())
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
@@ -458,6 +467,24 @@ unsafe fn find_byte1_sse2_from(hay: &[u8], mut i: usize, b1: u8) -> usize {
     len
 }
 
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[target_feature(enable = "avx2")]
+unsafe fn find_byte1_avx2_from(hay: &[u8], mut i: usize, b0: u8) -> Option<usize> {
+    use x86_intr::*;
+    let v0 = _mm256_set1_epi8(b0 as i8);
+    let len = hay.len();
+    while i + 32 <= len {
+        let chunk = unsafe { _mm256_loadu_si256(hay.as_ptr().add(i) as *const __m256i) };
+        let m = _mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, v0)) as u32;
+        if m != 0 {
+            return Some(i + m.trailing_zeros() as usize);
+        }
+        i += 32;
+    }
+    let pos = unsafe { find_byte1_sse2_from(hay, i, b0) };
+    (pos < len).then_some(pos)
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx2")]
 unsafe fn find_byte1_avx512(hay: &[u8], b1: u8) -> usize {
@@ -472,32 +499,13 @@ unsafe fn find_byte1_avx512(hay: &[u8], b1: u8) -> usize {
         }
         i += 64;
     }
-    if i + 32 <= len {
-        let chunk = unsafe { _mm256_loadu_si256(hay.as_ptr().add(i) as *const __m256i) };
-        let m = _mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, _mm256_set1_epi8(b1 as i8))) as u32;
-        if m != 0 {
-            return i + m.trailing_zeros() as usize;
-        }
-        i += 32;
-    }
-    unsafe { find_byte1_sse2_from(hay, i, b1) }
+    unsafe { find_byte1_avx2_from(hay, i, b1) }.unwrap_or(len)
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 #[target_feature(enable = "avx2")]
 unsafe fn find_byte1_avx2(hay: &[u8], b1: u8) -> usize {
-    use x86_intr::*;
-    let v1 = _mm256_set1_epi8(b1 as i8);
-    let (mut i, len) = (0usize, hay.len());
-    while i + 32 <= len {
-        let chunk = unsafe { _mm256_loadu_si256(hay.as_ptr().add(i) as *const __m256i) };
-        let m = _mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, v1)) as u32;
-        if m != 0 {
-            return i + m.trailing_zeros() as usize;
-        }
-        i += 32;
-    }
-    unsafe { find_byte1_sse2_from(hay, i, b1) }
+    unsafe { find_byte1_avx2_from(hay, 0, b1) }.unwrap_or(hay.len())
 }
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
@@ -716,11 +724,13 @@ unsafe fn skip_ident_neon<const ALLOW_DOLLAR: bool>(hay: &[u8]) -> usize {
     i
 }
 
-#[inline(always)]
-pub fn skip_ident_cont(hay: &[u8], tier: SimdTier) -> usize {
+#[inline]
+fn skip_ident<const ALLOW_DOLLAR: bool>(hay: &[u8], tier: SimdTier) -> usize {
     let mut i = 0usize;
     let lim = hay.len().min(16);
-    while i < lim && is_ident_cont(hay[i]) {
+    while i < lim
+        && if ALLOW_DOLLAR { is_ident_cont(hay[i]) } else { is_ident_cont_no_dollar(hay[i]) }
+    {
         i += 1;
     }
     if i < lim || i == hay.len() {
@@ -730,50 +740,34 @@ pub fn skip_ident_cont(hay: &[u8], tier: SimdTier) -> usize {
     #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     unsafe {
         match tier {
-            SimdTier::Avx512 | SimdTier::Avx2 => return i + skip_ident_avx2::<true>(&hay[i..]),
-            SimdTier::Sse2 => return i + skip_ident_sse2::<true>(&hay[i..]),
+            SimdTier::Avx512 | SimdTier::Avx2 => {
+                return i + skip_ident_avx2::<ALLOW_DOLLAR>(&hay[i..]);
+            }
+            SimdTier::Sse2 => return i + skip_ident_sse2::<ALLOW_DOLLAR>(&hay[i..]),
             _ => {}
         }
     }
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     if tier == SimdTier::Neon {
-        return i + unsafe { skip_ident_neon::<true>(&hay[i..]) };
+        return i + unsafe { skip_ident_neon::<ALLOW_DOLLAR>(&hay[i..]) };
     }
     let _ = tier;
-    while i < hay.len() && is_ident_cont(hay[i]) {
+    while i < hay.len()
+        && if ALLOW_DOLLAR { is_ident_cont(hay[i]) } else { is_ident_cont_no_dollar(hay[i]) }
+    {
         i += 1;
     }
     i
 }
 
 #[inline(always)]
+pub fn skip_ident_cont(hay: &[u8], tier: SimdTier) -> usize {
+    skip_ident::<true>(hay, tier)
+}
+
+#[inline(always)]
 pub fn skip_ident_cont_no_dollar(hay: &[u8], tier: SimdTier) -> usize {
-    let mut i = 0usize;
-    let lim = hay.len().min(16);
-    while i < lim && is_ident_cont_no_dollar(hay[i]) {
-        i += 1;
-    }
-    if i < lim || i == hay.len() {
-        return i;
-    }
-    let tier = tier.clamp_supported();
-    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-    unsafe {
-        match tier {
-            SimdTier::Avx512 | SimdTier::Avx2 => return i + skip_ident_avx2::<false>(&hay[i..]),
-            SimdTier::Sse2 => return i + skip_ident_sse2::<false>(&hay[i..]),
-            _ => {}
-        }
-    }
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    if tier == SimdTier::Neon {
-        return i + unsafe { skip_ident_neon::<false>(&hay[i..]) };
-    }
-    let _ = tier;
-    while i < hay.len() && is_ident_cont_no_dollar(hay[i]) {
-        i += 1;
-    }
-    i
+    skip_ident::<false>(hay, tier)
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
@@ -867,13 +861,8 @@ mod tests {
 
     #[test]
     fn all_simd_and_swar_tiers_agree_across_lengths_and_alignments() {
-        let tiers = [
-            SimdTier::Scalar,
-            SimdTier::Sse2,
-            SimdTier::Avx2,
-            SimdTier::Avx512,
-            SimdTier::Neon,
-        ];
+        let tiers =
+            [SimdTier::Scalar, SimdTier::Sse2, SimdTier::Avx2, SimdTier::Avx512, SimdTier::Neon];
         let mut buf = vec![b'a'; 220];
         for k in [0usize, 1, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 199] {
             buf[k] = if k % 3 == 0 { b'\n' } else { b'"' };

@@ -20,6 +20,7 @@ on:
       - "LICENSE*"
       - "UNLICENSE"
       - "COPYING"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -31,28 +32,36 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
 jobs:
   lint-and-docs:
     name: Format, Clippy, Docs, & Slug Check
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Verify repository URL consistency
-        run: ./scripts/set-repo-url.sh --check
+      - name: Verify repository URL & shell scripts
+        run: |
+          ./scripts/set-repo-url.sh --check
+          sh -n scripts/install.sh && bash -n scripts/set-repo-url.sh
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck scripts/install.sh scripts/set-repo-url.sh
+          fi
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Clippy (-D warnings)
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
       - name: Rustdoc (-D warnings)
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc --no-deps --document-private-items
+        run: cargo doc --locked --no-deps --document-private-items
 
   test-matrix:
     name: Test (${{ matrix.os }})
@@ -61,20 +70,24 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-24.04, macos-15, windows-2022]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run unit, integration, & property tests
-        run: cargo test --release
+        run: cargo test --locked --release
 
   static-musl-gate:
     name: Static musl Verification (Zero glibc)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-musl
@@ -82,6 +95,8 @@ jobs:
       - name: Install musl-tools
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools binutils
       - name: Build static musl release binary
+        env:
+          CC_x86_64_unknown_linux_musl: /usr/bin/musl-gcc
         run: cargo build --release --locked --target x86_64-unknown-linux-musl
       - name: Verify zero PT_INTERP and zero DT_NEEDED
         run: |
@@ -98,9 +113,9 @@ jobs:
           "$BIN" --doctor
       - name: Smoke-test POSIX /bin/sh installer under dash
         run: |
-          STAGE="$(mktemp -d)"
-          BIN_OUT="$(mktemp -d)"
+          STAGE="$(mktemp -d "${RUNNER_TEMP}/zmap-stage-XXXXXX")"
+          BIN_OUT="$(mktemp -d "${RUNNER_TEMP}/zmap-bin-XXXXXX")"
           cp target/x86_64-unknown-linux-musl/release/zmap "$STAGE/zmap"
-          sh ./scripts/install.sh --dry-run --bin-dir "$BIN_OUT"
+          sh ./scripts/install.sh --dry-run --no-auto-update --bin-dir "$BIN_OUT"
           "$STAGE/zmap" --help >/dev/null
           rm -rf "$STAGE" "$BIN_OUT"

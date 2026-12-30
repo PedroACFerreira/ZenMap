@@ -2,40 +2,43 @@
 
 use std::path::Path;
 
-#[repr(u8)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Lang {
-    Rust = 1,
-    TypeScript = 2,
-    Tsx = 3,
-    JavaScript = 4,
-    Python = 5,
-    Go = 6,
-    C = 7,
-    Cpp = 8,
-    Java = 9,
-    Solidity = 10,
-    Sql = 11,
+macro_rules! repr_u8_enum {
+    (#[derive($($der:ident),+)] pub enum $name:ident { $($var:ident = $val:literal),+ $(,)? }) => {
+        #[repr(u8)]
+        #[derive($($der),+)]
+        pub enum $name {
+            $($var = $val,)+
+        }
+        impl $name {
+            #[inline]
+            pub const fn from_u8(v: u8) -> Option<Self> {
+                match v {
+                    $($val => Some(Self::$var),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+repr_u8_enum! {
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    pub enum Lang {
+        Rust = 1,
+        TypeScript = 2,
+        Tsx = 3,
+        JavaScript = 4,
+        Python = 5,
+        Go = 6,
+        C = 7,
+        Cpp = 8,
+        Java = 9,
+        Solidity = 10,
+        Sql = 11,
+    }
 }
 
 impl Lang {
-    pub fn from_u8(v: u8) -> Option<Self> {
-        match v {
-            1 => Some(Self::Rust),
-            2 => Some(Self::TypeScript),
-            3 => Some(Self::Tsx),
-            4 => Some(Self::JavaScript),
-            5 => Some(Self::Python),
-            6 => Some(Self::Go),
-            7 => Some(Self::C),
-            8 => Some(Self::Cpp),
-            9 => Some(Self::Java),
-            10 => Some(Self::Solidity),
-            11 => Some(Self::Sql),
-            _ => None,
-        }
-    }
-
     pub fn from_path(path: &Path) -> Option<Self> {
         Self::from_path_bytes(path.as_os_str().as_encoded_bytes())
     }
@@ -75,40 +78,6 @@ impl Lang {
         }
     }
 
-    pub const fn as_str(self) -> &'static str {
-        self.label()
-    }
-
-    pub fn from_filter_name(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "rs" | "rust" => Some(Self::Rust),
-            "ts" | "typescript" => Some(Self::TypeScript),
-            "tsx" | "jsx" => Some(Self::Tsx),
-            "js" | "javascript" => Some(Self::JavaScript),
-            "py" | "python" => Some(Self::Python),
-            "go" | "golang" => Some(Self::Go),
-            "c" => Some(Self::C),
-            "cpp" | "c++" | "cxx" | "cc" => Some(Self::Cpp),
-            "java" => Some(Self::Java),
-            "sol" | "solidity" => Some(Self::Solidity),
-            "sql" | "postgres" | "postgresql" => Some(Self::Sql),
-            _ => None,
-        }
-    }
-
-    pub fn matches_filter(self, filter: Self) -> bool {
-        if self == filter {
-            return true;
-        }
-        matches!(
-            (filter, self),
-            (Self::TypeScript, Self::Tsx)
-                | (Self::JavaScript, Self::Tsx)
-                | (Self::Cpp, Self::C)
-                | (Self::C, Self::Cpp)
-        )
-    }
-
     pub const fn label(self) -> &'static str {
         match self {
             Self::Rust => "rust",
@@ -141,66 +110,37 @@ impl Lang {
     }
 }
 
-#[repr(u8)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum SymKind {
-    Module = 1,
-    Struct = 2,
-    Class = 3,
-    Interface = 4,
-    Trait = 5,
-    Enum = 6,
-    Union = 7,
-    TypeAlias = 8,
-    Function = 9,
-    Method = 10,
-    Constructor = 11,
-    Constant = 12,
-    Field = 13,
-    Macro = 14,
-    Contract = 15,
-    Event = 16,
-    ErrorDef = 17,
-    Modifier = 18,
-    Table = 19,
-    View = 20,
-    SqlIndex = 21,
-    Trigger = 22,
-    ImplBlock = 23,
-    Endpoint = 24,
+repr_u8_enum! {
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    pub enum SymKind {
+        Module = 1,
+        Struct = 2,
+        Class = 3,
+        Interface = 4,
+        Trait = 5,
+        Enum = 6,
+        Union = 7,
+        TypeAlias = 8,
+        Function = 9,
+        Method = 10,
+        Constructor = 11,
+        Constant = 12,
+        Field = 13,
+        Macro = 14,
+        Contract = 15,
+        Event = 16,
+        ErrorDef = 17,
+        Modifier = 18,
+        Table = 19,
+        View = 20,
+        SqlIndex = 21,
+        Trigger = 22,
+        ImplBlock = 23,
+        Endpoint = 24,
+    }
 }
 
 impl SymKind {
-    pub fn from_u8(v: u8) -> Option<Self> {
-        match v {
-            1 => Some(Self::Module),
-            2 => Some(Self::Struct),
-            3 => Some(Self::Class),
-            4 => Some(Self::Interface),
-            5 => Some(Self::Trait),
-            6 => Some(Self::Enum),
-            7 => Some(Self::Union),
-            8 => Some(Self::TypeAlias),
-            9 => Some(Self::Function),
-            10 => Some(Self::Method),
-            11 => Some(Self::Constructor),
-            12 => Some(Self::Constant),
-            13 => Some(Self::Field),
-            14 => Some(Self::Macro),
-            15 => Some(Self::Contract),
-            16 => Some(Self::Event),
-            17 => Some(Self::ErrorDef),
-            18 => Some(Self::Modifier),
-            19 => Some(Self::Table),
-            20 => Some(Self::View),
-            21 => Some(Self::SqlIndex),
-            22 => Some(Self::Trigger),
-            23 => Some(Self::ImplBlock),
-            24 => Some(Self::Endpoint),
-            _ => None,
-        }
-    }
-
     pub const fn label(self) -> &'static str {
         match self {
             Self::Module => "module",
@@ -228,14 +168,6 @@ impl SymKind {
             Self::ImplBlock => "impl",
             Self::Endpoint => "endpoint",
         }
-    }
-
-    pub const fn ctags_kind_name(self) -> &'static str {
-        self.ctags_kind(Lang::Rust).0
-    }
-
-    pub const fn ctags_kind_char(self) -> char {
-        self.ctags_kind(Lang::Rust).1
     }
 
     pub const fn ctags_kind(self, lang: Lang) -> (&'static str, char) {
@@ -304,30 +236,19 @@ pub const SYM_FLAG_TEST: u8 = 1 << 3;
 pub const SYM_FLAG_MOCK: u8 = 1 << 4;
 pub const SYM_FLAG_ASYNC: u8 = 1 << 5;
 
-#[repr(u8)]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum RefKind {
-    Call = 1,
-    Impl = 2,
-    Extends = 3,
-    TypeRef = 4,
-    Import = 5,
-    ReExport = 6,
+repr_u8_enum! {
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum RefKind {
+        Call = 1,
+        Impl = 2,
+        Extends = 3,
+        TypeRef = 4,
+        Import = 5,
+        ReExport = 6,
+    }
 }
 
 impl RefKind {
-    pub fn from_u8(v: u8) -> Option<Self> {
-        match v {
-            1 => Some(Self::Call),
-            2 => Some(Self::Impl),
-            3 => Some(Self::Extends),
-            4 => Some(Self::TypeRef),
-            5 => Some(Self::Import),
-            6 => Some(Self::ReExport),
-            _ => None,
-        }
-    }
-
     pub const fn label(self) -> &'static str {
         match self {
             Self::Call => "call",
@@ -343,10 +264,6 @@ impl RefKind {
 pub const REF_FLAG_TEST: u8 = 1 << 0;
 pub const REF_FLAG_QUALIFIED: u8 = 1 << 1;
 pub const REF_FLAG_STATIC_PATH: u8 = 1 << 2;
-
-pub const IMP_FLAG_REEXPORT: u8 = 1 << 0;
-pub const IMP_FLAG_WILDCARD: u8 = 1 << 1;
-pub const IMP_FLAG_DEFAULT: u8 = 1 << 2;
 
 /// Truncates `bytes` to at most `max_len` bytes without ever splitting a multi-byte UTF-8 scalar.
 #[inline]
@@ -412,9 +329,13 @@ pub struct ExtractedRef {
 pub struct ExtractedImport {
     pub module_spec: Span32,
     pub imported_sym: Span32,
-    pub local_alias: Span32,
-    pub line: u32,
-    pub flags: u8,
+}
+
+impl ExtractedImport {
+    #[inline]
+    pub const fn new(module_spec: Span32, imported_sym: Span32) -> Self {
+        Self { module_spec, imported_sym }
+    }
 }
 
 /// Compact per-file structural extraction output backed by a single flat `arena: Vec<u8>`.
@@ -439,33 +360,30 @@ impl ParsedUnit {
     }
 
     #[inline]
+    fn push_valid_utf8(&mut self, s: &[u8]) -> Span32 {
+        let Ok(off) = u32::try_from(self.arena.len()) else {
+            return Span32::default();
+        };
+        if self.arena.len().saturating_add(s.len()) > u32::MAX as usize {
+            return Span32::default();
+        }
+        self.arena.extend_from_slice(s);
+        Span32::new(off, s.len() as u16)
+    }
+
+    #[inline]
     pub fn push_bytes(&mut self, bytes: &[u8]) -> Span32 {
         if bytes.is_empty() {
             return Span32::default();
         }
         let clipped = truncate_utf8_bytes(bytes, u16::MAX as usize);
         if std::str::from_utf8(clipped).is_ok() {
-            let Some(off) = u32::try_from(self.arena.len()).ok() else {
-                return Span32::default();
-            };
-            if self.arena.len().saturating_add(clipped.len()) > u32::MAX as usize {
-                return Span32::default();
-            }
-            self.arena.extend_from_slice(clipped);
-            Span32::new(off, clipped.len() as u16)
+            self.push_valid_utf8(clipped)
         } else {
             // Sanitize non-UTF-8 source slices (e.g. Latin-1 comments inside C/C++ signatures)
             // so `ParsedUnit::arena` and `ZMAPIDX1`/`ZMAPWTP7` uphold strict UTF-8 invariants.
             let lossy = String::from_utf8_lossy(clipped);
-            let safe = truncate_utf8_bytes(lossy.as_bytes(), u16::MAX as usize);
-            let Some(off) = u32::try_from(self.arena.len()).ok() else {
-                return Span32::default();
-            };
-            if self.arena.len().saturating_add(safe.len()) > u32::MAX as usize {
-                return Span32::default();
-            }
-            self.arena.extend_from_slice(safe);
-            Span32::new(off, safe.len() as u16)
+            self.push_valid_utf8(truncate_utf8_bytes(lossy.as_bytes(), u16::MAX as usize))
         }
     }
 
@@ -524,48 +442,37 @@ fn contains_ignore_ascii_case(hay: &[u8], needle_lower: &[u8]) -> bool {
 
 /// Zero-allocation heuristic test-file classification across all supported ecosystems.
 pub fn is_test_path(rel_slash: &str) -> bool {
+    const TEST_SUFFIXES: &[&[u8]] = &[
+        b"_test.rs",
+        b"_test.go",
+        b"_test.py",
+        b"_test.c",
+        b"_test.cc",
+        b"_test.cpp",
+        b".test.ts",
+        b".test.tsx",
+        b".test.js",
+        b".test.jsx",
+        b".spec.ts",
+        b".spec.tsx",
+        b".spec.js",
+        b"test.java",
+        b"tests.java",
+        b".t.sol",
+    ];
+    const TEST_DIRS: &[&[u8]] =
+        &[b"tests", b"test", b"__tests__", b"testdata", b"fixtures", b"benches"];
     let b = rel_slash.as_bytes();
-    let base = match b.iter().rposition(|&c| c == b'/') {
-        Some(idx) => &b[idx + 1..],
-        None => b,
-    };
+    let base = b.iter().rposition(|&c| c == b'/').map_or(b, |idx| &b[idx + 1..]);
     if starts_with_ignore_ascii_case(base, b"test_")
-        || ends_with_ignore_ascii_case(base, b"_test.rs")
-        || ends_with_ignore_ascii_case(base, b"_test.go")
-        || ends_with_ignore_ascii_case(base, b"_test.py")
-        || ends_with_ignore_ascii_case(base, b"_test.c")
-        || ends_with_ignore_ascii_case(base, b"_test.cc")
-        || ends_with_ignore_ascii_case(base, b"_test.cpp")
-        || ends_with_ignore_ascii_case(base, b".test.ts")
-        || ends_with_ignore_ascii_case(base, b".test.tsx")
-        || ends_with_ignore_ascii_case(base, b".test.js")
-        || ends_with_ignore_ascii_case(base, b".test.jsx")
-        || ends_with_ignore_ascii_case(base, b".spec.ts")
-        || ends_with_ignore_ascii_case(base, b".spec.tsx")
-        || ends_with_ignore_ascii_case(base, b".spec.js")
-        || ends_with_ignore_ascii_case(base, b"test.java")
-        || ends_with_ignore_ascii_case(base, b"tests.java")
-        || ends_with_ignore_ascii_case(base, b".t.sol")
+        || TEST_SUFFIXES.iter().any(|suf| ends_with_ignore_ascii_case(base, suf))
     {
         return true;
     }
-    if b.len() == base.len() {
-        return false;
-    }
-    // Check directory segments in a single zero-allocation pass without copying the path
-    let dir_part = &b[..b.len() - base.len() - 1];
-    for seg in dir_part.split(|&c| c == b'/') {
-        if seg.eq_ignore_ascii_case(b"tests")
-            || seg.eq_ignore_ascii_case(b"test")
-            || seg.eq_ignore_ascii_case(b"__tests__")
-            || seg.eq_ignore_ascii_case(b"testdata")
-            || seg.eq_ignore_ascii_case(b"fixtures")
-            || seg.eq_ignore_ascii_case(b"benches")
-        {
-            return true;
-        }
-    }
-    false
+    b.len() > base.len()
+        && b[..b.len() - base.len() - 1]
+            .split(|&c| c == b'/')
+            .any(|seg| TEST_DIRS.iter().any(|d| seg.eq_ignore_ascii_case(d)))
 }
 
 #[inline]

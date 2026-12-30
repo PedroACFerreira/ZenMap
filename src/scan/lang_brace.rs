@@ -1,24 +1,24 @@
-//! Structural declaration, import, and shadowed-scope call extractors for Rust, Go, and C/C++,
+//! Structural declaration, import, and shadowed-scope call extractors for Rust and Go,
 //! plus shared body reference extraction used across all brace-scoped languages.
 
 use crate::{
     auth::fnv1a_64,
     model::{
-        ExtractedImport, ExtractedRef, ExtractedSym, IMP_FLAG_REEXPORT, IMP_FLAG_WILDCARD, Lang,
-        ParsedUnit, REF_FLAG_QUALIFIED, REF_FLAG_STATIC_PATH, REF_FLAG_TEST, RefKind,
-        SYM_FLAG_ASYNC, SYM_FLAG_EXPORTED, SYM_FLAG_MOCK, SYM_FLAG_PROTOTYPE, SYM_FLAG_REEXPORT,
-        SYM_FLAG_TEST, Span32, SymKind, is_mock_name_or_path, truncate_utf8_bytes,
+        ExtractedImport, ExtractedRef, ExtractedSym, Lang, ParsedUnit, REF_FLAG_QUALIFIED,
+        REF_FLAG_STATIC_PATH, REF_FLAG_TEST, RefKind, SYM_FLAG_ASYNC, SYM_FLAG_EXPORTED,
+        SYM_FLAG_MOCK, SYM_FLAG_PROTOTYPE, SYM_FLAG_REEXPORT, SYM_FLAG_TEST, Span32, SymKind,
+        is_mock_name_or_path, truncate_utf8_bytes,
     },
     scan::{
-        clean_doc_summary, lang_ts_jvm,
+        PendingMeta, ScannerScratch, clean_doc_summary, lang_cpp, lang_ts_jvm,
         lex::{LexScratch, TKind, TOK_FLAG_FAT_ARROW, TOK_FLAG_RAW_IDENT, Tok},
-        normalize_sig_bytes,
+        normalize_sig_bytes, push_http_route, scan_params_to_body, skip_angles, skip_to_semi,
     },
     simd::line_for_offset,
 };
 
 #[derive(Clone, Copy, Default)]
-pub(crate) struct ScopeFrame {
+pub(in crate::scan) struct ScopeFrame {
     pub close_tok: usize,
     pub name: Span32,
     pub is_test_mod: bool,
@@ -27,7 +27,7 @@ pub(crate) struct ScopeFrame {
 }
 
 /// Zero-heap-allocation stack for `<= 8` nested scopes (spilling to heap only on deeper nesting).
-pub(crate) struct ScopeStack {
+pub(in crate::scan) struct ScopeStack {
     inline: [ScopeFrame; 8],
     inline_len: u8,
     spilled: bool,
@@ -86,7 +86,7 @@ impl std::ops::Deref for ScopeStack {
     }
 }
 
-pub(crate) struct ExtractCtx<'a> {
+pub(in crate::scan) struct ExtractCtx<'a> {
     pub src: &'a [u8],
     pub lang: Lang,
     pub rel_slash: &'a str,
@@ -105,14 +105,14 @@ impl<'a> ExtractCtx<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn emit_sym(
+    pub fn emit_sym(
         &mut self,
         name_b: &[u8],
         scope: Span32,
         sig_start_off: u32,
         sig_end_off: u32,
-        doc_tok: Option<Tok>,
-        route_b: &[u8],
+        raw_doc: Span32,
+        route: Span32,
         kind: SymKind,
         mut flags: u8,
         attr_start_line: u32,
@@ -136,20 +136,13 @@ impl<'a> ExtractCtx<'a> {
         let s1 = (sig_end_off as usize).clamp(s0, self.src.len());
         normalize_sig_bytes(&self.src[s0..s1], 180, self.sig_buf);
         let sig = self.out.push_bytes(self.sig_buf);
-        let doc = if let Some(dt) = doc_tok {
-            clean_doc_summary(dt.slice(self.src), self.doc_buf);
+        let doc = if raw_doc.len > 0 {
+            let d0 = (raw_doc.off as usize).min(self.src.len());
+            let d1 = (d0 + raw_doc.len as usize).min(self.src.len());
+            clean_doc_summary(&self.src[d0..d1], self.doc_buf);
             self.out.push_bytes(self.doc_buf)
         } else {
             Span32::default()
-        };
-        let route = if route_b.is_empty() {
-            Span32::default()
-        } else if route_b.iter().any(|&b| b < 0x20 || b == 0x7f) {
-            let clean_r: Vec<u8> =
-                route_b.iter().copied().filter(|&b| b >= 0x20 && b != 0x7f).collect();
-            self.out.push_bytes(truncate_utf8_bytes(&clean_r, 96))
-        } else {
-            self.out.push_bytes(truncate_utf8_bytes(route_b, 96))
         };
         let id = self.out.syms.len() as u32;
         self.out.syms.push(ExtractedSym {
@@ -167,6 +160,74 @@ impl<'a> ExtractCtx<'a> {
         id
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_callable(
+        &mut self,
+        name_b: &[u8],
+        scope: Span32,
+        sig_start_off: u32,
+        sig_end_off: u32,
+        meta: &mut PendingMeta,
+        kind: SymKind,
+        base_flags: u8,
+        attr_line: u32,
+        decl_line: u32,
+        no_body_end_line: u32,
+        body_tok: usize,
+        params: Option<(usize, usize)>,
+        in_test: bool,
+        locals: &mut LocalSet,
+    ) -> usize {
+        let toks = &self.lex.toks;
+        let n = toks.len();
+        let has_body = body_tok < n && toks[body_tok].kind == TKind::LBrace;
+        let is_proto = if self.lang == Lang::Rust {
+            body_tok < n && toks[body_tok].kind == TKind::Semi
+        } else {
+            !has_body
+                && (matches!(kind, SymKind::Function | SymKind::Method)
+                    || (kind == SymKind::Constructor && self.lang != Lang::Solidity))
+        };
+        let (end_ln, cb_opt) = if has_body {
+            let cb = self.lex.close_of(body_tok).unwrap_or(body_tok);
+            (self.line(toks[cb].off), Some(cb))
+        } else {
+            (no_body_end_line, None)
+        };
+        let sym_id = self.emit_sym(
+            name_b,
+            scope,
+            sig_start_off,
+            sig_end_off,
+            meta.doc,
+            meta.route,
+            kind,
+            base_flags | if is_proto { SYM_FLAG_PROTOTYPE } else { 0 },
+            attr_line,
+            decl_line,
+            end_ln,
+            in_test,
+        );
+        meta.clear();
+        if let Some(cb) = cb_opt {
+            if matches!(
+                kind,
+                SymKind::Function | SymKind::Method | SymKind::Constructor | SymKind::Modifier
+            ) {
+                locals.clear();
+                if let Some((op, cp)) = params {
+                    collect_param_locals(self.src, toks, op, cp, locals);
+                }
+                scan_body_calls(self, sym_id, body_tok, cb, in_test, locals);
+            }
+            cb + 1
+        } else if body_tok < n && toks[body_tok].kind == TKind::Semi {
+            body_tok + 1
+        } else {
+            body_tok.min(n)
+        }
+    }
+
     #[inline]
     pub fn emit_ref(
         &mut self,
@@ -178,6 +239,33 @@ impl<'a> ExtractCtx<'a> {
         in_test: bool,
     ) {
         self.emit_ref_ex(name_b, qual_b, enclosing_sym, line, kind, in_test, 0);
+    }
+
+    pub fn emit_reexport(
+        &mut self,
+        alias: &[u8],
+        orig: &[u8],
+        sig_start: u32,
+        sig_end: u32,
+        line: u32,
+    ) {
+        self.emit_sym(
+            alias,
+            Span32::default(),
+            sig_start,
+            sig_end,
+            Span32::default(),
+            Span32::default(),
+            SymKind::TypeAlias,
+            SYM_FLAG_EXPORTED | SYM_FLAG_REEXPORT,
+            line,
+            line,
+            line,
+            false,
+        );
+        if !orig.is_empty() {
+            self.emit_ref(orig, b"", u32::MAX, line, RefKind::ReExport, false);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -196,16 +284,14 @@ impl<'a> ExtractCtx<'a> {
         }
         let name_b = truncate_utf8_bytes(name_b, 512);
         let qual_b = truncate_utf8_bytes(qual_b, 512);
-        // Deduplicate identical `(enclosing_sym, kind, name)` hits within the same enclosing function
         if enclosing_sym != u32::MAX
-            && let Some(prev) = self.out.refs.iter().rev().take(24).find(|r| {
+            && self.out.refs.iter().rev().take(24).any(|r| {
                 r.enclosing_sym == enclosing_sym
                     && r.kind == kind
                     && self.out.bytes_at(r.name) == name_b
                     && self.out.bytes_at(r.qualifier) == qual_b
             })
         {
-            let _ = prev;
             return;
         }
         let name = self.out.push_bytes(name_b);
@@ -219,7 +305,7 @@ impl<'a> ExtractCtx<'a> {
     }
 }
 
-pub fn is_non_call_keyword(lang: Lang, kw: &[u8]) -> bool {
+pub(in crate::scan) fn is_non_call_keyword(lang: Lang, kw: &[u8]) -> bool {
     if matches!(
         kw,
         b"if"
@@ -259,20 +345,12 @@ pub fn is_non_call_keyword(lang: Lang, kw: &[u8]) -> bool {
     }
 }
 
-/// Hybrid inline + hash set for shadowed local bindings: zero heap allocation on `<= 24` unique
-/// locals (99.9% of functions), and strictly `O(1)` lookup + bounded `< 1 MiB` memory on pathological
-/// functions with hundreds of thousands of local variables.
-pub struct LocalSet {
+/// Hybrid inline + hash set for shadowed local bindings (`<= 24` inline, `O(1)` spill).
+pub(in crate::scan) struct LocalSet {
     small: [u64; 24],
     small_len: u8,
     big: Option<std::collections::HashSet<u64>>,
     overflowed: bool,
-}
-
-impl Default for LocalSet {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl LocalSet {
@@ -327,10 +405,8 @@ impl LocalSet {
     }
 }
 
-/// Collects parameter names from `(a: T, b: U = def)` or `(T a, U b)` into `locals` so local/param
-/// variable uses or local closures do not masquerade as global symbol references (never recording
-/// type names after `:` or default-value expressions after `=`).
-pub fn collect_param_locals(
+/// Collects parameter names from `(a: T, b: U = def)` or `(T a, U b)` into `locals`.
+pub(in crate::scan) fn collect_param_locals(
     src: &[u8],
     toks: &[Tok],
     open_p: usize,
@@ -367,9 +443,7 @@ pub fn collect_param_locals(
     let mut seg_had_colon = false;
     while k < close_p {
         match toks[k].kind {
-            TKind::LParen | TKind::LBrack | TKind::LBrace | TKind::LAngle => {
-                depth += 1;
-            }
+            TKind::LParen | TKind::LBrack | TKind::LBrace | TKind::LAngle => depth += 1,
             TKind::RParen | TKind::RBrack | TKind::RBrace | TKind::RAngle => {
                 depth = depth.saturating_sub(1);
             }
@@ -426,9 +500,8 @@ pub fn collect_param_locals(
     flush_seg(&mut seg_first, &mut seg_last, &mut seg_count, seg_had_colon, locals);
 }
 
-/// Scans a function/method `{ ... }` body `[open_brace + 1 .. close_brace]` for real call sites,
-/// macro invocations, `new Class()` instantiations, and filters out shadowed local bindings.
-pub(crate) fn scan_body_calls(
+#[inline]
+pub(in crate::scan) fn scan_body_calls(
     ctx: &mut ExtractCtx<'_>,
     enclosing_sym: u32,
     open_brace: usize,
@@ -439,8 +512,8 @@ pub(crate) fn scan_body_calls(
     scan_stmt_calls(ctx, enclosing_sym, open_brace + 1, close_brace, in_test, locals);
 }
 
-/// Scans an arbitrary token slice `[start_tok .. end_tok]` (inclusive of `start_tok`) for call sites.
-pub(crate) fn scan_stmt_calls(
+/// Scans an arbitrary token slice `[start_tok .. end_tok]` for call sites and shadowed locals.
+pub(in crate::scan) fn scan_stmt_calls(
     ctx: &mut ExtractCtx<'_>,
     enclosing_sym: u32,
     start_tok: usize,
@@ -455,8 +528,6 @@ pub(crate) fn scan_stmt_calls(
         let t = toks[i];
         if t.kind == TKind::Ident {
             let ident = t.slice(ctx.src);
-            // Track local variable declarations (`let x`, `let mut x`, `const x =`, `var x =`)
-            // Note: in C/C++, `const Foo* p` has a type after `const`, not the binding name!
             if matches!(ident, b"let" | b"var")
                 || (ident == b"const" && !matches!(ctx.lang, Lang::C | Lang::Cpp))
             {
@@ -470,7 +541,6 @@ pub(crate) fn scan_stmt_calls(
                 i += 1;
                 continue;
             }
-            // `new ClassName(...)` or `new pkg.ClassName(...)`
             if ident == b"new"
                 && matches!(
                     ctx.lang,
@@ -500,7 +570,6 @@ pub(crate) fn scan_stmt_calls(
                     continue;
                 }
             }
-            // Direct call `foo(...)`, Rust turbofish `foo::<T>(...)`, or macro `foo!(...)`
             let mut after = i + 1;
             let mut is_macro_bang = false;
             if ctx.lang == Lang::Rust && after < end && toks[after].kind == TKind::Bang {
@@ -510,26 +579,13 @@ pub(crate) fn scan_stmt_calls(
                 && toks[after].kind == TKind::Colon2
                 && toks[after + 1].kind == TKind::LAngle
             {
-                // Skip `::<...>` turbofish (bounded to 128 tokens)
-                after += 2;
-                let lim = (after + 128).min(end);
-                let mut ad = 1u32;
-                while after < lim && ad > 0 {
-                    match toks[after].kind {
-                        TKind::LAngle => ad += 1,
-                        TKind::RAngle => ad -= 1,
-                        TKind::Semi | TKind::LBrace | TKind::RBrace => break,
-                        _ => {}
-                    }
-                    after += 1;
-                }
+                after = skip_angles(toks, after + 1, (after + 130).min(end));
             } else if matches!(
                 ctx.lang,
                 Lang::TypeScript | Lang::Tsx | Lang::Java | Lang::Cpp | Lang::Go
             ) && after < end
                 && toks[after].kind == TKind::LAngle
             {
-                // Generic call `foo<Bar>(...)` (bounded lookahead)
                 let mut probe = after + 1;
                 let mut ad = 1u32;
                 let lim = (after + 24).min(end);
@@ -559,7 +615,6 @@ pub(crate) fn scan_stmt_calls(
             if is_call
                 && ((t.flags & TOK_FLAG_RAW_IDENT) != 0 || !is_non_call_keyword(ctx.lang, ident))
             {
-                // Check for member/path operator `expr.ident(`, `expr?.ident(`, `expr->ident(`, or `Qual::ident(`
                 let has_member_op = i >= 2
                     && ((toks[i - 1].kind == TKind::Dot && toks[i - 2].kind != TKind::Dot)
                         || toks[i - 1].kind == TKind::Colon2
@@ -589,13 +644,10 @@ pub(crate) fn scan_stmt_calls(
                     };
                     (clean_q, true, ef)
                 } else if has_member_op {
-                    // Chained (`getClient().close()`, `arr[0].close()`) or optional-chained (`c?.close()`)
-                    // member calls are NEVER shadowed by a local variable of the same name!
                     (b"" as &[u8], true, 0)
                 } else {
                     (b"" as &[u8], false, 0)
                 };
-                // Filter shadowed local variables on bare unqualified calls (`cb(...)`)
                 let shadowed =
                     !unshadowed_path && qual.is_empty() && locals.contains(&fnv1a_64(ident));
                 if !shadowed
@@ -637,11 +689,11 @@ pub(crate) fn scan_stmt_calls(
     }
 }
 
-pub fn extract_brace_lang(
+pub(in crate::scan) fn extract_brace_lang(
     src: &[u8],
     lang: Lang,
     rel_slash: &str,
-    scratch: &mut crate::scan::ScannerScratch,
+    scratch: &mut ScannerScratch,
     out: &mut ParsedUnit,
 ) {
     let mut ctx = ExtractCtx {
@@ -658,7 +710,7 @@ pub fn extract_brace_lang(
     match lang {
         Lang::Rust => extract_rust(&mut ctx),
         Lang::Go => extract_go(&mut ctx),
-        Lang::C | Lang::Cpp => crate::scan::lang_cpp::extract_c_cpp(&mut ctx),
+        Lang::C | Lang::Cpp => lang_cpp::extract_c_cpp(&mut ctx),
         Lang::TypeScript | Lang::Tsx | Lang::JavaScript => lang_ts_jvm::extract_ts_js(&mut ctx),
         Lang::Java => lang_ts_jvm::extract_java(&mut ctx),
         Lang::Solidity => lang_ts_jvm::extract_solidity(&mut ctx),
@@ -667,142 +719,6 @@ pub fn extract_brace_lang(
 }
 
 // ==================== RUST EXTRACTOR ====================
-fn parse_rust_use_tree(
-    ctx: &mut ExtractCtx<'_>,
-    start: usize,
-    end: usize,
-    is_pub: bool,
-    line: u32,
-) {
-    let toks = &ctx.lex.toks;
-    let mut prefix = Vec::with_capacity(64);
-    let mut i = start;
-    while i < end {
-        match toks[i].kind {
-            TKind::Ident => {
-                let s = toks[i].slice(ctx.src);
-                if i + 2 < end
-                    && toks[i + 1].kind == TKind::Ident
-                    && toks[i + 1].slice(ctx.src) == b"as"
-                {
-                    let alias = toks[i + 2].slice(ctx.src);
-                    let mut full = prefix.clone();
-                    if !full.is_empty() && !full.ends_with(b"::") {
-                        full.extend_from_slice(b"::");
-                    }
-                    full.extend_from_slice(s);
-                    let ms = ctx.out.push_bytes(&full);
-                    let im = ctx.out.push_bytes(s);
-                    let al = ctx.out.push_bytes(alias);
-                    ctx.out.imports.push(ExtractedImport {
-                        module_spec: ms,
-                        imported_sym: im,
-                        local_alias: al,
-                        line,
-                        flags: if is_pub { IMP_FLAG_REEXPORT } else { 0 },
-                    });
-                    if is_pub {
-                        let end_off = toks[end.min(toks.len() - 1)].off + 1;
-                        ctx.emit_sym(
-                            alias,
-                            Span32::default(),
-                            toks[start.saturating_sub(1)].off,
-                            end_off,
-                            None,
-                            b"",
-                            SymKind::TypeAlias,
-                            SYM_FLAG_EXPORTED | SYM_FLAG_REEXPORT,
-                            line,
-                            line,
-                            line,
-                            false,
-                        );
-                        ctx.emit_ref(s, b"", u32::MAX, line, RefKind::ReExport, false);
-                    }
-                    i += 3;
-                    continue;
-                }
-                if i + 1 < end && toks[i + 1].kind == TKind::Colon2 {
-                    if prefix.len() > 1024 {
-                        return;
-                    }
-                    if !prefix.is_empty() && !prefix.ends_with(b"::") {
-                        prefix.extend_from_slice(b"::");
-                    }
-                    prefix.extend_from_slice(s);
-                    prefix.extend_from_slice(b"::");
-                    i += 2;
-                    continue;
-                }
-                // Terminal imported symbol `use a::b::Foo;`
-                let ms = ctx.out.push_bytes(prefix.strip_suffix(b"::").unwrap_or(&prefix));
-                let im = ctx.out.push_bytes(s);
-                ctx.out.imports.push(ExtractedImport {
-                    module_spec: ms,
-                    imported_sym: im,
-                    local_alias: im,
-                    line,
-                    flags: if is_pub { IMP_FLAG_REEXPORT } else { 0 },
-                });
-                if is_pub && s != b"self" {
-                    let end_off = toks[end.min(toks.len() - 1)].off + 1;
-                    ctx.emit_sym(
-                        s,
-                        Span32::default(),
-                        toks[start.saturating_sub(1)].off,
-                        end_off,
-                        None,
-                        b"",
-                        SymKind::TypeAlias,
-                        SYM_FLAG_EXPORTED | SYM_FLAG_REEXPORT,
-                        line,
-                        line,
-                        line,
-                        false,
-                    );
-                    ctx.emit_ref(s, b"", u32::MAX, line, RefKind::ReExport, false);
-                }
-                i += 1;
-            }
-            TKind::Star => {
-                let ms = ctx.out.push_bytes(prefix.strip_suffix(b"::").unwrap_or(&prefix));
-                ctx.out.imports.push(ExtractedImport {
-                    module_spec: ms,
-                    imported_sym: Span32::default(),
-                    local_alias: Span32::default(),
-                    line,
-                    flags: IMP_FLAG_WILDCARD | if is_pub { IMP_FLAG_REEXPORT } else { 0 },
-                });
-                i += 1;
-            }
-            TKind::LBrace => {
-                if let Some(close_b) = ctx.lex.close_of(i) {
-                    // Split comma-separated items inside `{ ... }`
-                    let mut seg_s = i + 1;
-                    let mut k = i + 1;
-                    while k <= close_b {
-                        if k == close_b || toks[k].kind == TKind::Comma {
-                            if seg_s < k {
-                                parse_rust_use_sub(ctx, &prefix, seg_s, k, is_pub, line, 0);
-                            }
-                            seg_s = k + 1;
-                        } else if toks[k].kind == TKind::LBrace
-                            && let Some(cb) = ctx.lex.close_of(k)
-                        {
-                            k = cb;
-                        }
-                        k += 1;
-                    }
-                    i = close_b + 1;
-                } else {
-                    i += 1;
-                }
-            }
-            _ => i += 1,
-        }
-    }
-}
-
 fn parse_rust_use_sub(
     ctx: &mut ExtractCtx<'_>,
     base_prefix: &[u8],
@@ -819,146 +735,117 @@ fn parse_rust_use_sub(
     let mut sub_pfx = base_prefix.to_vec();
     let mut i = start;
     while i < end {
-        if toks[i].kind == TKind::Star {
-            let ms = ctx.out.push_bytes(sub_pfx.strip_suffix(b"::").unwrap_or(&sub_pfx));
-            ctx.out.imports.push(ExtractedImport {
-                module_spec: ms,
-                imported_sym: Span32::default(),
-                local_alias: Span32::default(),
-                line,
-                flags: IMP_FLAG_WILDCARD | if is_pub { IMP_FLAG_REEXPORT } else { 0 },
-            });
-            i += 1;
-            continue;
-        }
-        if toks[i].kind == TKind::Ident {
-            let s = toks[i].slice(ctx.src);
-            // Only treat `self` as a leaf (`use foo::{self, self as bar}`) when NOT followed by `::`;
-            // `{self::a::b::Foo}` must advance into the `Colon2` prefix accumulator right below!
-            if s == b"self" && !(i + 1 < end && toks[i + 1].kind == TKind::Colon2) {
-                let trimmed = sub_pfx.strip_suffix(b"::").unwrap_or(&sub_pfx);
-                let leaf = trimmed.rsplit(|&b| b == b':').next().unwrap_or(trimmed);
-                let alias_opt = if i + 2 < end
+        match toks[i].kind {
+            TKind::Star => {
+                let ms = ctx.out.push_bytes(sub_pfx.strip_suffix(b"::").unwrap_or(&sub_pfx));
+                ctx.out.imports.push(ExtractedImport::new(ms, Span32::default()));
+            }
+            TKind::Ident => {
+                let s = toks[i].slice(ctx.src);
+                // Only treat `self` as a leaf (`use foo::{self, self as bar}`) when NOT followed by `::`;
+                // `{self::a::b::Foo}` advances into the `Colon2` prefix accumulator below!
+                if s == b"self" && !(i + 1 < end && toks[i + 1].kind == TKind::Colon2) {
+                    let trimmed = sub_pfx.strip_suffix(b"::").unwrap_or(&sub_pfx);
+                    let leaf = trimmed.rsplit(|&b| b == b':').next().unwrap_or(trimmed);
+                    let alias_opt = if i + 2 < end
+                        && toks[i + 1].kind == TKind::Ident
+                        && toks[i + 1].slice(ctx.src) == b"as"
+                        && toks[i + 2].kind == TKind::Ident
+                    {
+                        let a = toks[i + 2].slice(ctx.src);
+                        i += 2;
+                        Some(a)
+                    } else {
+                        None
+                    };
+                    if !trimmed.is_empty() {
+                        let alias = alias_opt.unwrap_or(leaf);
+                        let ms = ctx.out.push_bytes(trimmed);
+                        ctx.out.imports.push(ExtractedImport::new(ms, Span32::default()));
+                        if is_pub && !alias.is_empty() && alias != b"_" {
+                            ctx.emit_reexport(
+                                alias,
+                                leaf,
+                                toks[start].off,
+                                toks[end - 1].off + toks[end - 1].len as u32,
+                                line,
+                            );
+                        }
+                    }
+                    i += 1;
+                    continue;
+                }
+                if i + 1 < end && toks[i + 1].kind == TKind::Colon2 {
+                    if sub_pfx.len() > 1024 {
+                        return;
+                    }
+                    if !sub_pfx.is_empty() && !sub_pfx.ends_with(b"::") {
+                        sub_pfx.extend_from_slice(b"::");
+                    }
+                    sub_pfx.extend_from_slice(s);
+                    sub_pfx.extend_from_slice(b"::");
+                    i += 2;
+                    continue;
+                }
+                let alias = if i + 2 < end
                     && toks[i + 1].kind == TKind::Ident
                     && toks[i + 1].slice(ctx.src) == b"as"
                     && toks[i + 2].kind == TKind::Ident
                 {
                     let a = toks[i + 2].slice(ctx.src);
                     i += 2;
-                    Some(a)
+                    a
                 } else {
-                    None
+                    s
                 };
-                if !trimmed.is_empty() {
-                    let alias = alias_opt.unwrap_or(leaf);
-                    let ms = ctx.out.push_bytes(trimmed);
-                    let al = ctx.out.push_bytes(alias);
-                    ctx.out.imports.push(ExtractedImport {
-                        module_spec: ms,
-                        imported_sym: Span32::default(),
-                        local_alias: al,
+                let ms = ctx.out.push_bytes(sub_pfx.strip_suffix(b"::").unwrap_or(&sub_pfx));
+                let im = ctx.out.push_bytes(s);
+                ctx.out.imports.push(ExtractedImport::new(ms, im));
+                if is_pub && alias != b"_" {
+                    ctx.emit_reexport(
+                        alias,
+                        s,
+                        toks[start].off,
+                        toks[end - 1].off + toks[end - 1].len as u32,
                         line,
-                        flags: if is_pub { IMP_FLAG_REEXPORT } else { 0 },
-                    });
-                    if is_pub && !alias.is_empty() && alias != b"_" {
-                        ctx.emit_sym(
-                            alias,
-                            Span32::default(),
-                            toks[start].off,
-                            toks[end - 1].off + toks[end - 1].len as u32,
-                            None,
-                            b"",
-                            SymKind::TypeAlias,
-                            SYM_FLAG_EXPORTED | SYM_FLAG_REEXPORT,
-                            line,
-                            line,
-                            line,
-                            false,
-                        );
-                        if !leaf.is_empty() {
-                            ctx.emit_ref(leaf, b"", u32::MAX, line, RefKind::ReExport, false);
+                    );
+                }
+            }
+            TKind::LBrace => {
+                if let Some(cb) = ctx.lex.close_of(i) {
+                    let mut seg_s = i + 1;
+                    let mut k = i + 1;
+                    while k <= cb {
+                        if k == cb || toks[k].kind == TKind::Comma {
+                            if seg_s < k {
+                                parse_rust_use_sub(
+                                    ctx,
+                                    &sub_pfx,
+                                    seg_s,
+                                    k,
+                                    is_pub,
+                                    line,
+                                    depth + 1,
+                                );
+                            }
+                            seg_s = k + 1;
+                        } else if toks[k].kind == TKind::LBrace
+                            && let Some(inner_cb) = ctx.lex.close_of(k)
+                        {
+                            k = inner_cb;
                         }
+                        k += 1;
                     }
+                    i = cb;
                 }
-                i += 1;
-                continue;
             }
-            if i + 1 < end && toks[i + 1].kind == TKind::Colon2 {
-                if sub_pfx.len() > 1024 {
-                    return;
-                }
-                if !sub_pfx.is_empty() && !sub_pfx.ends_with(b"::") {
-                    sub_pfx.extend_from_slice(b"::");
-                }
-                sub_pfx.extend_from_slice(s);
-                sub_pfx.extend_from_slice(b"::");
-                i += 2;
-                continue;
-            }
-            let alias = if i + 2 < end
-                && toks[i + 1].kind == TKind::Ident
-                && toks[i + 1].slice(ctx.src) == b"as"
-                && toks[i + 2].kind == TKind::Ident
-            {
-                let a = toks[i + 2].slice(ctx.src);
-                i += 2;
-                a
-            } else {
-                s
-            };
-            let ms = ctx.out.push_bytes(sub_pfx.strip_suffix(b"::").unwrap_or(&sub_pfx));
-            let im = ctx.out.push_bytes(s);
-            let al = ctx.out.push_bytes(alias);
-            ctx.out.imports.push(ExtractedImport {
-                module_spec: ms,
-                imported_sym: im,
-                local_alias: al,
-                line,
-                flags: if is_pub { IMP_FLAG_REEXPORT } else { 0 },
-            });
-            if is_pub {
-                ctx.emit_sym(
-                    alias,
-                    Span32::default(),
-                    toks[start].off,
-                    toks[end - 1].off + toks[end - 1].len as u32,
-                    None,
-                    b"",
-                    SymKind::TypeAlias,
-                    SYM_FLAG_EXPORTED | SYM_FLAG_REEXPORT,
-                    line,
-                    line,
-                    line,
-                    false,
-                );
-                ctx.emit_ref(s, b"", u32::MAX, line, RefKind::ReExport, false);
-            }
-        } else if toks[i].kind == TKind::LBrace
-            && let Some(cb) = ctx.lex.close_of(i)
-        {
-            let mut seg_s = i + 1;
-            let mut k = i + 1;
-            while k <= cb {
-                if k == cb || toks[k].kind == TKind::Comma {
-                    if seg_s < k {
-                        parse_rust_use_sub(ctx, &sub_pfx, seg_s, k, is_pub, line, depth + 1);
-                    }
-                    seg_s = k + 1;
-                } else if toks[k].kind == TKind::LBrace
-                    && let Some(inner_cb) = ctx.lex.close_of(k)
-                {
-                    k = inner_cb;
-                }
-                k += 1;
-            }
-            i = cb;
+            _ => {}
         }
         i += 1;
     }
 }
 
 fn trim_byte_quotes(mut b: &[u8]) -> &[u8] {
-    // Strip optional Rust raw/byte/c string prefix (`r"`, `r#"`, `br"`, `cr#"`, `b"`, `c"`) ONLY before quotes
     if let Some(rest) = b.strip_prefix(b"br").or_else(|| b.strip_prefix(b"cr")) {
         if rest.starts_with(b"\"") || rest.starts_with(b"#") {
             b = rest;
@@ -972,11 +859,7 @@ fn trim_byte_quotes(mut b: &[u8]) -> &[u8] {
     while b.first() == Some(&b'#') && b.last() == Some(&b'#') && b.len() >= 2 {
         b = &b[1..b.len() - 1];
     }
-    if b.len() >= 2
-        && ((b[0] == b'"' && b[b.len() - 1] == b'"')
-            || (b[0] == b'`' && b[b.len() - 1] == b'`')
-            || (b[0] == b'\'' && b[b.len() - 1] == b'\''))
-    {
+    if b.len() >= 2 && matches!(b[0], b'"' | b'`' | b'\'') && b[b.len() - 1] == b[0] {
         &b[1..b.len() - 1]
     } else {
         b
@@ -984,80 +867,68 @@ fn trim_byte_quotes(mut b: &[u8]) -> &[u8] {
 }
 
 fn extract_rust_attr_meta(
-    lex: &crate::scan::lex::LexScratch,
+    lex: &LexScratch,
     src: &[u8],
-    toks: &[Tok],
     open_b: usize,
     close_b: usize,
-    route_out: &mut Vec<u8>,
-) -> (bool, bool) {
-    // Returns `(is_cfg_test, is_test_fn)` and extracts HTTP route macros like `#[get("/users")]`
-    let mut is_cfg_test = false;
-    let mut is_test_fn = false;
-    if open_b + 1 < close_b && toks[open_b + 1].kind == TKind::Ident {
-        let name = toks[open_b + 1].slice(src);
-        if name == b"cfg" {
-            let mut not_closes = [0usize; 8];
-            let mut not_depth = 0usize;
-            let mut k = open_b + 2;
-            while k < close_b {
-                while not_depth > 0 && k > not_closes[not_depth.min(8) - 1] {
-                    not_depth -= 1;
-                }
-                let tk = toks[k];
-                if tk.kind == TKind::Ident
-                    && tk.slice(src) == b"not"
-                    && k + 1 < close_b
-                    && toks[k + 1].kind == TKind::LParen
-                {
-                    let cp = lex.close_of(k + 1).unwrap_or(close_b);
-                    if not_depth < 8 {
-                        not_closes[not_depth] = cp;
-                    }
-                    not_depth += 1;
-                    k += 2;
-                    continue;
-                }
-                if tk.kind == TKind::Ident && tk.slice(src) == b"test" {
-                    let is_kv = (k > open_b + 2 && toks[k - 1].kind == TKind::Eq)
-                        || (k + 1 < close_b && toks[k + 1].kind == TKind::Eq);
-                    if !is_kv && not_depth == 0 {
-                        is_cfg_test = true;
-                    }
-                }
-                k += 1;
+    meta: &mut PendingMeta,
+    out: &mut ParsedUnit,
+) {
+    let toks = &lex.toks;
+    if open_b + 1 >= close_b || toks[open_b + 1].kind != TKind::Ident {
+        return;
+    }
+    let name = toks[open_b + 1].slice(src);
+    if name == b"cfg" {
+        let mut not_closes = [0usize; 8];
+        let mut not_depth = 0usize;
+        let mut k = open_b + 2;
+        while k < close_b {
+            while not_depth > 0 && k > not_closes[not_depth.min(8) - 1] {
+                not_depth -= 1;
             }
-        } else if name == b"test"
-            || name == b"tokio" && toks.get(open_b + 3).is_some_and(|t| t.slice(src) == b"test")
-        {
-            is_test_fn = true;
-        } else if matches!(name, b"get" | b"post" | b"put" | b"delete" | b"patch" | b"route") {
-            for t in &toks[open_b + 2..close_b] {
-                if t.kind == TKind::Str {
-                    route_out.clear();
-                    for &c in name {
-                        route_out.push(c.to_ascii_uppercase());
-                    }
-                    route_out.push(b' ');
-                    let raw = trim_byte_quotes(t.slice(src));
-                    route_out.extend_from_slice(truncate_utf8_bytes(raw, 64));
-                    break;
+            let tk = toks[k];
+            if tk.kind == TKind::Ident
+                && tk.slice(src) == b"not"
+                && k + 1 < close_b
+                && toks[k + 1].kind == TKind::LParen
+            {
+                let cp = lex.close_of(k + 1).unwrap_or(close_b);
+                if not_depth < 8 {
+                    not_closes[not_depth] = cp;
                 }
+                not_depth += 1;
+                k += 2;
+                continue;
+            }
+            if tk.kind == TKind::Ident && tk.slice(src) == b"test" {
+                let is_kv = (k > open_b + 2 && toks[k - 1].kind == TKind::Eq)
+                    || (k + 1 < close_b && toks[k + 1].kind == TKind::Eq);
+                if !is_kv && not_depth == 0 {
+                    meta.cfg_test = true;
+                }
+            }
+            k += 1;
+        }
+    } else if name == b"test"
+        || (name == b"tokio" && toks.get(open_b + 3).is_some_and(|t| t.slice(src) == b"test"))
+    {
+        meta.test_fn = true;
+    } else if matches!(name, b"get" | b"post" | b"put" | b"delete" | b"patch" | b"route") {
+        for t in &toks[open_b + 2..close_b] {
+            if t.kind == TKind::Str {
+                meta.route = push_http_route(name, trim_byte_quotes(t.slice(src)), out);
+                break;
             }
         }
     }
-    (is_cfg_test, is_test_fn)
 }
 
 fn extract_rust(ctx: &mut ExtractCtx<'_>) {
     let toks = &ctx.lex.toks;
     let n = toks.len();
     let mut scopes = ScopeStack::new();
-    let mut pending_doc: Option<Tok> = None;
-    let mut pending_attr_line: Option<u32> = None;
-    let mut next_cfg_test = false;
-    let mut next_test_fn = false;
-    let mut pending_route: Vec<u8> = Vec::new();
+    let mut meta = PendingMeta::default();
     let mut locals = LocalSet::new();
     let mut i = 0usize;
 
@@ -1073,19 +944,14 @@ fn extract_rust(ctx: &mut ExtractCtx<'_>) {
         let t = toks[i];
         match t.kind {
             TKind::Doc => {
-                // Reject inner doc `//!` as item doc; keep first `///` line of a doc block
                 let sl = t.slice(ctx.src);
                 if !sl.starts_with(b"//!") && !sl.starts_with(b"/*!") {
                     let ln = ctx.line(t.off);
-                    pending_attr_line.get_or_insert(ln);
-                    if pending_doc.is_none() {
-                        pending_doc = Some(t);
-                    }
+                    meta.note_doc(t, ln);
                 }
                 i += 1;
             }
             TKind::Hash => {
-                // `#[attr]` or `#![inner_attr]`
                 let is_inner = i + 1 < n && toks[i + 1].kind == TKind::Bang;
                 let brk_idx = if is_inner { i + 2 } else { i + 1 };
                 if brk_idx < n
@@ -1094,17 +960,10 @@ fn extract_rust(ctx: &mut ExtractCtx<'_>) {
                 {
                     if !is_inner {
                         let ln = ctx.line(t.off);
-                        pending_attr_line.get_or_insert(ln);
-                        let (ct, tf) = extract_rust_attr_meta(
-                            ctx.lex,
-                            ctx.src,
-                            toks,
-                            brk_idx,
-                            close_b,
-                            &mut pending_route,
+                        meta.note_attr(ln);
+                        extract_rust_attr_meta(
+                            ctx.lex, ctx.src, brk_idx, close_b, &mut meta, ctx.out,
                         );
-                        next_cfg_test |= ct;
-                        next_test_fn |= tf;
                     }
                     i = close_b + 1;
                     continue;
@@ -1117,7 +976,6 @@ fn extract_rust(ctx: &mut ExtractCtx<'_>) {
                 let mut is_async = false;
                 let sig_start_off = t.off;
 
-                // Consume Rust item modifiers: `pub(...)`, `default`, `const`, `async`, `unsafe`, `extern "..."`
                 loop {
                     if kw_idx >= n
                         || toks[kw_idx].kind != TKind::Ident
@@ -1153,28 +1011,21 @@ fn extract_rust(ctx: &mut ExtractCtx<'_>) {
                             }
                         }
                         b"const" => {
-                            // `const fn`, `const unsafe fn`, `const async fn`, `const extern "C" fn`
                             let mut probe = kw_idx + 1;
-                            while probe < n {
-                                if toks[probe].kind == TKind::Ident
-                                    && (toks[probe].flags & TOK_FLAG_RAW_IDENT) == 0
-                                {
-                                    match toks[probe].slice(ctx.src) {
-                                        b"unsafe" | b"async" => {
+                            while probe < n
+                                && toks[probe].kind == TKind::Ident
+                                && (toks[probe].flags & TOK_FLAG_RAW_IDENT) == 0
+                            {
+                                match toks[probe].slice(ctx.src) {
+                                    b"unsafe" | b"async" => probe += 1,
+                                    b"extern" => {
+                                        probe += 1;
+                                        if probe < n && toks[probe].kind == TKind::Str {
                                             probe += 1;
-                                            continue;
                                         }
-                                        b"extern" => {
-                                            probe += 1;
-                                            if probe < n && toks[probe].kind == TKind::Str {
-                                                probe += 1;
-                                            }
-                                            continue;
-                                        }
-                                        _ => break,
                                     }
+                                    _ => break,
                                 }
-                                break;
                             }
                             if probe < n
                                 && toks[probe].kind == TKind::Ident
@@ -1194,50 +1045,34 @@ fn extract_rust(ctx: &mut ExtractCtx<'_>) {
                     || toks[kw_idx].kind != TKind::Ident
                     || (toks[kw_idx].flags & TOK_FLAG_RAW_IDENT) != 0
                 {
-                    pending_doc = None;
-                    pending_attr_line = None;
-                    next_cfg_test = false;
-                    next_test_fn = false;
-                    pending_route.clear();
+                    meta.clear();
                     i = kw_idx.max(i + 1);
                     continue;
                 }
 
                 let kw = toks[kw_idx].slice(ctx.src);
                 let decl_line = ctx.line(toks[kw_idx].off);
-                let attr_line = pending_attr_line.unwrap_or(decl_line);
+                let attr_line = meta.attr_or(decl_line);
                 let mut base_flags =
                     if is_pub || inherited_exported { SYM_FLAG_EXPORTED } else { 0 };
                 if is_async {
                     base_flags |= SYM_FLAG_ASYNC;
                 }
-                if next_cfg_test || next_test_fn {
+                if meta.cfg_test || meta.test_fn {
                     base_flags |= SYM_FLAG_TEST;
                 }
 
                 match kw {
                     b"use" => {
-                        let mut semi = kw_idx + 1;
-                        while semi < n && toks[semi].kind != TKind::Semi {
-                            if toks[semi].kind == TKind::LBrace
-                                && let Some(cb) = ctx.lex.close_of(semi)
-                            {
-                                semi = cb + 1;
-                                continue;
-                            }
-                            semi += 1;
-                        }
-                        parse_rust_use_tree(ctx, kw_idx + 1, semi, is_pub, decl_line);
-                        pending_doc = None;
-                        pending_attr_line = None;
-                        next_cfg_test = false;
-                        next_test_fn = false;
-                        pending_route.clear();
+                        let semi = skip_to_semi(ctx.lex, kw_idx + 1, n);
+                        parse_rust_use_sub(ctx, b"", kw_idx + 1, semi, is_pub, decl_line, 0);
+                        meta.clear();
                         i = (semi + 1).min(n);
                     }
                     b"mod" if kw_idx + 1 < n && toks[kw_idx + 1].kind == TKind::Ident => {
                         let mname = toks[kw_idx + 1].slice(ctx.src);
-                        let is_test_m = next_cfg_test || mname == b"tests" || mname == b"test";
+                        let is_test_m = meta.cfg_test || mname == b"tests" || mname == b"test";
+                        let name_end = toks[kw_idx + 1].off + toks[kw_idx + 1].len as u32;
                         if kw_idx + 2 < n && toks[kw_idx + 2].kind == TKind::LBrace {
                             let cb = ctx.lex.close_of(kw_idx + 2).unwrap_or(kw_idx + 2);
                             let end_ln = ctx.line(toks[cb].off);
@@ -1246,9 +1081,9 @@ fn extract_rust(ctx: &mut ExtractCtx<'_>) {
                                 mname,
                                 cur_type_scope,
                                 sig_start_off,
-                                toks[kw_idx + 1].off + toks[kw_idx + 1].len as u32,
-                                pending_doc.take(),
-                                b"",
+                                name_end,
+                                meta.doc,
+                                Span32::default(),
                                 SymKind::Module,
                                 base_flags | if is_test_m { SYM_FLAG_TEST } else { 0 },
                                 attr_line,
@@ -1265,22 +1100,15 @@ fn extract_rust(ctx: &mut ExtractCtx<'_>) {
                             });
                             i = kw_idx + 3;
                         } else {
-                            // External `mod foo;` -> record module decl + import edge to `foo.rs` / `foo/mod.rs`
                             let ms = ctx.out.push_bytes(mname);
-                            ctx.out.imports.push(ExtractedImport {
-                                module_spec: ms,
-                                imported_sym: Span32::default(),
-                                local_alias: ms,
-                                line: decl_line,
-                                flags: if is_pub { IMP_FLAG_REEXPORT } else { 0 },
-                            });
+                            ctx.out.imports.push(ExtractedImport::new(ms, Span32::default()));
                             ctx.emit_sym(
                                 mname,
                                 cur_type_scope,
                                 sig_start_off,
-                                toks[kw_idx + 1].off + toks[kw_idx + 1].len as u32,
-                                pending_doc.take(),
-                                b"",
+                                name_end,
+                                meta.doc,
+                                Span32::default(),
                                 SymKind::Module,
                                 base_flags,
                                 attr_line,
@@ -1290,10 +1118,7 @@ fn extract_rust(ctx: &mut ExtractCtx<'_>) {
                             );
                             i = kw_idx + 2;
                         }
-                        pending_attr_line = None;
-                        next_cfg_test = false;
-                        next_test_fn = false;
-                        pending_route.clear();
+                        meta.clear();
                     }
                     b"struct" | b"enum" | b"trait" | b"union"
                         if kw_idx + 1 < n && toks[kw_idx + 1].kind == TKind::Ident =>
@@ -1324,12 +1149,11 @@ fn extract_rust(ctx: &mut ExtractCtx<'_>) {
                             let cb = ctx.lex.close_of(p).unwrap_or(p);
                             end_ln = ctx.line(toks[cb].off);
                             if kind == SymKind::Trait {
-                                // Enter trait body so trait method declarations are extracted under `Trait.method`!
                                 let sp = ctx.out.push_bytes(tname);
                                 scopes.push(ScopeFrame {
                                     close_tok: cb,
                                     name: sp,
-                                    is_test_mod: in_test_scope || next_cfg_test,
+                                    is_test_mod: in_test_scope || meta.cfg_test,
                                     is_type_body: true,
                                     members_exported: is_pub || inherited_exported,
                                 });
@@ -1343,43 +1167,25 @@ fn extract_rust(ctx: &mut ExtractCtx<'_>) {
                             cur_type_scope,
                             sig_start_off,
                             sig_end,
-                            pending_doc.take(),
-                            &pending_route,
+                            meta.doc,
+                            meta.route,
                             kind,
                             base_flags,
                             attr_line,
                             decl_line,
                             end_ln,
-                            in_test_scope || next_cfg_test,
+                            in_test_scope || meta.cfg_test,
                         );
-                        pending_attr_line = None;
-                        next_cfg_test = false;
-                        next_test_fn = false;
-                        pending_route.clear();
+                        meta.clear();
                         i = next_i.min(n);
                     }
                     b"impl" => {
-                        // Parse `impl<...> [Trait for] Type<...> [where ...] { ... }`
-                        let mut p = kw_idx + 1;
-                        if p < n && toks[p].kind == TKind::LAngle {
-                            let mut ad = 1u32;
-                            p += 1;
-                            while p < n && ad > 0 {
-                                match toks[p].kind {
-                                    TKind::LAngle => ad += 1,
-                                    TKind::RAngle => ad -= 1,
-                                    TKind::LBrace => break,
-                                    _ => {}
-                                }
-                                p += 1;
-                            }
-                        }
+                        let mut p = skip_angles(toks, kw_idx + 1, n);
                         let mut first_ident: &[u8] = b"";
                         let mut for_type_ident: &[u8] = b"";
                         let mut saw_for = false;
                         let mut ad = 0u32;
-                        while p < n && toks[p].kind != TKind::LBrace && toks[p].kind != TKind::Semi
-                        {
+                        while p < n && !matches!(toks[p].kind, TKind::LBrace | TKind::Semi) {
                             match toks[p].kind {
                                 TKind::LAngle => ad += 1,
                                 TKind::RAngle => ad = ad.saturating_sub(1),
@@ -1389,21 +1195,17 @@ fn extract_rust(ctx: &mut ExtractCtx<'_>) {
                                         continue;
                                     }
                                 }
-                                TKind::Ident if ad == 0 => {
-                                    let s = toks[p].slice(ctx.src);
-                                    if s == b"where" {
+                                TKind::Ident if ad == 0 => match toks[p].slice(ctx.src) {
+                                    b"where" => {
                                         while p < n && toks[p].kind != TKind::LBrace {
                                             p += 1;
                                         }
                                         break;
-                                    } else if s == b"for" {
-                                        saw_for = true;
-                                    } else if !saw_for {
-                                        first_ident = s;
-                                    } else {
-                                        for_type_ident = s;
                                     }
-                                }
+                                    b"for" => saw_for = true,
+                                    s if !saw_for => first_ident = s,
+                                    s => for_type_ident = s,
+                                },
                                 _ => {}
                             }
                             p += 1;
@@ -1416,7 +1218,7 @@ fn extract_rust(ctx: &mut ExtractCtx<'_>) {
                                     u32::MAX,
                                     decl_line,
                                     RefKind::Impl,
-                                    in_test_scope || next_cfg_test,
+                                    in_test_scope || meta.cfg_test,
                                 );
                             }
                             for_type_ident
@@ -1429,7 +1231,7 @@ fn extract_rust(ctx: &mut ExtractCtx<'_>) {
                             scopes.push(ScopeFrame {
                                 close_tok: cb,
                                 name: sp,
-                                is_test_mod: in_test_scope || next_cfg_test,
+                                is_test_mod: in_test_scope || meta.cfg_test,
                                 is_type_body: true,
                                 members_exported: saw_for,
                             });
@@ -1437,80 +1239,35 @@ fn extract_rust(ctx: &mut ExtractCtx<'_>) {
                         } else {
                             i = (p + 1).min(n);
                         }
-                        pending_doc = None;
-                        pending_attr_line = None;
-                        next_cfg_test = false;
-                        next_test_fn = false;
-                        pending_route.clear();
+                        meta.clear();
                     }
                     b"fn" if kw_idx + 1 < n && toks[kw_idx + 1].kind == TKind::Ident => {
                         let fname = toks[kw_idx + 1].slice(ctx.src);
-                        let is_method = cur_type_scope.len > 0;
-                        // Inherent impl methods in Rust with `pub` or trait methods are exported
-                        let mut p = kw_idx + 2;
-                        let mut open_params = None;
-                        let mut close_params = None;
-                        while p < n && !matches!(toks[p].kind, TKind::LBrace | TKind::Semi) {
-                            if toks[p].kind == TKind::LParen
-                                && let Some(cp) = ctx.lex.close_of(p)
-                            {
-                                if open_params.is_none() {
-                                    open_params = Some(p);
-                                    close_params = Some(cp);
-                                }
-                                p = cp + 1;
-                                continue;
-                            }
-                            p += 1;
-                        }
-                        let sig_end = if p > kw_idx + 1 {
-                            let last_sig = p - 1;
-                            toks[last_sig].off + toks[last_sig].len as u32
+                        let kind = if cur_type_scope.len > 0 {
+                            SymKind::Method
                         } else {
-                            toks[kw_idx + 1].off + toks[kw_idx + 1].len as u32
+                            SymKind::Function
                         };
-                        let is_proto = p < n && toks[p].kind == TKind::Semi;
-                        let (end_ln, body_range) = if p < n && toks[p].kind == TKind::LBrace {
-                            let cb = ctx.lex.close_of(p).unwrap_or(p);
-                            (ctx.line(toks[cb].off), Some((p, cb)))
-                        } else {
-                            (decl_line, None)
-                        };
-                        let sym_id = ctx.emit_sym(
+                        let (p, params) = scan_params_to_body(ctx.lex, kw_idx + 2);
+                        let last_sig = (p - 1).max(kw_idx + 1);
+                        let sig_end = toks[last_sig].off + toks[last_sig].len as u32;
+                        let in_test = in_test_scope || meta.cfg_test || meta.test_fn;
+                        i = ctx.emit_callable(
                             fname,
                             cur_type_scope,
                             sig_start_off,
                             sig_end,
-                            pending_doc.take(),
-                            &pending_route,
-                            if is_method { SymKind::Method } else { SymKind::Function },
-                            base_flags | if is_proto { SYM_FLAG_PROTOTYPE } else { 0 },
+                            &mut meta,
+                            kind,
+                            base_flags,
                             attr_line,
                             decl_line,
-                            end_ln,
-                            in_test_scope || next_cfg_test || next_test_fn,
+                            decl_line,
+                            p,
+                            params,
+                            in_test,
+                            &mut locals,
                         );
-                        if let Some((ob, cb)) = body_range {
-                            locals.clear();
-                            if let (Some(op), Some(cp)) = (open_params, close_params) {
-                                collect_param_locals(ctx.src, toks, op, cp, &mut locals);
-                            }
-                            scan_body_calls(
-                                ctx,
-                                sym_id,
-                                ob,
-                                cb,
-                                in_test_scope || next_cfg_test || next_test_fn,
-                                &mut locals,
-                            );
-                            i = cb + 1;
-                        } else {
-                            i = (p + 1).min(n);
-                        }
-                        pending_attr_line = None;
-                        next_cfg_test = false;
-                        next_test_fn = false;
-                        pending_route.clear();
                     }
                     b"type" | b"const" | b"static"
                         if kw_idx + 1 < n && toks[kw_idx + 1].kind == TKind::Ident =>
@@ -1534,18 +1291,7 @@ fn extract_rust(ctx: &mut ExtractCtx<'_>) {
                             sig_end = toks[p].off + toks[p].len as u32;
                             p += 1;
                         }
-                        let mut semi = p;
-                        while semi < n && toks[semi].kind != TKind::Semi {
-                            if matches!(
-                                toks[semi].kind,
-                                TKind::LBrace | TKind::LParen | TKind::LBrack
-                            ) && let Some(cb) = ctx.lex.close_of(semi)
-                            {
-                                semi = cb + 1;
-                                continue;
-                            }
-                            semi += 1;
-                        }
+                        let semi = skip_to_semi(ctx.lex, p, n);
                         let end_ln = if semi < n { ctx.line(toks[semi].off) } else { decl_line };
                         if cname != b"_" {
                             ctx.emit_sym(
@@ -1553,21 +1299,17 @@ fn extract_rust(ctx: &mut ExtractCtx<'_>) {
                                 cur_type_scope,
                                 sig_start_off,
                                 sig_end,
-                                pending_doc.take(),
-                                b"",
+                                meta.doc,
+                                Span32::default(),
                                 kind,
                                 base_flags,
                                 attr_line,
                                 decl_line,
                                 end_ln,
-                                in_test_scope || next_cfg_test,
+                                in_test_scope || meta.cfg_test,
                             );
                         }
-                        pending_doc = None;
-                        pending_attr_line = None;
-                        next_cfg_test = false;
-                        next_test_fn = false;
-                        pending_route.clear();
+                        meta.clear();
                         i = (semi + 1).min(n);
                     }
                     b"macro_rules"
@@ -1594,38 +1336,27 @@ fn extract_rust(ctx: &mut ExtractCtx<'_>) {
                             Span32::default(),
                             sig_start_off,
                             sig_end,
-                            pending_doc.take(),
-                            b"",
+                            meta.doc,
+                            Span32::default(),
                             SymKind::Macro,
                             SYM_FLAG_EXPORTED,
                             attr_line,
                             decl_line,
                             end_ln,
-                            in_test_scope || next_cfg_test,
+                            in_test_scope || meta.cfg_test,
                         );
-                        pending_attr_line = None;
-                        next_cfg_test = false;
-                        next_test_fn = false;
-                        pending_route.clear();
+                        meta.clear();
                         i = next_i.min(n);
                     }
                     _ => {
-                        pending_doc = None;
-                        pending_attr_line = None;
-                        next_cfg_test = false;
-                        next_test_fn = false;
-                        pending_route.clear();
+                        meta.clear();
                         i = kw_idx + 1;
                     }
                 }
             }
             _ => {
-                if !matches!(t.kind, TKind::Semi) {
-                    pending_doc = None;
-                    pending_attr_line = None;
-                    next_cfg_test = false;
-                    next_test_fn = false;
-                    pending_route.clear();
+                if t.kind != TKind::Semi {
+                    meta.clear();
                 }
                 i += 1;
             }
@@ -1634,15 +1365,87 @@ fn extract_rust(ctx: &mut ExtractCtx<'_>) {
 }
 
 // ==================== GO EXTRACTOR ====================
+#[inline]
 fn is_go_exported(name: &[u8]) -> bool {
     name.first().is_some_and(|b| b.is_ascii_uppercase())
+}
+
+fn parse_go_type_spec(
+    ctx: &mut ExtractCtx<'_>,
+    name_idx: usize,
+    limit: usize,
+    sig_start: u32,
+    meta: &mut PendingMeta,
+) -> usize {
+    let toks = &ctx.lex.toks;
+    let tname = toks[name_idx].slice(ctx.src);
+    let decl_ln = ctx.line(toks[name_idx].off);
+    let attr_ln = meta.attr_or(decl_ln);
+    let mut p = name_idx + 1;
+    if p < limit
+        && toks[p].kind == TKind::LBrack
+        && let Some(cb) = ctx.lex.close_of(p)
+        && cb < limit
+    {
+        p = cb + 1;
+    }
+    if p < limit && toks[p].kind == TKind::Eq {
+        p += 1;
+    }
+    let kw2 = if p < limit && toks[p].kind == TKind::Ident { toks[p].slice(ctx.src) } else { b"" };
+    let kind = match kw2 {
+        b"struct" => SymKind::Struct,
+        b"interface" => SymKind::Interface,
+        _ => SymKind::TypeAlias,
+    };
+    let mut end_ln = decl_ln;
+    let mut sig_end = toks[name_idx].off + toks[name_idx].len as u32;
+    let mut next_pos = p;
+    if matches!(kind, SymKind::Struct | SymKind::Interface)
+        && p + 1 < limit
+        && toks[p + 1].kind == TKind::LBrace
+    {
+        sig_end = toks[p].off + toks[p].len as u32;
+        let cb = ctx.lex.close_of(p + 1).unwrap_or(p + 1);
+        end_ln = ctx.line(toks[cb].off);
+        next_pos = cb + 1;
+    } else {
+        while next_pos < limit
+            && toks[next_pos].kind != TKind::Semi
+            && ctx.line(toks[next_pos].off) == decl_ln
+        {
+            if matches!(toks[next_pos].kind, TKind::LParen | TKind::LBrace | TKind::LBrack)
+                && let Some(cb) = ctx.lex.close_of(next_pos)
+                && cb < limit
+            {
+                next_pos = cb + 1;
+                continue;
+            }
+            next_pos += 1;
+        }
+    }
+    ctx.emit_sym(
+        tname,
+        Span32::default(),
+        sig_start,
+        sig_end,
+        meta.doc,
+        Span32::default(),
+        kind,
+        if is_go_exported(tname) { SYM_FLAG_EXPORTED } else { 0 },
+        attr_ln,
+        decl_ln,
+        end_ln,
+        false,
+    );
+    meta.clear();
+    next_pos.max(name_idx + 1).min(limit)
 }
 
 fn extract_go(ctx: &mut ExtractCtx<'_>) {
     let toks = &ctx.lex.toks;
     let n = toks.len();
-    let mut pending_doc: Option<Tok> = None;
-    let mut pending_doc_line: Option<u32> = None;
+    let mut meta = PendingMeta::default();
     let mut locals = LocalSet::new();
     let mut i = 0usize;
 
@@ -1650,81 +1453,50 @@ fn extract_go(ctx: &mut ExtractCtx<'_>) {
         let t = toks[i];
         match t.kind {
             TKind::LBrace => {
-                // Skip any unexpected package-level `{ ... }` block so inner `func` literals aren't misread as top-level
-                pending_doc = None;
-                pending_doc_line = None;
+                meta.clear();
                 i = ctx.lex.close_of(i).map_or(i + 1, |cb| cb + 1);
             }
             TKind::Doc => {
                 let ln = ctx.line(t.off);
-                pending_doc_line.get_or_insert(ln);
-                if pending_doc.is_none() {
-                    pending_doc = Some(t);
-                }
+                meta.note_doc(t, ln);
                 i += 1;
             }
             TKind::Ident => {
                 let kw = t.slice(ctx.src);
                 let decl_line = ctx.line(t.off);
-                let attr_line = pending_doc_line.unwrap_or(decl_line);
+                let attr_line = meta.attr_or(decl_line);
                 match kw {
                     b"import" => {
                         if i + 1 < n && toks[i + 1].kind == TKind::LParen {
                             let cp = ctx.lex.close_of(i + 1).unwrap_or(i + 1);
-                            let mut k = i + 2;
-                            while k < cp {
-                                if toks[k].kind == TKind::Str {
-                                    let raw = trim_byte_quotes(toks[k].slice(ctx.src));
-                                    let alias = if k > i + 2 && toks[k - 1].kind == TKind::Ident {
-                                        toks[k - 1].slice(ctx.src)
-                                    } else {
-                                        raw.rsplit(|&b| b == b'/').next().unwrap_or(raw)
-                                    };
-                                    let ms = ctx.out.push_bytes(raw);
-                                    let al = ctx.out.push_bytes(alias);
-                                    let ln = ctx.line(toks[k].off);
-                                    ctx.out.imports.push(ExtractedImport {
-                                        module_spec: ms,
-                                        imported_sym: Span32::default(),
-                                        local_alias: al,
-                                        line: ln,
-                                        flags: 0,
-                                    });
+                            for tk in &toks[i + 2..cp] {
+                                if tk.kind == TKind::Str {
+                                    let ms =
+                                        ctx.out.push_bytes(trim_byte_quotes(tk.slice(ctx.src)));
+                                    ctx.out
+                                        .imports
+                                        .push(ExtractedImport::new(ms, Span32::default()));
                                 }
-                                k += 1;
                             }
                             i = cp + 1;
-                        } else if i + 1 < n {
-                            let (alias, str_idx) = if toks[i + 1].kind == TKind::Str {
-                                (None, i + 1)
+                        } else {
+                            let str_idx = if i + 1 < n && toks[i + 1].kind == TKind::Str {
+                                Some(i + 1)
                             } else if i + 2 < n && toks[i + 2].kind == TKind::Str {
-                                (Some(toks[i + 1].slice(ctx.src)), i + 2)
+                                Some(i + 2)
                             } else {
-                                (None, 0)
+                                None
                             };
-                            if str_idx != 0 {
-                                let raw = trim_byte_quotes(toks[str_idx].slice(ctx.src));
-                                let al_b = alias.unwrap_or_else(|| {
-                                    raw.rsplit(|&b| b == b'/').next().unwrap_or(raw)
-                                });
-                                let ms = ctx.out.push_bytes(raw);
-                                let al = ctx.out.push_bytes(al_b);
-                                ctx.out.imports.push(ExtractedImport {
-                                    module_spec: ms,
-                                    imported_sym: Span32::default(),
-                                    local_alias: al,
-                                    line: decl_line,
-                                    flags: 0,
-                                });
-                                i = str_idx + 1;
+                            if let Some(si) = str_idx {
+                                let ms =
+                                    ctx.out.push_bytes(trim_byte_quotes(toks[si].slice(ctx.src)));
+                                ctx.out.imports.push(ExtractedImport::new(ms, Span32::default()));
+                                i = si + 1;
                             } else {
                                 i += 1;
                             }
-                        } else {
-                            i += 1;
                         }
-                        pending_doc = None;
-                        pending_doc_line = None;
+                        meta.clear();
                     }
                     b"func" => {
                         let at_decl_start = i == 0
@@ -1737,8 +1509,6 @@ fn extract_go(ctx: &mut ExtractCtx<'_>) {
                         let mut p = i + 1;
                         let mut recv_scope = Span32::default();
                         let mut is_named_decl = false;
-                        // Top-level Go function `func Foo(...)` or method `func (s *Server[T]) Handle(...)`:
-                        // require statement start AND `(` or `[` immediately after the function/method name!
                         if at_decl_start {
                             if p < n
                                 && toks[p].kind == TKind::LParen
@@ -1776,13 +1546,11 @@ fn extract_go(ctx: &mut ExtractCtx<'_>) {
                         if is_named_decl {
                             let fname = toks[p].slice(ctx.src);
                             let mut q = p + 1;
-                            let mut open_params = None;
-                            let mut close_params = None;
+                            let mut params = None;
                             let mut last_line = decl_line;
                             while q < n && !matches!(toks[q].kind, TKind::LBrace | TKind::Semi) {
                                 let q_line = ctx.line(toks[q].off);
-                                // Go ASI: a newline after `)` or return type (not after `,`) ends a bodyless prototype!
-                                if open_params.is_some()
+                                if params.is_some()
                                     && q_line > last_line
                                     && q > p + 1
                                     && toks[q - 1].kind != TKind::Comma
@@ -1792,9 +1560,8 @@ fn extract_go(ctx: &mut ExtractCtx<'_>) {
                                 if toks[q].kind == TKind::LParen
                                     && let Some(cp) = ctx.lex.close_of(q)
                                 {
-                                    if open_params.is_none() {
-                                        open_params = Some(q);
-                                        close_params = Some(cp);
+                                    if params.is_none() {
+                                        params = Some((q, cp));
                                     }
                                     last_line = ctx.line(toks[cp].off);
                                     q = cp + 1;
@@ -1813,30 +1580,18 @@ fn extract_go(ctx: &mut ExtractCtx<'_>) {
                                 last_line = q_line;
                                 q += 1;
                             }
-                            let sig_end = if q > p {
-                                toks[q - 1].off + toks[q - 1].len as u32
-                            } else {
-                                toks[p].off + toks[p].len as u32
-                            };
+                            let last_sig = (q - 1).max(p);
+                            let sig_end = toks[last_sig].off + toks[last_sig].len as u32;
                             let is_test =
                                 fname.starts_with(b"Test") || fname.starts_with(b"Benchmark");
-                            let is_proto = !(q < n && toks[q].kind == TKind::LBrace);
                             let flags = (if is_go_exported(fname) { SYM_FLAG_EXPORTED } else { 0 })
-                                | (if is_test { SYM_FLAG_TEST } else { 0 })
-                                | (if is_proto { SYM_FLAG_PROTOTYPE } else { 0 });
-                            let (end_ln, body) = if q < n && toks[q].kind == TKind::LBrace {
-                                let cb = ctx.lex.close_of(q).unwrap_or(q);
-                                (ctx.line(toks[cb].off), Some((q, cb)))
-                            } else {
-                                (decl_line, None)
-                            };
-                            let sym_id = ctx.emit_sym(
+                                | (if is_test { SYM_FLAG_TEST } else { 0 });
+                            i = ctx.emit_callable(
                                 fname,
                                 recv_scope,
                                 t.off,
                                 sig_end,
-                                pending_doc.take(),
-                                b"",
+                                &mut meta,
                                 if recv_scope.len > 0 {
                                     SymKind::Method
                                 } else {
@@ -1845,22 +1600,13 @@ fn extract_go(ctx: &mut ExtractCtx<'_>) {
                                 flags,
                                 attr_line,
                                 decl_line,
-                                end_ln,
+                                decl_line,
+                                q,
+                                params,
                                 is_test,
+                                &mut locals,
                             );
-                            if let Some((ob, cb)) = body {
-                                locals.clear();
-                                if let (Some(op), Some(cp)) = (open_params, close_params) {
-                                    collect_param_locals(ctx.src, toks, op, cp, &mut locals);
-                                }
-                                scan_body_calls(ctx, sym_id, ob, cb, is_test, &mut locals);
-                                i = cb + 1;
-                            } else {
-                                i = if q < n && toks[q].kind == TKind::Semi { q + 1 } else { q };
-                            }
                         } else if p < n && toks[p].kind == TKind::LParen {
-                            // Anonymous `func(...) Ret { ... }` literal or `func(...) Ret` type:
-                            // skip signature and scan/skip `{ ... }` body so inner `var`/`type` never leak!
                             let mut q = p;
                             let mut base_ln = decl_line;
                             if let Some(cp) = ctx.lex.close_of(q) {
@@ -1905,161 +1651,50 @@ fn extract_go(ctx: &mut ExtractCtx<'_>) {
                             } else {
                                 i = q.max(p + 1);
                             }
+                            meta.clear();
                         } else {
+                            meta.clear();
                             i = p + 1;
                         }
-                        pending_doc = None;
-                        pending_doc_line = None;
                     }
                     b"type" => {
                         if i + 1 < n && toks[i + 1].kind == TKind::Ident {
-                            let tname = toks[i + 1].slice(ctx.src);
-                            let mut p = i + 2;
-                            if p < n
-                                && toks[p].kind == TKind::LBrack
-                                && let Some(cb) = ctx.lex.close_of(p)
-                            {
-                                p = cb + 1;
-                            }
-                            if p < n && toks[p].kind == TKind::Eq {
-                                p += 1;
-                            }
-                            let kw2 = if p < n && toks[p].kind == TKind::Ident {
-                                toks[p].slice(ctx.src)
-                            } else {
-                                b""
-                            };
-                            let kind = match kw2 {
-                                b"struct" => SymKind::Struct,
-                                b"interface" => SymKind::Interface,
-                                _ => SymKind::TypeAlias,
-                            };
-                            let mut end_ln = decl_line;
-                            let mut sig_end = toks[i + 1].off + toks[i + 1].len as u32;
-                            let mut next_i = p + 1;
-                            if matches!(kind, SymKind::Struct | SymKind::Interface)
-                                && p + 1 < n
-                                && toks[p + 1].kind == TKind::LBrace
-                            {
-                                sig_end = toks[p].off + toks[p].len as u32;
-                                let cb = ctx.lex.close_of(p + 1).unwrap_or(p + 1);
-                                end_ln = ctx.line(toks[cb].off);
-                                next_i = cb + 1;
-                            }
-                            ctx.emit_sym(
-                                tname,
-                                Span32::default(),
-                                t.off,
-                                sig_end,
-                                pending_doc.take(),
-                                b"",
-                                kind,
-                                if is_go_exported(tname) { SYM_FLAG_EXPORTED } else { 0 },
-                                attr_line,
-                                decl_line,
-                                end_ln,
-                                false,
-                            );
-                            i = next_i.min(n);
+                            i = parse_go_type_spec(ctx, i + 1, n, t.off, &mut meta);
                         } else if i + 1 < n
                             && toks[i + 1].kind == TKind::LParen
                             && let Some(cp) = ctx.lex.close_of(i + 1)
                         {
-                            // Grouped Go `type ( Foo struct { ... }; Bar interface { ... }; Baz = int )`
                             let mut g = i + 2;
-                            let mut g_doc: Option<Tok> = None;
+                            let mut g_meta = PendingMeta::default();
                             while g < cp {
                                 match toks[g].kind {
                                     TKind::Doc => {
-                                        if g_doc.is_none() {
-                                            g_doc = Some(toks[g]);
-                                        }
+                                        let ln = ctx.line(toks[g].off);
+                                        g_meta.note_doc(toks[g], ln);
                                         g += 1;
                                     }
                                     TKind::Semi => {
-                                        g_doc = None;
+                                        g_meta.clear();
                                         g += 1;
                                     }
                                     TKind::Ident => {
-                                        let tname = toks[g].slice(ctx.src);
-                                        let g_ln = ctx.line(toks[g].off);
-                                        let g_attr = g_doc.map_or(g_ln, |d| ctx.line(d.off));
-                                        let mut p = g + 1;
-                                        if p < cp
-                                            && toks[p].kind == TKind::LBrack
-                                            && let Some(cb) = ctx.lex.close_of(p)
-                                        {
-                                            p = cb + 1;
-                                        }
-                                        if p < cp && toks[p].kind == TKind::Eq {
-                                            p += 1;
-                                        }
-                                        let kw2 = if p < cp && toks[p].kind == TKind::Ident {
-                                            toks[p].slice(ctx.src)
-                                        } else {
-                                            b""
-                                        };
-                                        let kind = match kw2 {
-                                            b"struct" => SymKind::Struct,
-                                            b"interface" => SymKind::Interface,
-                                            _ => SymKind::TypeAlias,
-                                        };
-                                        let mut end_ln = g_ln;
-                                        let mut sig_end = toks[g].off + toks[g].len as u32;
-                                        let mut next_g = p;
-                                        if matches!(kind, SymKind::Struct | SymKind::Interface)
-                                            && p + 1 < cp
-                                            && toks[p + 1].kind == TKind::LBrace
-                                        {
-                                            sig_end = toks[p].off + toks[p].len as u32;
-                                            let cb = ctx.lex.close_of(p + 1).unwrap_or(p + 1);
-                                            end_ln = ctx.line(toks[cb].off);
-                                            next_g = cb + 1;
-                                        } else {
-                                            while next_g < cp
-                                                && toks[next_g].kind != TKind::Semi
-                                                && ctx.line(toks[next_g].off) == g_ln
-                                            {
-                                                if matches!(
-                                                    toks[next_g].kind,
-                                                    TKind::LParen | TKind::LBrace | TKind::LBrack
-                                                ) && let Some(cb) = ctx.lex.close_of(next_g)
-                                                {
-                                                    next_g = cb + 1;
-                                                    continue;
-                                                }
-                                                next_g += 1;
-                                            }
-                                        }
-                                        ctx.emit_sym(
-                                            tname,
-                                            Span32::default(),
+                                        g = parse_go_type_spec(
+                                            ctx,
+                                            g,
+                                            cp,
                                             toks[g].off,
-                                            sig_end,
-                                            g_doc.take(),
-                                            b"",
-                                            kind,
-                                            if is_go_exported(tname) {
-                                                SYM_FLAG_EXPORTED
-                                            } else {
-                                                0
-                                            },
-                                            g_attr,
-                                            g_ln,
-                                            end_ln,
-                                            false,
+                                            &mut g_meta,
                                         );
-                                        g = next_g.max(g + 1);
                                     }
                                     _ => g += 1,
                                 }
                             }
+                            meta.clear();
                             i = cp + 1;
                         } else {
+                            meta.clear();
                             i += 1;
                         }
-                        pending_doc = None;
-                        pending_doc_line = None;
                     }
                     b"const" | b"var" => {
                         if i + 1 < n && toks[i + 1].kind == TKind::Ident {
@@ -2069,8 +1704,8 @@ fn extract_go(ctx: &mut ExtractCtx<'_>) {
                                 Span32::default(),
                                 t.off,
                                 toks[i + 1].off + toks[i + 1].len as u32,
-                                pending_doc.take(),
-                                b"",
+                                meta.doc,
+                                Span32::default(),
                                 SymKind::Constant,
                                 if is_go_exported(cname) { SYM_FLAG_EXPORTED } else { 0 },
                                 attr_line,
@@ -2083,33 +1718,31 @@ fn extract_go(ctx: &mut ExtractCtx<'_>) {
                             && toks[i + 1].kind == TKind::LParen
                             && let Some(cp) = ctx.lex.close_of(i + 1)
                         {
-                            // Grouped Go `const ( A = 1; B = iota )` / `var ( DefaultTimeout = ... )`
                             let mut g = i + 2;
-                            let mut g_doc: Option<Tok> = None;
+                            let mut g_meta = PendingMeta::default();
                             while g < cp {
                                 match toks[g].kind {
                                     TKind::Doc => {
-                                        if g_doc.is_none() {
-                                            g_doc = Some(toks[g]);
-                                        }
+                                        let ln = ctx.line(toks[g].off);
+                                        g_meta.note_doc(toks[g], ln);
                                         g += 1;
                                     }
                                     TKind::Semi => {
-                                        g_doc = None;
+                                        g_meta.clear();
                                         g += 1;
                                     }
                                     TKind::Ident => {
                                         let cname = toks[g].slice(ctx.src);
                                         let g_ln = ctx.line(toks[g].off);
-                                        let g_attr = g_doc.map_or(g_ln, |d| ctx.line(d.off));
+                                        let g_attr = g_meta.attr_or(g_ln);
                                         if cname != b"_" {
                                             ctx.emit_sym(
                                                 cname,
                                                 Span32::default(),
                                                 toks[g].off,
                                                 toks[g].off + toks[g].len as u32,
-                                                g_doc.take(),
-                                                b"",
+                                                g_meta.doc,
+                                                Span32::default(),
                                                 SymKind::Constant,
                                                 if is_go_exported(cname) {
                                                     SYM_FLAG_EXPORTED
@@ -2121,9 +1754,8 @@ fn extract_go(ctx: &mut ExtractCtx<'_>) {
                                                 g_ln,
                                                 false,
                                             );
-                                        } else {
-                                            g_doc = None;
                                         }
+                                        g_meta.clear();
                                         let mut end_ln_probe = g_ln;
                                         g += 1;
                                         while g < cp && toks[g].kind != TKind::Semi {
@@ -2149,22 +1781,18 @@ fn extract_go(ctx: &mut ExtractCtx<'_>) {
                         } else {
                             i += 1;
                         }
-                        pending_doc = None;
-                        pending_doc_line = None;
+                        meta.clear();
                     }
                     _ => {
-                        pending_doc = None;
-                        pending_doc_line = None;
+                        meta.clear();
                         i += 1;
                     }
                 }
             }
             _ => {
-                pending_doc = None;
-                pending_doc_line = None;
+                meta.clear();
                 i += 1;
             }
         }
     }
 }
-

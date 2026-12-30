@@ -2,7 +2,7 @@
 //! and authenticated `ZMAPIDX1` workspace index, with zero-byte-emitted fallback to Universal Ctags.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fmt::Write as _,
     fs,
     io::{self, BufWriter, IsTerminal, Read as _, Write},
@@ -11,11 +11,14 @@ use std::{
 
 use crate::{
     index::{open_or_build_index, rebuild_after_corruption},
-    model::{Lang, ParsedUnit},
+    model::{Lang, ParsedUnit, SymKind},
     scan::{ScannerScratch, scan_source},
     simd::{active_tier, build_line_offsets},
-    sys::{MAX_SOURCE_FILE_BYTES, json_escape, read_source_bounded, read_source_bounded_into},
-    wrapper::{ShimKind, exec_fallback, is_bypass_enabled},
+    sys::{
+        self, MAX_SOURCE_FILE_BYTES, ParentDirFdCache, RootDirHandle, json_escape_into,
+        read_source_bounded, read_source_bounded_into,
+    },
+    wrapper::{ShimKind, exec_fallback, find_real_tool, is_bypass_enabled},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -26,10 +29,11 @@ enum TagsFormat {
     JsonLines,
 }
 
-pub fn run_shim(kind: ShimKind, raw_args: &[String]) -> i32 {
+pub(crate) fn run_shim(kind: ShimKind, raw_args: &[String]) -> i32 {
     if is_bypass_enabled() {
         return exec_fallback(kind, raw_args).unwrap_or(127);
     }
+    crate::self_update::maybe_spawn_background_autoupdate();
     match kind {
         ShimKind::Ctags => run_ctags_or_etags(false, raw_args),
         ShimKind::Etags => run_ctags_or_etags(true, raw_args),
@@ -38,6 +42,10 @@ pub fn run_shim(kind: ShimKind, raw_args: &[String]) -> i32 {
 }
 
 fn run_ctags_or_etags(default_etags: bool, raw_args: &[String]) -> i32 {
+    let fb_kind = if default_etags { ShimKind::Etags } else { ShimKind::Ctags };
+    let mut cached_real: Option<bool> = None;
+    let mut has_real = || *cached_real.get_or_insert_with(|| find_real_tool(fb_kind).is_some());
+
     let mut format = if default_etags { TagsFormat::Etags } else { TagsFormat::ViTags };
     let mut recursive = false;
     let mut ex_line_nums = default_etags;
@@ -63,50 +71,37 @@ fn run_ctags_or_etags(default_etags: bool, raw_args: &[String]) -> i32 {
             "--output-format=xref" => format = TagsFormat::Xref,
             "-f" | "-o" => {
                 i += 1;
-                if i >= raw_args.len() {
-                    return fallback_or_err(default_etags, raw_args);
-                }
-                out_file = Some(raw_args[i].clone());
+                let Some(v) = raw_args.get(i) else {
+                    return fallback_or_err(fb_kind, raw_args);
+                };
+                out_file = Some(v.clone());
             }
-            _ if a.starts_with("-f") && a.len() > 2 => {
-                out_file = Some(a[2..].to_string());
-            }
+            _ if a.starts_with("-f") && a.len() > 2 => out_file = Some(a[2..].to_string()),
             "--sort=yes" => sort_tags = true,
             "--sort=no" | "-u" => sort_tags = false,
             "--totals" | "--totals=yes" | "--totals=no" => {}
+            _ if (a.starts_with("--fields=")
+                || a.starts_with("--extras=")
+                || a.starts_with("--languages="))
+                && has_real() =>
+            {
+                return fallback_or_err(fb_kind, raw_args);
+            }
             _ if a.starts_with("--fields=")
                 || a.starts_with("--extras=")
-                || a.starts_with("--languages=") =>
-            {
-                // Delegate custom field/language subsets cleanly to stock Universal Ctags/etags if installed
-                let fb_kind = if default_etags { ShimKind::Etags } else { ShimKind::Ctags };
-                if crate::wrapper::find_real_tool(fb_kind).is_some() {
-                    return fallback_or_err(default_etags, raw_args);
-                }
-            }
-            _ if a.starts_with('-') && a != "-" => {
-                // Any unrecognized/exotic flag (`--langdef`, `--regex-*`, `--list-*`, `-L`, `--version`)
-                // delegates BEFORE emitting a single byte!
-                return fallback_or_err(default_etags, raw_args);
-            }
+                || a.starts_with("--languages=") => {}
+            _ if a.starts_with('-') && a != "-" => return fallback_or_err(fb_kind, raw_args),
             _ => paths.push(PathBuf::from(a)),
         }
         i += 1;
     }
 
-    // Check if any explicit file is an unsupported language for `zmap` -> delegate to Universal Ctags/etags
     if !recursive {
         if paths.is_empty() {
-            return fallback_or_err(default_etags, raw_args);
+            return fallback_or_err(fb_kind, raw_args);
         }
-        let fb_kind = if default_etags { ShimKind::Etags } else { ShimKind::Ctags };
-        for p in &paths {
-            if p.is_dir() {
-                continue;
-            }
-            if Lang::from_path(p).is_none() && crate::wrapper::find_real_tool(fb_kind).is_some() {
-                return fallback_or_err(default_etags, raw_args);
-            }
+        if paths.iter().any(|p| !p.is_dir() && Lang::from_path(p).is_none()) && has_real() {
+            return fallback_or_err(fb_kind, raw_args);
         }
     }
 
@@ -117,29 +112,28 @@ fn run_ctags_or_etags(default_etags: bool, raw_args: &[String]) -> i32 {
     });
     let target_dest =
         if matches!(raw_dest.as_str(), "/dev/stdout" | "/dev/fd/1" | "/proc/self/fd/1") {
-            "-".to_string()
+            "-"
         } else {
-            raw_dest
+            raw_dest.as_str()
         };
 
     if let Err(e) =
-        emit_tags(recursive, &paths, format, ex_line_nums, sort_tags, append, &target_dest)
+        emit_tags(recursive, &paths, format, ex_line_nums, sort_tags, append, target_dest)
     {
         let raw = e.to_string();
-        let msg = crate::sys::sanitize_tty_str(&raw, io::stderr().is_terminal());
+        let msg = sys::sanitize_tty_str(&raw, io::stderr().is_terminal());
         eprintln!("ctags (zmap): {msg}");
         return if e.kind() == io::ErrorKind::PermissionDenied { 2 } else { 1 };
     }
     0
 }
 
-fn fallback_or_err(default_etags: bool, raw_args: &[String]) -> i32 {
-    let kind = if default_etags { ShimKind::Etags } else { ShimKind::Ctags };
+fn fallback_or_err(kind: ShimKind, raw_args: &[String]) -> i32 {
     match exec_fallback(kind, raw_args) {
         Ok(code) => code,
         Err(e) => {
             let raw = e.to_string();
-            let msg = crate::sys::sanitize_tty_str(&raw, io::stderr().is_terminal());
+            let msg = sys::sanitize_tty_str(&raw, io::stderr().is_terminal());
             eprintln!("zmap shim: {msg}");
             1
         }
@@ -175,8 +169,7 @@ fn escape_tags_field(s: &str) -> String {
     out
 }
 
-fn scope_field_name(kind: crate::model::SymKind) -> &'static str {
-    use crate::model::SymKind;
+fn scope_field_name(kind: SymKind) -> &'static str {
     match kind {
         SymKind::Class => "class",
         SymKind::Struct => "struct",
@@ -197,13 +190,55 @@ fn escape_vi_pattern(line: &str) -> String {
         match ch {
             '\\' => out.push_str("\\\\"),
             '/' => out.push_str("\\/"),
-            // In vi nomagic/tag patterns, `$` is only an anchor at end-of-pattern and `^` only at start
             '$' if it.peek().is_none() => out.push_str("\\$"),
             other => out.push(other),
         }
     }
     out.push_str("$/");
     out
+}
+
+#[inline]
+fn extract_decl_line(src: &[u8], line_offs: &[u32], decl_line: u32) -> (String, usize) {
+    if line_offs.is_empty() {
+        return (String::new(), 0);
+    }
+    let li = (decl_line.max(1) as usize - 1).min(line_offs.len() - 1);
+    let bo = line_offs[li] as usize;
+    let le = line_offs.get(li + 1).map(|&o| (o as usize).saturating_sub(1)).unwrap_or(src.len());
+    let sl = &src[bo.min(src.len())..le.min(src.len())];
+    let sl = sl.strip_suffix(b"\r").unwrap_or(sl);
+    (String::from_utf8_lossy(sl).into_owned(), bo)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn push_tag_row(
+    rows: &mut Vec<TagRow>,
+    name: &str,
+    path: &str,
+    line: u32,
+    kind: SymKind,
+    lang: Lang,
+    scope: &str,
+    scope_kinds: &HashMap<&str, &'static str>,
+    sig_line: String,
+    byte_off: usize,
+) {
+    let (kind_word, kind_ch) = kind.ctags_kind(lang);
+    let scope_kind =
+        if scope.is_empty() { "" } else { scope_kinds.get(scope).copied().unwrap_or("class") };
+    rows.push(TagRow {
+        name: name.to_string(),
+        path: path.to_string(),
+        line,
+        kind_ch,
+        kind_word,
+        scope: scope.to_string(),
+        scope_kind,
+        sig_line,
+        byte_off,
+    });
 }
 
 fn collect_rows_from_file(
@@ -221,41 +256,24 @@ fn collect_rows_from_file(
         return;
     }
     scan_source(read_buf, lang, disp_path, scratch, unit);
-    let mut scope_kinds: std::collections::HashMap<&str, &'static str> =
-        std::collections::HashMap::with_capacity(unit.syms.len());
+    let mut scope_kinds: HashMap<&str, &'static str> = HashMap::with_capacity(unit.syms.len());
     for p in &unit.syms {
         scope_kinds.entry(unit.str_at(p.name)).or_insert_with(|| scope_field_name(p.kind));
     }
     for s in &unit.syms {
-        let ln = s.decl_line.max(1) as usize;
-        let byte_off = scratch.line_offs.get(ln - 1).copied().unwrap_or(0) as usize;
-        let line_end = scratch
-            .line_offs
-            .get(ln)
-            .map(|&o| (o as usize).saturating_sub(1))
-            .unwrap_or(read_buf.len());
-        let mut raw_ln = &read_buf[byte_off.min(read_buf.len())..line_end.min(read_buf.len())];
-        if raw_ln.ends_with(b"\r") {
-            raw_ln = &raw_ln[..raw_ln.len() - 1];
-        }
-        let (kind_word, kind_ch) = s.kind.ctags_kind(lang);
-        let scope_str = unit.str_at(s.scope);
-        let scope_kind = if scope_str.is_empty() {
-            ""
-        } else {
-            scope_kinds.get(scope_str).copied().unwrap_or("class")
-        };
-        rows.push(TagRow {
-            name: unit.str_at(s.name).to_string(),
-            path: disp_path.to_string(),
-            line: s.decl_line,
-            kind_ch,
-            kind_word,
-            scope: scope_str.to_string(),
-            scope_kind,
-            sig_line: String::from_utf8_lossy(raw_ln).into_owned(),
+        let (sig_line, byte_off) = extract_decl_line(read_buf, &scratch.line_offs, s.decl_line);
+        push_tag_row(
+            rows,
+            unit.str_at(s.name),
+            disp_path,
+            s.decl_line,
+            s.kind,
+            lang,
+            unit.str_at(s.scope),
+            &scope_kinds,
+            sig_line,
             byte_off,
-        });
+        );
     }
 }
 
@@ -268,75 +286,63 @@ fn collect_rows_from_index(
     let all_files = idx.all_files()?;
     let mut read_buf = Vec::new();
     let mut line_offs = Vec::new();
-    let root_handle = crate::sys::RootDirHandle::open(&opened.ws.root);
+    let root_handle = RootDirHandle::open(&opened.ws.root);
+    let mut dir_cache = ParentDirFdCache::new();
+    let tier = active_tier();
 
     for df in all_files {
-        let rel = idx.str_span(df.path)?;
         let syms = idx.file_syms(df)?;
         if syms.is_empty() {
             continue;
         }
+        let rel = idx.str_span(df.path)?;
         let lang = df.lang_enum();
-        let has_lines = if need_exact_source_lines {
-            let ok = root_handle
-                .read_rel_bounded_into(rel, MAX_SOURCE_FILE_BYTES, &mut read_buf)
+        let has_lines = need_exact_source_lines
+            && dir_cache
+                .read_rel_with_hint(&root_handle, rel, None, MAX_SOURCE_FILE_BYTES, &mut read_buf)
                 .is_ok()
-                && !read_buf.is_empty();
-            if ok {
-                build_line_offsets(&read_buf, active_tier(), &mut line_offs);
-            }
-            ok
-        } else {
-            false
-        };
+            && !read_buf.is_empty()
+            && {
+                build_line_offsets(&read_buf, tier, &mut line_offs);
+                !line_offs.is_empty()
+            };
 
-        let mut scope_kinds: std::collections::HashMap<&str, &'static str> =
-            std::collections::HashMap::with_capacity(syms.len());
+        let mut scope_kinds: HashMap<&str, &'static str> = HashMap::with_capacity(syms.len());
         for p in syms {
-            let pname = idx.str_span(p.name)?;
-            scope_kinds.entry(pname).or_insert_with(|| scope_field_name(p.sym_kind()));
+            scope_kinds
+                .entry(idx.str_span(p.name)?)
+                .or_insert_with(|| scope_field_name(p.sym_kind()));
         }
 
         for s in syms {
-            let name = idx.str_span(s.name)?;
-            let scope = idx.str_span(s.scope)?;
-            let (sig_line, byte_off) = if has_lines && !line_offs.is_empty() {
-                let li = (s.decl_line.max(1) as usize - 1).min(line_offs.len() - 1);
-                let bo = line_offs[li] as usize;
-                let le = line_offs
-                    .get(li + 1)
-                    .map(|&o| (o as usize).saturating_sub(1))
-                    .unwrap_or(read_buf.len());
-                let mut sl = &read_buf[bo.min(read_buf.len())..le.min(read_buf.len())];
-                if sl.ends_with(b"\r") {
-                    sl = &sl[..sl.len() - 1];
-                }
-                (String::from_utf8_lossy(sl).into_owned(), bo)
+            let (sig_line, byte_off) = if has_lines {
+                extract_decl_line(&read_buf, &line_offs, s.decl_line)
             } else if need_exact_source_lines {
                 (idx.str_span(s.sig)?.to_string(), 0)
             } else {
                 (String::new(), 0)
             };
-            let (kind_word, kind_ch) = s.sym_kind().ctags_kind(lang);
-            let scope_kind = if scope.is_empty() {
-                ""
-            } else {
-                scope_kinds.get(scope).copied().unwrap_or("class")
-            };
-            rows.push(TagRow {
-                name: name.to_string(),
-                path: rel.to_string(),
-                line: s.decl_line,
-                kind_ch,
-                kind_word,
-                scope: scope.to_string(),
-                scope_kind,
+            push_tag_row(
+                rows,
+                idx.str_span(s.name)?,
+                rel,
+                s.decl_line,
+                s.sym_kind(),
+                lang,
+                idx.str_span(s.scope)?,
+                &scope_kinds,
                 sig_line,
                 byte_off,
-            });
+            );
         }
     }
     Ok(())
+}
+
+fn write_direct_stream(dest: &Path, out_bytes: &[u8]) -> io::Result<()> {
+    let mut f = fs::OpenOptions::new().write(true).open(dest)?;
+    f.write_all(out_bytes)?;
+    f.flush()
 }
 
 fn emit_tags(
@@ -361,7 +367,6 @@ fn emit_tags(
         && cwd_is_root
         && (paths.is_empty() || (paths.len() == 1 && paths[0] == Path::new(".")))
     {
-        // Warm authenticated ZMAPIDX1 fast path with automatic corruption recovery!
         let opened = open_or_build_index(&cwd, false)?;
         if collect_rows_from_index(&opened, need_exact_source_lines, &mut rows).is_err() {
             rows.clear();
@@ -375,48 +380,48 @@ fn emit_tags(
         let mut scratch = ScannerScratch::default();
         let mut unit = ParsedUnit::default();
         let mut read_buf = Vec::new();
-        let targets: Vec<PathBuf> =
-            if paths.is_empty() { vec![PathBuf::from(".")] } else { paths.to_vec() };
+        let default_dot = [PathBuf::from(".")];
+        let targets: &[PathBuf] = if paths.is_empty() { &default_dot } else { paths };
 
-        for p in &targets {
+        for p in targets {
             if p.is_dir() {
-                if recursive {
-                    // Scope recursive walk strictly to `p` (not parent git root!) and refuse umbrella dirs
-                    let sub_abs = fs::canonicalize(p).unwrap_or_else(|_| cwd.join(p));
-                    if crate::sys::is_umbrella_dir(&sub_abs) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            format!(
-                                "refusing recursive tags scan on broad umbrella directory: {}",
-                                sub_abs.display()
-                            ),
-                        ));
-                    }
-                    let sub_ws = crate::git::WorkspaceInfo {
-                        root: sub_abs.clone(),
-                        git_dir: None,
-                        common_git_dir: None,
-                        is_linked_worktree: false,
+                if !recursive {
+                    continue;
+                }
+                let sub_abs = fs::canonicalize(p).unwrap_or_else(|_| cwd.join(p));
+                if sys::is_umbrella_dir(&sub_abs) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "refusing recursive tags scan on broad umbrella directory: {}",
+                            sub_abs.display()
+                        ),
+                    ));
+                }
+                let sub_ws = crate::git::WorkspaceInfo {
+                    root: sub_abs.clone(),
+                    git_dir: None,
+                    common_git_dir: None,
+                    is_linked_worktree: false,
+                };
+                let p_str = p.to_string_lossy();
+                let p_clean = p_str.strip_prefix("./").unwrap_or(&p_str).trim_end_matches('/');
+                for df in crate::git::walk_workspace_files(&sub_ws)? {
+                    let abs = sub_abs.join(&df.rel_slash);
+                    let disp = if p == Path::new(".") || p_clean.is_empty() {
+                        df.rel_slash.clone()
+                    } else {
+                        format!("{p_clean}/{}", df.rel_slash)
                     };
-                    let p_str = p.to_string_lossy();
-                    let p_clean = p_str.strip_prefix("./").unwrap_or(&p_str).trim_end_matches('/');
-                    for df in crate::git::walk_workspace_files(&sub_ws)? {
-                        let abs = sub_abs.join(&df.rel_slash);
-                        let disp = if p == Path::new(".") || p_clean.is_empty() {
-                            df.rel_slash.clone()
-                        } else {
-                            format!("{p_clean}/{}", df.rel_slash)
-                        };
-                        collect_rows_from_file(
-                            &abs,
-                            &disp,
-                            df.lang,
-                            &mut scratch,
-                            &mut unit,
-                            &mut read_buf,
-                            &mut rows,
-                        );
-                    }
+                    collect_rows_from_file(
+                        &abs,
+                        &disp,
+                        df.lang,
+                        &mut scratch,
+                        &mut unit,
+                        &mut read_buf,
+                        &mut rows,
+                    );
                 }
             } else if let Some(lang) = Lang::from_path(p) {
                 let disp = p.to_string_lossy();
@@ -456,14 +461,15 @@ fn emit_tags(
             }
             for r in &rows {
                 let mut line_buf = String::with_capacity(160);
-                let excmd = if ex_line_nums {
-                    format!("{};\"", r.line)
-                } else {
-                    format!("{};\"", escape_vi_pattern(&r.sig_line))
-                };
                 let esc_name = escape_tags_field(&r.name);
                 let esc_path = escape_tags_field(&r.path);
-                let _ = write!(line_buf, "{esc_name}\t{esc_path}\t{excmd}\t{}", r.kind_ch);
+                if ex_line_nums {
+                    let _ =
+                        write!(line_buf, "{esc_name}\t{esc_path}\t{};\"\t{}", r.line, r.kind_ch);
+                } else {
+                    let pat = escape_vi_pattern(&r.sig_line);
+                    let _ = write!(line_buf, "{esc_name}\t{esc_path}\t{pat};\"\t{}", r.kind_ch);
+                }
                 if !r.scope.is_empty() {
                     let sk = if r.scope_kind.is_empty() { "scope" } else { r.scope_kind };
                     let _ = write!(line_buf, "\t{sk}:{}", escape_tags_field(&r.scope));
@@ -475,10 +481,9 @@ fn emit_tags(
                 merged_lines.sort_unstable();
                 merged_lines.dedup();
             }
-            let sorted_flag = if sort_tags { b'1' } else { b'0' };
             out_bytes
                 .extend_from_slice(b"!_TAG_FILE_FORMAT\t2\t/extended format/\n!_TAG_FILE_SORTED\t");
-            out_bytes.push(sorted_flag);
+            out_bytes.push(if sort_tags { b'1' } else { b'0' });
             out_bytes.extend_from_slice(
                 b"\t/0=unsorted, 1=sorted, 2=foldcase/\n\
                   !_TAG_PROGRAM_NAME\tZenMap (ctags-compatible)\t//\n",
@@ -510,26 +515,24 @@ fn emit_tags(
             }
         }
         TagsFormat::JsonLines => {
-            rows.sort_unstable_by(|a, b| a.path.cmp(&b.path).then_with(|| a.line.cmp(&b.line)));
+            if sort_tags {
+                rows.sort_unstable_by(|a, b| a.path.cmp(&b.path).then_with(|| a.line.cmp(&b.line)));
+            }
             let mut line_buf = String::with_capacity(192);
             for r in &rows {
                 line_buf.clear();
-                let _ = write!(
-                    line_buf,
-                    "{{\"_type\":\"tag\",\"name\":\"{}\",\"path\":\"{}\",\"line\":{},\"kind\":\"{}\"",
-                    json_escape(&r.name),
-                    json_escape(&r.path),
-                    r.line,
-                    r.kind_word
-                );
+                line_buf.push_str("{\"_type\":\"tag\",\"name\":\"");
+                json_escape_into(&r.name, &mut line_buf);
+                line_buf.push_str("\",\"path\":\"");
+                json_escape_into(&r.path, &mut line_buf);
+                let _ = write!(line_buf, "\",\"line\":{},\"kind\":\"{}\"", r.line, r.kind_word);
                 if !r.scope.is_empty() {
                     let sk = if r.scope_kind.is_empty() { "scope" } else { r.scope_kind };
-                    let _ = write!(
-                        line_buf,
-                        ",\"scope\":\"{}\",\"scopeKind\":\"{}\"",
-                        json_escape(&r.scope),
-                        json_escape(sk)
-                    );
+                    line_buf.push_str(",\"scope\":\"");
+                    json_escape_into(&r.scope, &mut line_buf);
+                    line_buf.push_str("\",\"scopeKind\":\"");
+                    json_escape_into(sk, &mut line_buf);
+                    line_buf.push('"');
                 }
                 line_buf.push_str("}\n");
                 out_bytes.extend_from_slice(line_buf.as_bytes());
@@ -545,11 +548,10 @@ fn emit_tags(
                         break;
                     };
                     let sec_start = pos + rel_ff;
-                    let hdr_start = sec_start + 1;
-                    let hdr_body = existing
-                        .get(hdr_start..)
-                        .and_then(|s| s.strip_prefix(b"\r\n").or_else(|| s.strip_prefix(b"\n")));
-                    let Some(hdr_body) = hdr_body else {
+                    let Some(hdr_body) = existing
+                        .get(sec_start + 1..)
+                        .and_then(|s| s.strip_prefix(b"\r\n").or_else(|| s.strip_prefix(b"\n")))
+                    else {
                         break;
                     };
                     let Some(nl_pos) = hdr_body.iter().position(|&b| b == b'\n') else {
@@ -589,8 +591,8 @@ fn emit_tags(
                     );
                     i += 1;
                 }
-                let hdr = format!("\x0c\n{},{}\n", p, sec_buf.len());
-                out_bytes.extend_from_slice(hdr.as_bytes());
+                let _ = write!(sec_buf, ""); // keep capacity warm
+                out_bytes.extend_from_slice(format!("\x0c\n{p},{}\n", sec_buf.len()).as_bytes());
                 out_bytes.extend_from_slice(sec_buf.as_bytes());
             }
         }
@@ -607,49 +609,30 @@ fn emit_tags(
         let dest_path = Path::new(dest);
         if let Ok(sm) = fs::symlink_metadata(dest_path) {
             if sm.file_type().is_symlink() {
-                match fs::metadata(dest_path) {
+                return match fs::metadata(dest_path) {
                     Ok(t) if !t.is_file() && !t.is_dir() => {
-                        // Symlink to FIFO or character device (`/dev/stdout`): write directly!
-                        let mut f = fs::OpenOptions::new().write(true).open(dest_path)?;
-                        f.write_all(&out_bytes)?;
-                        f.flush()?;
-                        return Ok(());
+                        write_direct_stream(dest_path, &out_bytes)
                     }
-                    _ => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            format!("refusing to clobber symlink tags output: {dest}"),
-                        ));
-                    }
-                }
+                    _ => Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("refusing to clobber symlink tags output: {dest}"),
+                    )),
+                };
             }
             if !sm.is_file() {
-                // FIFO or character device: write directly without rename!
-                let mut f = fs::OpenOptions::new().write(true).open(dest_path)?;
-                f.write_all(&out_bytes)?;
-                f.flush()?;
-                return Ok(());
+                return write_direct_stream(dest_path, &out_bytes);
             }
         }
-        let parent =
-            dest_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        let tag = crate::auth::random_build_tag(dest.as_bytes());
-        let tmp = parent.join(format!(".zmap-tags.tmp.{}.{tag:016x}", std::process::id()));
-        let mut oo = fs::OpenOptions::new();
-        oo.write(true).create_new(true);
+        let (mut tf, tmp) = sys::open_private_temp(dest_path, "tags")?;
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            oo.custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut tf = oo.open(&tmp)?;
+        let _ = fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o644));
         if let Err(e) = tf.write_all(&out_bytes).and_then(|()| tf.flush()) {
             drop(tf);
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }
         drop(tf);
-        if let Err(e) = crate::sys::atomic_replace_file(&tmp, dest_path) {
+        if let Err(e) = sys::atomic_replace_file(&tmp, dest_path) {
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }
@@ -666,15 +649,12 @@ fn write_readtags_line(out: &mut impl Write, line: &[u8], show_ext_fields: bool)
         let _ = out.write_all(b"\n");
         return;
     }
-    // Strip `;"\t<extension fields>` outside of `/.../` or `?... ?` excmd pattern
     let mut tabs = 0usize;
     let mut cut = line.len();
-    let mut i = 0usize;
-    while i < line.len() {
-        if line[i] == b'\t' {
+    for (i, &b) in line.iter().enumerate() {
+        if b == b'\t' {
             tabs += 1;
             if tabs == 2 {
-                // Start of excmd (`/^...$/;"\t...` or `42;"\t...`)
                 let ex = &line[i + 1..];
                 if let Some(delim) = ex.first().copied().filter(|&c| c == b'/' || c == b'?') {
                     let mut j = 1usize;
@@ -698,7 +678,6 @@ fn write_readtags_line(out: &mut impl Write, line: &[u8], show_ext_fields: bool)
                 break;
             }
         }
-        i += 1;
     }
     let _ = out.write_all(&line[..cut]);
     let _ = out.write_all(b"\n");
@@ -711,35 +690,34 @@ fn run_readtags(raw_args: &[String]) -> i32 {
     let mut list_all = false;
     let mut show_ext = false;
     let mut end_of_opts = false;
-    let mut queries: Vec<String> = Vec::new();
+    let mut queries: Vec<&str> = Vec::new();
 
     let mut i = 0usize;
     while i < raw_args.len() {
         let a = raw_args[i].as_str();
         if end_of_opts {
-            queries.push(a.to_string());
+            queries.push(a);
             i += 1;
             continue;
         }
         match a {
             "-t" | "--tag-file" => {
                 i += 1;
-                if i >= raw_args.len() {
+                let Some(tf) = raw_args.get(i) else {
                     return exec_fallback(ShimKind::Readtags, raw_args).unwrap_or(1);
-                }
-                tag_file = PathBuf::from(&raw_args[i]);
+                };
+                tag_file = PathBuf::from(tf);
             }
             "-p" | "--prefix-match" => prefix_match = true,
             "-i" | "--icase-match" => icase = true,
             "-l" | "--list" => list_all = true,
             "-e" | "--extension-fields" => show_ext = true,
-            "-n" | "--line-number" => {} // Only affects `-e` extension output per `readtags(1)`
+            "-n" | "--line-number" => {}
             "-" | "--" => end_of_opts = true,
             _ if a.starts_with('-') => {
-                // Complex filter expressions (`-Q`, `-S`) delegate cleanly to stock `readtags`
                 return exec_fallback(ShimKind::Readtags, raw_args).unwrap_or(1);
             }
-            _ => queries.push(a.to_string()),
+            _ => queries.push(a),
         }
         i += 1;
     }
@@ -748,7 +726,6 @@ fn run_readtags(raw_args: &[String]) -> i32 {
         return exec_fallback(ShimKind::Readtags, raw_args).unwrap_or(1);
     }
 
-    // Read via bounded buffered I/O (never `mmap` external mutable `tags` files -> zero SIGBUS!)
     let data: Vec<u8> = if tag_file == Path::new("-") {
         let mut buf = Vec::new();
         if io::stdin().take(256 << 20).read_to_end(&mut buf).is_err() {
@@ -760,7 +737,7 @@ fn run_readtags(raw_args: &[String]) -> i32 {
             Ok(b) => b,
             Err(_) => {
                 let raw = tag_file.display().to_string();
-                let disp = crate::sys::sanitize_tty_str(&raw, io::stderr().is_terminal());
+                let disp = sys::sanitize_tty_str(&raw, io::stderr().is_terminal());
                 eprintln!("readtags: cannot open tag file '{disp}' : No such file");
                 return 1;
             }
@@ -771,51 +748,42 @@ fn run_readtags(raw_args: &[String]) -> i32 {
 
     if list_all {
         for line in data.split(|&b| b == b'\n') {
-            if line.is_empty() || line.starts_with(b"!") {
-                continue;
+            if !line.is_empty() && !line.starts_with(b"!") {
+                write_readtags_line(&mut out, line, show_ext);
             }
-            write_readtags_line(&mut out, line, show_ext);
         }
         let _ = out.flush();
         return 0;
     }
 
-    // If sorted (`!_TAG_FILE_SORTED\t1` pseudo-tag line) and case-sensitive -> O(log N) binary search!
     let is_sorted_1 = data[..8192.min(data.len())]
         .split(|&b| b == b'\n')
         .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
         .any(|l| l == b"!_TAG_FILE_SORTED\t1" || l.starts_with(b"!_TAG_FILE_SORTED\t1\t"));
 
-    for q in &queries {
-        if !icase && is_sorted_1 && !q.is_empty() {
-            let q_bytes = q.as_bytes();
-            let mut lo = 0usize;
-            let mut hi = data.len();
+    for &q in &queries {
+        let q_bytes = q.as_bytes();
+        if !icase && is_sorted_1 && !q_bytes.is_empty() {
+            let (mut lo, mut hi) = (0usize, data.len());
             while lo < hi {
                 let mid = lo + (hi - lo) / 2;
                 let mut ls = mid;
                 while ls > 0 && data[ls - 1] != b'\n' {
                     ls -= 1;
                 }
-                if data[ls] == b'!' {
-                    let next_nl = data[ls..]
-                        .iter()
-                        .position(|&b| b == b'\n')
-                        .map(|p| ls + p + 1)
-                        .unwrap_or(data.len());
-                    lo = next_nl;
-                    continue;
-                }
-                let line_end = data[ls..]
+                let nl = data[ls..]
                     .iter()
                     .position(|&b| b == b'\n')
                     .map(|p| ls + p)
                     .unwrap_or(data.len());
-                let line_slice = &data[ls..line_end];
+                if data[ls] == b'!' {
+                    lo = (nl + 1).min(data.len());
+                    continue;
+                }
+                let line_slice = &data[ls..nl];
                 let tab = line_slice.iter().position(|&b| b == b'\t').unwrap_or(line_slice.len());
-                let tag_name = &line_slice[..tab];
-                if tag_name < q_bytes {
-                    lo = (line_end + 1).min(data.len());
+                if &line_slice[..tab] < q_bytes {
+                    lo = (nl + 1).min(data.len());
                 } else {
                     hi = ls;
                 }
@@ -844,21 +812,20 @@ fn run_readtags(raw_args: &[String]) -> i32 {
             continue;
         }
 
-        // Linear scan fallback (for `-i` or unsorted tags files)
-        let q_low = q.to_ascii_lowercase();
         for line in data.split(|&b| b == b'\n') {
             if line.is_empty() || line.starts_with(b"!") {
                 continue;
             }
             let tab = line.iter().position(|&b| b == b'\t').unwrap_or(line.len());
             let name = &line[..tab];
-            let matched = if icase {
-                let ns = String::from_utf8_lossy(name).to_ascii_lowercase();
-                if prefix_match { ns.starts_with(&q_low) } else { ns == q_low }
-            } else if prefix_match {
-                name.starts_with(q.as_bytes())
-            } else {
-                name == q.as_bytes()
+            let matched = match (icase, prefix_match) {
+                (true, true) => {
+                    name.len() >= q_bytes.len()
+                        && name[..q_bytes.len()].eq_ignore_ascii_case(q_bytes)
+                }
+                (true, false) => name.eq_ignore_ascii_case(q_bytes),
+                (false, true) => name.starts_with(q_bytes),
+                (false, false) => name == q_bytes,
             };
             if matched {
                 write_readtags_line(&mut out, line, show_ext);

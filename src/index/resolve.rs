@@ -6,7 +6,7 @@ use crate::{
     auth::{FNV1A_64_INIT, fnv1a_64, fnv1a_64_finish, fnv1a_64_step},
     git::DiscoveredFile,
     index::format::DiskDepEdge,
-    model::{Lang, ParsedUnit},
+    model::Lang,
 };
 
 /// Compact flat open-addressed `(u64 -> u32)` table for pre-hashed `fnv1a_64` keys (`key != 0`).
@@ -44,7 +44,7 @@ impl U64U32Map {
     }
 
     #[inline]
-    pub fn insert_overwrite(&mut self, key: u64, val: u32) {
+    fn upsert(&mut self, key: u64, val: u32, on_exist: Option<u32>) {
         if key == 0 {
             return;
         }
@@ -58,54 +58,28 @@ impl U64U32Map {
                 return;
             }
             if k == key {
-                self.slots[idx].1 = val;
+                if let Some(v) = on_exist {
+                    self.slots[idx].1 = v;
+                }
                 return;
             }
             idx = (idx + 1) & self.mask;
         }
+    }
+
+    #[inline]
+    pub fn insert_overwrite(&mut self, key: u64, val: u32) {
+        self.upsert(key, val, Some(val));
     }
 
     #[inline]
     pub fn insert_if_absent(&mut self, key: u64, val: u32) {
-        if key == 0 {
-            return;
-        }
-        self.maybe_grow();
-        let mut idx = (key as usize) & self.mask;
-        loop {
-            let k = self.slots[idx].0;
-            if k == 0 {
-                self.slots[idx] = (key, val);
-                self.len += 1;
-                return;
-            }
-            if k == key {
-                return;
-            }
-            idx = (idx + 1) & self.mask;
-        }
+        self.upsert(key, val, None);
     }
 
     #[inline]
     pub fn insert_unique_or_mark(&mut self, key: u64, val: u32, dup_sentinel: u32) {
-        if key == 0 {
-            return;
-        }
-        self.maybe_grow();
-        let mut idx = (key as usize) & self.mask;
-        loop {
-            let k = self.slots[idx].0;
-            if k == 0 {
-                self.slots[idx] = (key, val);
-                self.len += 1;
-                return;
-            }
-            if k == key {
-                self.slots[idx].1 = dup_sentinel;
-                return;
-            }
-            idx = (idx + 1) & self.mask;
-        }
+        self.upsert(key, val, Some(dup_sentinel));
     }
 
     #[inline]
@@ -345,105 +319,7 @@ impl ModuleResolver {
                     None
                 }
             }
-            Lang::Rust => {
-                if !spec.contains("::")
-                    && !matches!(spec, "crate" | "super" | "self" | "std" | "core" | "alloc")
-                {
-                    let mod_base = if from_path.ends_with("/mod.rs")
-                        || from_path.ends_with("/lib.rs")
-                        || from_path.ends_with("/main.rs")
-                        || !from_path.contains('/')
-                    {
-                        parent_dir
-                    } else {
-                        strip_known_ext(from_path)
-                    };
-                    let joined = normalize_rel_join_buf(mod_base, spec, &mut buf)?;
-                    return self.stem_or_index.get(fnv1a_64(joined.as_bytes()));
-                }
-
-                let mut segs = [""; 48];
-                let mut seg_n = 0usize;
-                for s in spec.split("::").filter(|s| !s.is_empty()) {
-                    if seg_n >= segs.len() {
-                        return None;
-                    }
-                    segs[seg_n] = s;
-                    seg_n += 1;
-                }
-                if seg_n == 0 {
-                    return None;
-                }
-                let mut idx = 0usize;
-                let root_dir: &str = if segs[0] == "crate" {
-                    idx = 1;
-                    self.rust_crate_roots
-                        .iter()
-                        .filter(|r| from_path.starts_with(r.as_str()))
-                        .max_by_key(|r| r.len())
-                        .map_or("src/", |s| s.as_str())
-                        .trim_end_matches('/')
-                } else if segs[0] == "super" {
-                    let mut base =
-                        if from_path.ends_with("/mod.rs") { parent_dir } else { from_path };
-                    while idx < seg_n && segs[idx] == "super" {
-                        if base.is_empty() {
-                            return None;
-                        }
-                        idx += 1;
-                        base = base.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-                    }
-                    base
-                } else if segs[0] == "self" {
-                    idx = 1;
-                    if from_path.ends_with("/mod.rs")
-                        || from_path.ends_with("/lib.rs")
-                        || from_path.ends_with("/main.rs")
-                        || !from_path.contains('/')
-                    {
-                        parent_dir
-                    } else {
-                        strip_known_ext(from_path)
-                    }
-                } else {
-                    return None;
-                };
-
-                let tail = &segs[idx..seg_n];
-                if tail.is_empty() {
-                    if root_dir.is_empty() {
-                        return self
-                            .exact
-                            .get(fnv1a_64(b"lib.rs"))
-                            .or_else(|| self.exact.get(fnv1a_64(b"main.rs")));
-                    }
-                    return self.stem_or_index.get(fnv1a_64(root_dir.as_bytes()));
-                }
-
-                // Compute prefix hashes in ONE forward pass (`src/scan/lex/Tok` -> check longest first!)
-                let mut pref_hashes = [0u64; 48];
-                let mut h = if root_dir.is_empty() {
-                    FNV1A_64_INIT
-                } else {
-                    fnv1a_64_step(FNV1A_64_INIT, root_dir.as_bytes())
-                };
-                for (k, seg) in tail.iter().enumerate() {
-                    if !root_dir.is_empty() || k > 0 {
-                        h = fnv1a_64_step(h, b"/");
-                    }
-                    h = fnv1a_64_step(h, seg.as_bytes());
-                    pref_hashes[k] = fnv1a_64_finish(h);
-                }
-                for k in (0..tail.len()).rev() {
-                    if let Some(id) = self.stem_or_index.get(pref_hashes[k]) {
-                        return Some(id);
-                    }
-                }
-                if !root_dir.is_empty() {
-                    return self.stem_or_index.get(fnv1a_64(root_dir.as_bytes()));
-                }
-                None
-            }
+            Lang::Rust => self.resolve_rust(from_path, parent_dir, spec, &mut buf),
             Lang::Python => {
                 let dots = spec.bytes().take_while(|&b| b == b'.').count();
                 let rem = &spec.as_bytes()[dots..];
@@ -517,10 +393,8 @@ impl ModuleResolver {
                 }
                 let slash = &buf[..trimmed.len()];
                 for prefix in [&b"src/main/java/"[..], &b"src/"[..], &b""[..]] {
-                    let h = fnv1a_64_finish(fnv1a_64_step(
-                        fnv1a_64_step(FNV1A_64_INIT, prefix),
-                        slash,
-                    ));
+                    let h =
+                        fnv1a_64_finish(fnv1a_64_step(fnv1a_64_step(FNV1A_64_INIT, prefix), slash));
                     if let Some(id) = self.stem_or_index.get(h) {
                         return Some(id);
                     }
@@ -533,57 +407,106 @@ impl ModuleResolver {
             Lang::Sql => None,
         }
     }
-}
 
-/// Resolves all per-file `ExtractedImport`s into deduplicated sorted `(from_file, to_file)` edges.
-pub fn resolve_all_dep_edges(
-    files: &[DiscoveredFile],
-    units: &[ParsedUnit],
-    resolver: &ModuleResolver,
-) -> Vec<DiskDepEdge> {
-    let mut edges = Vec::with_capacity(files.len() * 2);
-    let mut local_targets: Vec<u32> = Vec::with_capacity(32);
-    let mut comb_buf = [0u8; 1540];
+    fn resolve_rust(
+        &self,
+        from_path: &str,
+        parent_dir: &str,
+        spec: &str,
+        buf: &mut [u8; 1536],
+    ) -> Option<u32> {
+        let is_dir_mod_file = from_path == "mod.rs"
+            || from_path.ends_with("/mod.rs")
+            || from_path.ends_with("/lib.rs")
+            || from_path.ends_with("/main.rs")
+            || !from_path.contains('/');
 
-    for (fid, (f, u)) in files.iter().zip(units.iter()).enumerate() {
-        local_targets.clear();
-        for imp in &u.imports {
-            let spec = u.str_at(imp.module_spec);
-            if let Some(target_fid) = resolver.resolve(&f.rel_slash, f.lang, spec)
-                && target_fid != fid as u32
-            {
-                local_targets.push(target_fid);
+        if !spec.contains("::")
+            && !matches!(spec, "crate" | "super" | "self" | "std" | "core" | "alloc")
+        {
+            let mod_base = if is_dir_mod_file { parent_dir } else { strip_known_ext(from_path) };
+            let joined = normalize_rel_join_buf(mod_base, spec, buf)?;
+            return self.stem_or_index.get(fnv1a_64(joined.as_bytes()));
+        }
+
+        let mut segs = [""; 48];
+        let mut seg_n = 0usize;
+        for s in spec.split("::").filter(|s| !s.is_empty()) {
+            if seg_n >= segs.len() {
+                return None;
             }
-            if imp.imported_sym.len > 0 {
-                let sym = u.str_at(imp.imported_sym);
-                let sep = if f.lang == Lang::Rust { "::" } else { "." };
-                let mid = if spec.is_empty() || spec.ends_with('.') || spec.ends_with("::") {
-                    ""
-                } else {
-                    sep
-                };
-                let total = spec.len() + mid.len() + sym.len();
-                if total <= comb_buf.len() {
-                    comb_buf[..spec.len()].copy_from_slice(spec.as_bytes());
-                    comb_buf[spec.len()..spec.len() + mid.len()].copy_from_slice(mid.as_bytes());
-                    comb_buf[spec.len() + mid.len()..total].copy_from_slice(sym.as_bytes());
-                    if let Ok(combined) = std::str::from_utf8(&comb_buf[..total])
-                        && let Some(target_fid) = resolver.resolve(&f.rel_slash, f.lang, combined)
-                        && target_fid != fid as u32
-                    {
-                        local_targets.push(target_fid);
-                    }
+            segs[seg_n] = s;
+            seg_n += 1;
+        }
+        if seg_n == 0 {
+            return None;
+        }
+        let mut idx = 0usize;
+        let root_dir: &str = if segs[0] == "crate" {
+            idx = 1;
+            self.rust_crate_roots
+                .iter()
+                .filter(|r| from_path.starts_with(r.as_str()))
+                .max_by_key(|r| r.len())
+                .map_or("src/", |s| s.as_str())
+                .trim_end_matches('/')
+        } else if segs[0] == "super" {
+            let mut cur_mod_dir = if from_path == "mod.rs" || from_path.ends_with("/mod.rs") {
+                parent_dir
+            } else {
+                from_path
+            };
+            while idx < seg_n && segs[idx] == "super" {
+                if cur_mod_dir.is_empty() {
+                    return None;
                 }
+                idx += 1;
+                cur_mod_dir = cur_mod_dir.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+            }
+            cur_mod_dir
+        } else if segs[0] == "self" {
+            idx = 1;
+            if is_dir_mod_file { parent_dir } else { strip_known_ext(from_path) }
+        } else {
+            return None;
+        };
+
+        let tail = &segs[idx..seg_n];
+        if tail.is_empty() {
+            if root_dir.is_empty() {
+                return self
+                    .exact
+                    .get(fnv1a_64(b"lib.rs"))
+                    .or_else(|| self.exact.get(fnv1a_64(b"main.rs")))
+                    .or_else(|| self.exact.get(fnv1a_64(b"mod.rs")));
+            }
+            return self.stem_or_index.get(fnv1a_64(root_dir.as_bytes()));
+        }
+
+        // Compute prefix hashes in ONE forward pass (`src/scan/lex/Tok` -> check longest first!)
+        let mut pref_hashes = [0u64; 48];
+        let mut h = if root_dir.is_empty() {
+            FNV1A_64_INIT
+        } else {
+            fnv1a_64_step(FNV1A_64_INIT, root_dir.as_bytes())
+        };
+        for (k, seg) in tail.iter().enumerate() {
+            if !root_dir.is_empty() || k > 0 {
+                h = fnv1a_64_step(h, b"/");
+            }
+            h = fnv1a_64_step(h, seg.as_bytes());
+            pref_hashes[k] = fnv1a_64_finish(h);
+        }
+        for k in (0..tail.len()).rev() {
+            if let Some(id) = self.stem_or_index.get(pref_hashes[k]) {
+                return Some(id);
             }
         }
-        local_targets.sort_unstable();
-        local_targets.dedup();
-        local_targets.truncate(u16::MAX as usize);
-        for &to_file in &local_targets {
-            edges.push(DiskDepEdge { from_file: fid as u32, to_file });
+        if !root_dir.is_empty() {
+            return self.stem_or_index.get(fnv1a_64(root_dir.as_bytes()));
         }
+        None
     }
-    edges
 }
 
 /// Runs 10 iterations of damped PageRank (`d = 0.85`) over directed file edges (`from -> to`),

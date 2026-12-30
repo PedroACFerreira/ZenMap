@@ -15,6 +15,7 @@
 3. **Per-page authenticated mmap:** Every 4 KiB page of `.zmap` and `.pool` cache files carries an independent keyed `SipHash-2-4` tag mixed with `(header_salt, page_idx)` so torn writes, bit-rot, or tampered bytes are rejected before structural offsets are trusted.
 4. **Terminal and JSON sanitization:** Symbol names, signatures, doc summaries, and file paths strip ANSI/C0/C1/DEL control sequences on interactive terminals and never emit invalid UTF-8 in `--json` output.
 5. **Bounded untrusted input:** File size (`16 MiB` default), line length, nesting depth (`MAX_NESTING = 512`), local identifier tracking (`65,536` cap), `.gitignore` recursion (`64` levels), and binary/minified buffers are strictly bounded so pathological repositories cannot trigger stack overflow or unbounded allocation.
+6. **Verified GitHub Releases updates:** Self-updates and 24-hour background updates fetch over HTTPS (TLS 1.2+), stage inside the private `0700` cache directory (never `/tmp`), verify the full 256-bit SHA-256 archive digest against `SHA256SUMS` in pure Rust before unpacking, reject archives containing links, device nodes, or path-traversal entries prior to extraction, and execute a version probe before atomic rename.
 
 ## Reporting a Vulnerability
 

@@ -2,6 +2,7 @@
 
 use crate::{
     model::Lang,
+    scan::eq_any_icase,
     simd::{
         SimdTier, find_byte1, find_byte2, find_byte3, is_ident_cont, is_ident_start,
         is_ident_start_no_dollar, skip_all_ws, skip_ident_cont, skip_ident_cont_no_dollar,
@@ -10,7 +11,7 @@ use crate::{
 
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum TKind {
+pub(in crate::scan) enum TKind {
     Ident = 1,
     LBrace = 2,
     RBrace = 3,
@@ -39,14 +40,13 @@ pub enum TKind {
     Other = 26,
 }
 
-pub const TOK_FLAG_FAT_ARROW: u8 = 1 << 0; // `=>` vs `->`
-pub const TOK_FLAG_RAW_TRIPLE: u8 = 1 << 1;
-pub const TOK_FLAG_EXPR_END: u8 = 1 << 2; // Numeric/postfix expr end (prevents `1/a` mislexing as JS regex)
-pub const TOK_FLAG_RAW_IDENT: u8 = 1 << 3; // Rust `r#ident` raw identifier
-pub const TOK_FLAG_CTRL_PAREN: u8 = 1 << 4; // JS/TS `( ... )` header of `if`/`while`/`for`/`with`/`catch`
+pub(in crate::scan) const TOK_FLAG_FAT_ARROW: u8 = 1 << 0; // `=>` vs `->`
+const TOK_FLAG_EXPR_END: u8 = 1 << 2; // Numeric/postfix expr end (prevents `1/a` mislexing as JS regex)
+pub(in crate::scan) const TOK_FLAG_RAW_IDENT: u8 = 1 << 3; // Rust `r#ident` raw identifier
+const TOK_FLAG_CTRL_PAREN: u8 = 1 << 4; // JS/TS `( ... )` header of `if`/`while`/`for`/`with`/`catch`
 
 #[derive(Clone, Copy, Debug)]
-pub struct Tok {
+pub(in crate::scan) struct Tok {
     pub off: u32,
     pub len: u16,
     pub kind: TKind,
@@ -61,23 +61,16 @@ impl Tok {
     }
 }
 
-pub struct LexScratch {
+pub(in crate::scan) struct LexScratch {
     pub toks: Vec<Tok>,
-    /// For `LBrace`/`LParen`/`LBrack`, holds the index of the matching close token (`u32::MAX` if unmatched).
-    pub pair: Vec<u32>,
-    /// Full `(start, end)` byte spans for SQL `DollarBody` tokens (`tok.flags` or sequential index via `off`).
+    pair: Vec<u32>,
+    /// Full `(start, end)` byte spans for SQL `DollarBody` tokens.
     pub dollar_spans: Vec<(u32, u32)>,
     open_stack: Vec<(TKind, u32)>,
     open_counts: [u32; 3], // [LBrace, LParen, LBrack] live counts in `open_stack` (`O(N)` worst-case!)
     pp_stack: Vec<usize>,  // C/C++ #ifdef saved `open_stack` lengths
     tpl_stack: Vec<usize>, // JS/TS `${` template saved brace depths
     indent_stack: Vec<u32>,
-}
-
-impl Default for LexScratch {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl LexScratch {
@@ -94,8 +87,7 @@ impl LexScratch {
         }
     }
 
-    /// Zero-allocation constructor for rarely used nested sub-lexers (e.g. SQL `$$` bodies),
-    /// saving ~97 KiB per worker thread on repos without SQL dollar-quoted functions.
+    /// Zero-allocation constructor for rarely used nested sub-lexers (e.g. SQL `$$` bodies).
     pub const fn new_empty() -> Self {
         Self {
             toks: Vec::new(),
@@ -110,7 +102,7 @@ impl LexScratch {
     }
 
     #[inline(always)]
-    pub fn last_code_tok(&self) -> Option<Tok> {
+    fn last_code_tok(&self) -> Option<Tok> {
         self.toks.iter().rev().find(|t| t.kind != TKind::Doc).copied()
     }
 
@@ -179,6 +171,18 @@ impl LexScratch {
     }
 }
 
+#[inline]
+fn backslash_nl_len(src: &[u8], i: usize) -> usize {
+    if src.get(i) != Some(&b'\\') {
+        return 0;
+    }
+    match (src.get(i + 1), src.get(i + 2)) {
+        (Some(&b'\n'), _) => 2,
+        (Some(&b'\r'), Some(&b'\n')) => 3,
+        _ => 0,
+    }
+}
+
 fn skip_quoted_escaped_line(
     src: &[u8],
     mut i: usize,
@@ -188,12 +192,11 @@ fn skip_quoted_escaped_line(
 ) -> usize {
     let len = src.len();
     while i < len {
-        let rel = if stop_nl {
+        i += if stop_nl {
             find_byte3(&src[i..], quote, b'\\', b'\n', tier)
         } else {
             find_byte2(&src[i..], quote, b'\\', tier)
         };
-        i += rel;
         if i >= len {
             return len;
         }
@@ -206,11 +209,6 @@ fn skip_quoted_escaped_line(
         }
     }
     len
-}
-
-#[inline]
-fn skip_quoted_escaped(src: &[u8], i: usize, quote: u8, tier: SimdTier) -> usize {
-    skip_quoted_escaped_line(src, i, quote, false, tier)
 }
 
 fn skip_rust_raw_str(src: &[u8], after_r: usize, tier: SimdTier) -> Option<usize> {
@@ -238,8 +236,6 @@ fn skip_rust_raw_str(src: &[u8], after_r: usize, tier: SimdTier) -> Option<usize
 }
 
 fn skip_cpp_raw_str(src: &[u8], after_r_quote: usize, tier: SimdTier) -> Option<usize> {
-    // Expects `R"delim(...)delim"` where `after_r_quote` points right after `"`, `delim.len() <= 16`,
-    // and every delimiter byte is a legal C++ `d-char` (ASCII graphic excluding `(`, `)`, `\`, `"`).
     let window = &src[after_r_quote..src.len().min(after_r_quote + 17)];
     let open_paren = window.iter().position(|&b| b == b'(')?;
     let delim = &window[..open_paren];
@@ -269,7 +265,7 @@ fn can_precede_js_regex(prev: Option<Tok>, src: &[u8]) -> bool {
         return false;
     }
     match t.kind {
-        // Note: `LAngle` excluded so JSX closing tags `</Foo>` are never misread as regex!
+        // `LAngle` excluded so JSX closing tags `</Foo>` are never misread as regex!
         TKind::LParen
         | TKind::LBrace
         | TKind::LBrack
@@ -304,8 +300,22 @@ fn can_precede_js_regex(prev: Option<Tok>, src: &[u8]) -> bool {
     }
 }
 
-/// Scans a JS/TS regex literal `/.../flags` with `O(N)` line-failure memoization (`no_rbrack_until`
-/// & `no_slash_until` prevent `/[/[/[...` or `/a/b` lacking closing `/` from ever going quadratic).
+#[inline]
+fn same_line_expr_prev(cond: bool, prev: Option<Tok>, src: &[u8], pos: usize) -> u8 {
+    if cond
+        && prev.is_some_and(|pt| {
+            pt.kind != TKind::RBrace
+                && !can_precede_js_regex(Some(pt), src)
+                && !src[(pt.off as usize + pt.len as usize).min(pos)..pos].contains(&b'\n')
+        })
+    {
+        TOK_FLAG_EXPR_END
+    } else {
+        0
+    }
+}
+
+/// Scans a JS/TS regex literal `/.../flags` with `O(N)` line-failure memoization.
 fn try_skip_js_regex(
     src: &[u8],
     slash_pos: usize,
@@ -370,8 +380,7 @@ fn try_skip_js_regex(
     None
 }
 
-/// Returns `true` if `'` at `pos` in TSX/JSX is likely an English apostrophe (`<p>Don't</p>`,
-/// `<p>{user}'s</p>`) rather than a JS string literal.
+/// Returns `true` if `'` at `pos` in TSX/JSX is likely an English apostrophe (`<p>Don't</p>`).
 fn is_tsx_jsx_apostrophe(lang: Lang, src: &[u8], pos: usize, prev: Option<Tok>) -> bool {
     if can_precede_js_regex(prev, src) {
         return false;
@@ -391,8 +400,6 @@ fn is_tsx_jsx_apostrophe(lang: Lang, src: &[u8], pos: usize, prev: Option<Tok>) 
                     | b"asserts"
             )
     }) {
-        // Minified `import a from'./b'` / `import'./a'` / `export{a as'b'}from'./c'`:
-        // treat as a string literal whenever a matching closing `'` exists on the same line.
         let mut p = pos + 1;
         while p < src.len() && src[p] != b'\n' && src[p] != b'\r' {
             if src[p] == b'\\' {
@@ -431,22 +438,40 @@ fn is_tsx_jsx_apostrophe(lang: Lang, src: &[u8], pos: usize, prev: Option<Tok>) 
     false
 }
 
-fn skip_js_template_segment(src: &[u8], mut i: usize, tier: SimdTier) -> (usize, bool) {
-    // Scans until closing `` ` `` (returns `(end, false)`) or `${` interpolation (returns `(after_${, true)`).
+fn emit_js_template_tail(
+    src: &[u8],
+    tok_start: usize,
+    mut i: usize,
+    tier: SimdTier,
+    out: &mut LexScratch,
+) -> usize {
     let len = src.len();
+    let mut has_interp = false;
     while i < len {
         i += find_byte3(&src[i..], b'`', b'\\', b'$', tier);
         if i >= len {
-            return (len, false);
+            i = len;
+            break;
         }
         match src[i] {
             b'\\' => i = (i + 2).min(len),
-            b'`' => return (i + 1, false),
-            b'$' if i + 1 < len && src[i + 1] == b'{' => return (i + 2, true),
+            b'`' => {
+                i += 1;
+                break;
+            }
+            b'$' if i + 1 < len && src[i + 1] == b'{' => {
+                i += 2;
+                has_interp = true;
+                break;
+            }
             _ => i += 1,
         }
     }
-    (len, false)
+    out.push(tok_start, i - tok_start, TKind::Str, TOK_FLAG_EXPR_END);
+    if has_interp {
+        out.tpl_stack.push(out.open_stack.len());
+    }
+    i
 }
 
 fn skip_block_comment(src: &[u8], mut i: usize, nested: bool, tier: SimdTier) -> usize {
@@ -508,16 +533,14 @@ fn skip_c_if0_dead_branch(src: &[u8], mut i: usize, tier: SimdTier) -> (usize, b
                     return (p, true);
                 }
             }
-            b"else" | b"elif" if depth == 1 => {
-                return (hash_pos, false); // Let main loop handle `#else` / `#elif` live branch
-            }
+            b"else" | b"elif" if depth == 1 => return (hash_pos, false),
             _ => {}
         }
     }
     (len, true)
 }
 
-pub fn tokenize(src: &[u8], lang: Lang, tier: SimdTier, out: &mut LexScratch) {
+pub(in crate::scan) fn tokenize(src: &[u8], lang: Lang, tier: SimdTier, out: &mut LexScratch) {
     out.toks.clear();
     out.pair.clear();
     out.dollar_spans.clear();
@@ -578,13 +601,8 @@ fn tokenize_brace(src: &[u8], lang: Lang, tier: SimdTier, out: &mut LexScratch) 
                 regex_fails_on_line = 0;
                 i += 1;
             }
-            b'\\'
-                if is_c_like
-                    && i + 1 < len
-                    && (src[i + 1] == b'\n'
-                        || (src[i + 1] == b'\r' && src.get(i + 2) == Some(&b'\n'))) =>
-            {
-                i += if src[i + 1] == b'\r' { 3 } else { 2 };
+            b'\\' if is_c_like && backslash_nl_len(src, i) > 0 => {
+                i += backslash_nl_len(src, i);
             }
             b'#' if is_c_like && at_line_start => {
                 at_line_start = false;
@@ -598,17 +616,11 @@ fn tokenize_brace(src: &[u8], lang: Lang, tier: SimdTier, out: &mut LexScratch) 
                     i += 1;
                 }
                 let kw = &src[kw_s..i];
-                // Advance to logical end of preprocessor directive (respecting `\\\n`, `"..."`, `'...'`, `/* */`)
                 let mut line_end = i;
                 while line_end < len {
-                    if src[line_end] == b'\\' && line_end + 1 < len && src[line_end + 1] == b'\n' {
-                        line_end += 2;
-                    } else if src[line_end] == b'\\'
-                        && line_end + 2 < len
-                        && src[line_end + 1] == b'\r'
-                        && src[line_end + 2] == b'\n'
-                    {
-                        line_end += 3;
+                    let bnl = backslash_nl_len(src, line_end);
+                    if bnl > 0 {
+                        line_end += bnl;
                     } else if matches!(src[line_end], b'"' | b'\'') {
                         line_end =
                             skip_quoted_escaped_line(src, line_end + 1, src[line_end], true, tier);
@@ -635,8 +647,7 @@ fn tokenize_brace(src: &[u8], lang: Lang, tier: SimdTier, out: &mut LexScratch) 
                         i = line_end;
                     }
                     b"if" => {
-                        let cond = src[i..line_end].trim_ascii();
-                        if cond == b"0" {
+                        if src[i..line_end].trim_ascii() == b"0" {
                             let saved = out.open_stack.len();
                             let (resume, hit_endif) = skip_c_if0_dead_branch(src, line_end, tier);
                             if !hit_endif {
@@ -665,18 +676,14 @@ fn tokenize_brace(src: &[u8], lang: Lang, tier: SimdTier, out: &mut LexScratch) 
                         out.pp_stack.pop();
                         i = line_end;
                     }
-                    _ => {
-                        i = line_end;
-                    }
+                    _ => i = line_end,
                 }
             }
             b'#' if i == 0 && src.starts_with(b"#!") && !is_rust => {
-                // Shebang `#!/usr/bin/env node`
                 i += find_byte1(src, b'\n', tier);
             }
             b'/' if i + 1 < len && src[i + 1] == b'/' => {
                 at_line_start = false;
-                let start = i;
                 let end = i + 2 + find_byte1(&src[i + 2..], b'\n', tier);
                 let is_doc = if is_rust || lang == Lang::Solidity {
                     i + 2 < len && (src[i + 2] == b'/' || src[i + 2] == b'!')
@@ -684,19 +691,18 @@ fn tokenize_brace(src: &[u8], lang: Lang, tier: SimdTier, out: &mut LexScratch) 
                     matches!(lang, Lang::Go | Lang::C | Lang::Cpp)
                 };
                 if is_doc {
-                    out.push(start, end - start, TKind::Doc, 0);
+                    out.push(i, end - i, TKind::Doc, 0);
                 }
                 i = end;
             }
             b'/' if i + 1 < len && src[i + 1] == b'*' => {
                 at_line_start = false;
-                let start = i;
                 let is_doc = i + 2 < len
                     && (src[i + 2] == b'*' || (is_rust && src[i + 2] == b'!'))
                     && src.get(i + 3) != Some(&b'/');
                 let end = skip_block_comment(src, i + 2, is_rust, tier);
                 if is_doc {
-                    out.push(start, end - start, TKind::Doc, 0);
+                    out.push(i, end - i, TKind::Doc, 0);
                 }
                 i = end;
             }
@@ -726,7 +732,6 @@ fn tokenize_brace(src: &[u8], lang: Lang, tier: SimdTier, out: &mut LexScratch) 
             b'"' => {
                 at_line_start = false;
                 let start = i;
-                // Java `"""..."""` text block
                 if lang == Lang::Java && src[i..].starts_with(b"\"\"\"") {
                     i += 3;
                     while i < len {
@@ -751,7 +756,6 @@ fn tokenize_brace(src: &[u8], lang: Lang, tier: SimdTier, out: &mut LexScratch) 
             b'\'' => {
                 at_line_start = false;
                 if is_rust {
-                    // Distinguish Rust `'lifetime` / `'_` from char literal `'x'` / `'\u{1F600}'` / `'é'`
                     if i + 2 < len
                         && src[i + 1] != b'\\'
                         && src[i + 1] < 0x80
@@ -773,11 +777,11 @@ fn tokenize_brace(src: &[u8], lang: Lang, tier: SimdTier, out: &mut LexScratch) 
                             Err(_) => None,
                         };
                         if let Some(ch) = ch_opt {
-                            if rest.get(ch.len_utf8()) == Some(&b'\'') {
-                                i += 1 + ch.len_utf8() + 1;
+                            i += if rest.get(ch.len_utf8()) == Some(&b'\'') {
+                                1 + ch.len_utf8() + 1
                             } else {
-                                i += 1 + skip_ident_cont_no_dollar(rest, tier);
-                            }
+                                1 + skip_ident_cont_no_dollar(rest, tier)
+                            };
                         } else {
                             i += 2;
                         }
@@ -809,12 +813,7 @@ fn tokenize_brace(src: &[u8], lang: Lang, tier: SimdTier, out: &mut LexScratch) 
                     }
                     out.push(start, i - start, TKind::Str, 0);
                 } else {
-                    let (end, has_interp) = skip_js_template_segment(src, i + 1, tier);
-                    out.push(start, end - start, TKind::Str, TOK_FLAG_EXPR_END);
-                    if has_interp {
-                        out.tpl_stack.push(out.open_stack.len());
-                    }
-                    i = end;
+                    i = emit_js_template_tail(src, start, i + 1, tier, out);
                 }
             }
             b'}' => {
@@ -824,12 +823,7 @@ fn tokenize_brace(src: &[u8], lang: Lang, tier: SimdTier, out: &mut LexScratch) 
                     && out.open_stack.len() == tpl_depth
                 {
                     out.tpl_stack.pop();
-                    let (end, has_interp) = skip_js_template_segment(src, i + 1, tier);
-                    out.push(i, end - i, TKind::Str, TOK_FLAG_EXPR_END);
-                    if has_interp {
-                        out.tpl_stack.push(out.open_stack.len());
-                    }
-                    i = end;
+                    i = emit_js_template_tail(src, i, i + 1, tier, out);
                     continue;
                 }
                 out.push(i, 1, TKind::RBrace, 0);
@@ -839,7 +833,6 @@ fn tokenize_brace(src: &[u8], lang: Lang, tier: SimdTier, out: &mut LexScratch) 
                 || (!allow_dollar_ident && is_ident_start_no_dollar(c)) =>
             {
                 at_line_start = false;
-                // Rust raw identifier `r#type`, `r#match`, etc.
                 if is_rust
                     && c == b'r'
                     && src.get(i + 1) == Some(&b'#')
@@ -851,11 +844,10 @@ fn tokenize_brace(src: &[u8], lang: Lang, tier: SimdTier, out: &mut LexScratch) 
                     i = id_s + n;
                     continue;
                 }
-                // Rust raw/byte/c strings: r"...", r#"..."#, b"...", b'...', br#"..."#, c"...", cr#"..."#
                 if is_rust && matches!(c, b'r' | b'b' | b'c') && i + 1 < len {
                     if matches!(c, b'b' | b'c') && src[i + 1] == b'"' {
                         let start = i;
-                        i = skip_quoted_escaped(src, i + 2, b'"', tier);
+                        i = skip_quoted_escaped_line(src, i + 2, b'"', false, tier);
                         out.push(start, i - start, TKind::Str, 0);
                         continue;
                     }
@@ -877,13 +869,11 @@ fn tokenize_brace(src: &[u8], lang: Lang, tier: SimdTier, out: &mut LexScratch) 
                     if let Some(ra) = r_after
                         && let Some(end) = skip_rust_raw_str(src, ra, tier)
                     {
-                        out.push(i, end - i, TKind::Str, TOK_FLAG_RAW_TRIPLE);
+                        out.push(i, end - i, TKind::Str, 0);
                         i = end;
                         continue;
                     }
                 }
-                // C++11 raw strings: R"delim(...)delim", u8R"...", LR"...", uR"...", UR"..."
-                // (Only in `Lang::Cpp` — in C, `R"..."` is macro `R` adjacent to string `"..."`!)
                 if lang == Lang::Cpp {
                     let r_quote = if c == b'R' && src.get(i + 1) == Some(&b'"') {
                         Some(i + 2)
@@ -900,7 +890,7 @@ fn tokenize_brace(src: &[u8], lang: Lang, tier: SimdTier, out: &mut LexScratch) 
                     if let Some(rq) = r_quote
                         && let Some(end) = skip_cpp_raw_str(src, rq, tier)
                     {
-                        out.push(i, end - i, TKind::Str, TOK_FLAG_RAW_TRIPLE);
+                        out.push(i, end - i, TKind::Str, 0);
                         i = end;
                         continue;
                     }
@@ -925,7 +915,6 @@ fn tokenize_brace(src: &[u8], lang: Lang, tier: SimdTier, out: &mut LexScratch) 
                         && i + 1 < len
                         && src[i + 1].is_ascii_alphanumeric()
                     {
-                        // C++14 digit separator `1'000'000` or `0xFF'FF`
                         i += 2;
                     } else {
                         break;
@@ -954,52 +943,28 @@ fn tokenize_brace(src: &[u8], lang: Lang, tier: SimdTier, out: &mut LexScratch) 
                     b'<' => (TKind::LAngle, 1, 0),
                     b'>' => (TKind::RAngle, 1, 0),
                     b';' => (TKind::Semi, 1, 0),
-                    b':' if i + 1 < len && src[i + 1] == b':' => (TKind::Colon2, 2, 0),
+                    b':' if src.get(i + 1) == Some(&b':') => (TKind::Colon2, 2, 0),
                     b':' => (TKind::Colon, 1, 0),
                     b'.' => (TKind::Dot, 1, 0),
                     b',' => (TKind::Comma, 1, 0),
-                    b'-' if i + 1 < len && src[i + 1] == b'>' => (TKind::Arrow, 2, 0),
-                    b'=' if i + 1 < len && src[i + 1] == b'>' => {
-                        (TKind::Arrow, 2, TOK_FLAG_FAT_ARROW)
-                    }
-                    b'=' if i + 1 < len && src[i + 1] == b'=' => (TKind::Other, 2, 0),
-                    b'!' if i + 1 < len && src[i + 1] == b'=' => (TKind::Other, 2, 0),
-                    b'!' => {
-                        // In TypeScript/TSX (never plain JS!), `!` on the SAME line immediately
-                        // following an expression-ending non-`}` token (and NOT after `if (x)` /
-                        // `while (x)` control-flow `)`) is postfix non-null assertion!
-                        let prev = out.last_code_tok();
-                        let same_line_expr = matches!(lang, Lang::TypeScript | Lang::Tsx)
-                            && prev.is_some_and(|pt| {
-                                pt.kind != TKind::RBrace
-                                    && !can_precede_js_regex(Some(pt), src)
-                                    && !src[(pt.off as usize + pt.len as usize).min(i)..i]
-                                        .contains(&b'\n')
-                            });
-                        (TKind::Bang, 1, if same_line_expr { TOK_FLAG_EXPR_END } else { 0 })
-                    }
-                    b'+' if i + 1 < len && src[i + 1] == b'+' => {
-                        let prev = out.last_code_tok();
-                        let same_line_expr = is_js_like
-                            && prev.is_some_and(|pt| {
-                                pt.kind != TKind::RBrace
-                                    && !can_precede_js_regex(Some(pt), src)
-                                    && !src[(pt.off as usize + pt.len as usize).min(i)..i]
-                                        .contains(&b'\n')
-                            });
-                        (TKind::Other, 2, if same_line_expr { TOK_FLAG_EXPR_END } else { 0 })
-                    }
-                    b'-' if i + 1 < len && src[i + 1] == b'-' => {
-                        let prev = out.last_code_tok();
-                        let same_line_expr = is_js_like
-                            && prev.is_some_and(|pt| {
-                                pt.kind != TKind::RBrace
-                                    && !can_precede_js_regex(Some(pt), src)
-                                    && !src[(pt.off as usize + pt.len as usize).min(i)..i]
-                                        .contains(&b'\n')
-                            });
-                        (TKind::Other, 2, if same_line_expr { TOK_FLAG_EXPR_END } else { 0 })
-                    }
+                    b'-' if src.get(i + 1) == Some(&b'>') => (TKind::Arrow, 2, 0),
+                    b'=' if src.get(i + 1) == Some(&b'>') => (TKind::Arrow, 2, TOK_FLAG_FAT_ARROW),
+                    b'=' | b'!' if src.get(i + 1) == Some(&b'=') => (TKind::Other, 2, 0),
+                    b'!' => (
+                        TKind::Bang,
+                        1,
+                        same_line_expr_prev(
+                            matches!(lang, Lang::TypeScript | Lang::Tsx),
+                            out.last_code_tok(),
+                            src,
+                            i,
+                        ),
+                    ),
+                    b'+' | b'-' if src.get(i + 1) == Some(&b) => (
+                        TKind::Other,
+                        2,
+                        same_line_expr_prev(is_js_like, out.last_code_tok(), src, i),
+                    ),
                     b'#' => (TKind::Hash, 1, 0),
                     b'@' => (TKind::At, 1, 0),
                     b'=' => (TKind::Eq, 1, 0),
@@ -1015,13 +980,23 @@ fn tokenize_brace(src: &[u8], lang: Lang, tier: SimdTier, out: &mut LexScratch) 
 
 const MAX_PY_FSTR_DEPTH: u8 = 12;
 
-#[allow(clippy::too_many_arguments)]
+#[inline]
+fn py_str_prefix(pfx: &[u8], next_b: Option<&u8>) -> Option<(u8, bool)> {
+    if pfx.len() <= 3
+        && let Some(&q @ (b'"' | b'\'')) = next_b
+        && pfx.iter().all(|&ch| matches!(ch.to_ascii_lowercase(), b'r' | b'f' | b'b' | b'u' | b't'))
+    {
+        Some((q, pfx.iter().any(|&ch| ch.eq_ignore_ascii_case(&b'f'))))
+    } else {
+        None
+    }
+}
+
 fn skip_py_string(
     src: &[u8],
     start_quote: usize,
     quote: u8,
     is_fstr: bool,
-    _is_raw: bool,
     depth: u8,
     tier: SimdTier,
     out: &mut LexScratch,
@@ -1031,7 +1006,6 @@ fn skip_py_string(
     let mut i = start_quote + if triple { 3 } else { 1 };
     while i < len {
         if is_fstr && depth < MAX_PY_FSTR_DEPTH {
-            // Chunked 256-byte newline window for 4-byte f-string scan (`quote`, `\\`, `{`, `\n`)
             let seg_end = if triple {
                 len
             } else {
@@ -1042,7 +1016,6 @@ fn skip_py_string(
         } else if triple {
             i += find_byte2(&src[i..], quote, b'\\', tier);
         } else {
-            // Single-pass 3-byte SIMD scan (`quote`, `\\`, `\n`) for all non-f-string single-line strings!
             i += find_byte3(&src[i..], quote, b'\\', b'\n', tier);
         }
         if i >= len {
@@ -1052,7 +1025,6 @@ fn skip_py_string(
         if !triple && c == b'\n' {
             return i;
         } else if c == b'\\' {
-            // In both normal and raw Python strings, `\` escapes the next character (including `\"` and `\\\r\n`).
             let step = if src.get(i + 1) == Some(&b'\r') && src.get(i + 2) == Some(&b'\n') {
                 3
             } else {
@@ -1064,9 +1036,6 @@ fn skip_py_string(
                 i += 2;
                 continue;
             }
-            // Scan PEP 701 f-string `{ expr : fmt }` interpolation, stopping token emission at
-            // top-level `:` format spec (`bd == 1`) while still allowing nested `{width}` specs,
-            // and restoring `open_stack` on exit so unbalanced `(` inside a format spec never corrupts outer `def` parens!
             i += 1;
             let saved_open = out.open_stack.len();
             let mut bd = 1u32;
@@ -1087,24 +1056,14 @@ fn skip_py_string(
                 } else if b == b'#' && !raw_fmt {
                     i += 1 + find_byte1(&src[i + 1..], b'\n', tier);
                 } else if !raw_fmt && (b == b'"' || b == b'\'') {
-                    i = skip_py_string(src, i, b, false, false, depth + 1, tier, out);
+                    i = skip_py_string(src, i, b, false, depth + 1, tier, out);
                 } else if bd == 1 && sub_paren == 0 && b == b':' && src.get(i + 1) != Some(&b'=') {
                     in_fmt_spec = true;
                     i += 1;
                 } else if !raw_fmt && is_ident_start_no_dollar(b) {
                     let n = 1 + skip_ident_cont_no_dollar(&src[i + 1..], tier);
-                    let pfx = &src[i..i + n];
-                    if n <= 3
-                        && i + n < len
-                        && matches!(src[i + n], b'"' | b'\'')
-                        && pfx.iter().all(|&ch| {
-                            matches!(ch.to_ascii_lowercase(), b'r' | b'f' | b'b' | b'u' | b't')
-                        })
-                    {
-                        let nq = src[i + n];
-                        let nf = pfx.iter().any(|&ch| ch.eq_ignore_ascii_case(&b'f'));
-                        let nr = pfx.iter().any(|&ch| ch.eq_ignore_ascii_case(&b'r'));
-                        i = skip_py_string(src, i + n, nq, nf, nr, depth + 1, tier, out);
+                    if let Some((nq, nf)) = py_str_prefix(&src[i..i + n], src.get(i + n)) {
+                        i = skip_py_string(src, i + n, nq, nf, depth + 1, tier, out);
                     } else {
                         out.push(i, n, TKind::Ident, 0);
                         i += n;
@@ -1156,8 +1115,6 @@ fn tokenize_python(src: &[u8], tier: SimdTier, out: &mut LexScratch) {
 
     while i < len {
         if bol && bracket_depth == 0 {
-            // Measure leading indentation; skip blank or `#`-comment-only lines
-            let line_start = i;
             let mut col = 0u32;
             while i < len {
                 match src[i] {
@@ -1181,9 +1138,7 @@ fn tokenize_python(src: &[u8], tier: SimdTier, out: &mut LexScratch) {
                 continue;
             }
             if src[i] == b'#' {
-                let c_start = i;
                 i += 1 + find_byte1(&src[i + 1..], b'\n', tier);
-                let _ = (line_start, c_start);
                 if i < len && src[i] == b'\n' {
                     i += 1;
                 }
@@ -1193,11 +1148,11 @@ fn tokenize_python(src: &[u8], tier: SimdTier, out: &mut LexScratch) {
             let cur_indent = *out.indent_stack.last().unwrap_or(&0);
             if col > cur_indent {
                 out.indent_stack.push(col);
-                out.push(i, 0, TKind::LBrace, 0); // `Indent` mapped to paired `LBrace`!
+                out.push(i, 0, TKind::LBrace, 0);
             } else {
                 while col < *out.indent_stack.last().unwrap_or(&0) && out.indent_stack.len() > 1 {
                     out.indent_stack.pop();
-                    out.push(i, 0, TKind::RBrace, 0); // `Dedent` mapped to paired `RBrace`!
+                    out.push(i, 0, TKind::RBrace, 0);
                 }
             }
         }
@@ -1210,12 +1165,8 @@ fn tokenize_python(src: &[u8], tier: SimdTier, out: &mut LexScratch) {
                     i += 1;
                 }
             }
-            b'\\'
-                if i + 1 < len
-                    && (src[i + 1] == b'\n'
-                        || (src[i + 1] == b'\r' && src.get(i + 2) == Some(&b'\n'))) =>
-            {
-                i += if src[i + 1] == b'\r' { 3 } else { 2 };
+            b'\\' if backslash_nl_len(src, i) > 0 => {
+                i += backslash_nl_len(src, i);
             }
             b'\n' => {
                 if bracket_depth == 0 {
@@ -1226,42 +1177,18 @@ fn tokenize_python(src: &[u8], tier: SimdTier, out: &mut LexScratch) {
                 }
                 i += 1;
             }
-            b'#' => {
-                i += 1 + find_byte1(&src[i + 1..], b'\n', tier);
-            }
+            b'#' => i += 1 + find_byte1(&src[i + 1..], b'\n', tier),
             b'"' | b'\'' => {
                 let start = i;
-                let triple = src[i..].starts_with(&[b, b, b]);
-                i = skip_py_string(src, i, b, false, false, 0, tier, out);
-                out.push(
-                    start,
-                    i - start,
-                    TKind::Str,
-                    if triple { TOK_FLAG_RAW_TRIPLE } else { 0 },
-                );
+                i = skip_py_string(src, i, b, false, 0, tier, out);
+                out.push(start, i - start, TKind::Str, 0);
             }
             c if is_ident_start_no_dollar(c) => {
                 let n = 1 + skip_ident_cont_no_dollar(&src[i + 1..], tier);
-                let pfx = &src[i..i + n];
-                if n <= 3
-                    && i + n < len
-                    && matches!(src[i + n], b'"' | b'\'')
-                    && pfx.iter().all(|&ch| {
-                        matches!(ch.to_ascii_lowercase(), b'r' | b'f' | b'b' | b'u' | b't')
-                    })
-                {
-                    let q = src[i + n];
-                    let is_f = pfx.iter().any(|&ch| ch.eq_ignore_ascii_case(&b'f'));
-                    let is_r = pfx.iter().any(|&ch| ch.eq_ignore_ascii_case(&b'r'));
-                    let triple = src[i + n..].starts_with(&[q, q, q]);
+                if let Some((q, is_f)) = py_str_prefix(&src[i..i + n], src.get(i + n)) {
                     let start = i;
-                    i = skip_py_string(src, i + n, q, is_f, is_r, 0, tier, out);
-                    out.push(
-                        start,
-                        i - start,
-                        TKind::Str,
-                        if triple { TOK_FLAG_RAW_TRIPLE } else { 0 },
-                    );
+                    i = skip_py_string(src, i + n, q, is_f, 0, tier, out);
+                    out.push(start, i - start, TKind::Str, 0);
                     continue;
                 }
                 out.push(i, n, TKind::Ident, 0);
@@ -1311,7 +1238,6 @@ fn tokenize_python(src: &[u8], tier: SimdTier, out: &mut LexScratch) {
             }
         }
     }
-    // Discard any unclosed `(`, `[`, `{` from malformed code while keeping `Indent` (`LBrace`) frames!
     out.open_stack.retain(|&(k, _)| k == TKind::LBrace);
     out.open_counts = [out.open_stack.len() as u32, 0, 0];
     let eof_pos = len.saturating_sub(1);
@@ -1321,7 +1247,7 @@ fn tokenize_python(src: &[u8], tier: SimdTier, out: &mut LexScratch) {
     }
 }
 
-pub fn tokenize_sql(src: &[u8], tier: SimdTier, out: &mut LexScratch) {
+fn tokenize_sql(src: &[u8], tier: SimdTier, out: &mut LexScratch) {
     let (mut i, len) = (0usize, src.len());
     while i < len {
         let b = src[i];
@@ -1330,19 +1256,17 @@ pub fn tokenize_sql(src: &[u8], tier: SimdTier, out: &mut LexScratch) {
                 i += skip_all_ws(&src[i..], tier).max(1);
             }
             b'-' if i + 1 < len && src[i + 1] == b'-' => {
-                let start = i;
                 let end = i + 2 + find_byte1(&src[i + 2..], b'\n', tier);
                 if src.get(i + 2) == Some(&b'-') {
-                    out.push(start, end - start, TKind::Doc, 0);
+                    out.push(i, end - i, TKind::Doc, 0);
                 }
                 i = end;
             }
             b'/' if i + 1 < len && src[i + 1] == b'*' => {
-                let start = i;
                 let is_doc = src.get(i + 2) == Some(&b'*');
                 let end = skip_block_comment(src, i + 2, true, tier);
                 if is_doc {
-                    out.push(start, end - start, TKind::Doc, 0);
+                    out.push(i, end - i, TKind::Doc, 0);
                 }
                 i = end;
             }
@@ -1364,7 +1288,6 @@ pub fn tokenize_sql(src: &[u8], tier: SimdTier, out: &mut LexScratch) {
                 out.push(start, i - start, TKind::Str, 0);
             }
             b'"' | b'`' => {
-                // Quoted SQL identifier: `"foo""bar"`, `` `foo` ``
                 let close = b;
                 let inner_s = i + 1;
                 i += 1;
@@ -1386,24 +1309,17 @@ pub fn tokenize_sql(src: &[u8], tier: SimdTier, out: &mut LexScratch) {
                 }
             }
             b'[' => {
-                // T-SQL `[ident]` (`CREATE TABLE [dbo].[Users] ([Id] INT)`, `SELECT [a] [b]`)
-                // vs PostgreSQL tight array subscript (`arr[idx]`, `(fn())[1]`, `mat[1][2]`)!
                 let tight_subscript = out.toks.last().is_some_and(|pt| {
                     (pt.off as usize + pt.len as usize) == i
                         && match pt.kind {
                             TKind::RBrack | TKind::RParen => true,
-                            TKind::Ident => {
-                                !pt.slice(src).eq_ignore_ascii_case(b"SELECT")
-                                    && !pt.slice(src).eq_ignore_ascii_case(b"FROM")
-                                    && !pt.slice(src).eq_ignore_ascii_case(b"JOIN")
-                                    && !pt.slice(src).eq_ignore_ascii_case(b"INTO")
-                                    && !pt.slice(src).eq_ignore_ascii_case(b"UPDATE")
-                                    && !pt.slice(src).eq_ignore_ascii_case(b"TABLE")
-                                    && !pt.slice(src).eq_ignore_ascii_case(b"VIEW")
-                                    && !pt.slice(src).eq_ignore_ascii_case(b"INDEX")
-                                    && !pt.slice(src).eq_ignore_ascii_case(b"ON")
-                                    && !pt.slice(src).eq_ignore_ascii_case(b"AS")
-                            }
+                            TKind::Ident => !eq_any_icase(
+                                pt.slice(src),
+                                &[
+                                    b"SELECT", b"FROM", b"JOIN", b"INTO", b"UPDATE", b"TABLE",
+                                    b"VIEW", b"INDEX", b"ON", b"AS",
+                                ],
+                            ),
                             _ => false,
                         }
                 });
@@ -1435,7 +1351,6 @@ pub fn tokenize_sql(src: &[u8], tier: SimdTier, out: &mut LexScratch) {
                 i += 1;
             }
             b'$' => {
-                // PostgreSQL dollar-quoted body `$tag$...$tag$` or `$$...$$`
                 let mut t_end = i + 1;
                 if t_end < len && (src[t_end].is_ascii_alphabetic() || src[t_end] == b'_') {
                     t_end += 1;
@@ -1470,7 +1385,6 @@ pub fn tokenize_sql(src: &[u8], tier: SimdTier, out: &mut LexScratch) {
                 i += 1;
             }
             c if matches!(c, b'E' | b'e') && src.get(i + 1) == Some(&b'\'') => {
-                // PostgreSQL backslash-escaped string literal `E'foo\'bar\\baz'`
                 let start = i;
                 i += 2;
                 while i < len {

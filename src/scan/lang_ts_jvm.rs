@@ -2,24 +2,25 @@
 
 use crate::{
     model::{
-        ExtractedImport, IMP_FLAG_DEFAULT, IMP_FLAG_REEXPORT, IMP_FLAG_WILDCARD, RefKind,
-        SYM_FLAG_ASYNC, SYM_FLAG_EXPORTED, SYM_FLAG_PROTOTYPE, SYM_FLAG_REEXPORT, Span32, SymKind,
-        truncate_utf8_bytes,
+        ExtractedImport, Lang, ParsedUnit, RefKind, SYM_FLAG_ASYNC, SYM_FLAG_EXPORTED, Span32,
+        SymKind,
     },
     scan::{
+        PendingMeta,
         lang_brace::{
             ExtractCtx, LocalSet, ScopeFrame, ScopeStack, collect_param_locals,
             is_non_call_keyword, scan_body_calls, scan_stmt_calls,
         },
         lex::{LexScratch, TKind, TOK_FLAG_FAT_ARROW, Tok},
+        push_http_route, scan_params_to_body, skip_angles, skip_to_semi,
     },
+    simd::line_for_offset,
 };
 
 fn strip_quotes(raw: &[u8]) -> &[u8] {
     if raw.len() >= 2 && matches!(raw[0], b'"' | b'\'' | b'`') && raw[raw.len() - 1] == raw[0] {
         &raw[1..raw.len() - 1]
     } else if raw.len() >= 3 && raw[0] == b'`' && raw.ends_with(b"${") {
-        // Template head segment `` `/users/${` `` -> `/users/`
         &raw[1..raw.len() - 2]
     } else if !raw.is_empty() && matches!(raw[0], b'"' | b'\'' | b'`') {
         &raw[1..]
@@ -28,9 +29,7 @@ fn strip_quotes(raw: &[u8]) -> &[u8] {
     }
 }
 
-/// Skips an optional TypeScript `: ReturnType` annotation after `)` (jumping over inline `{ a: T }`
-/// object types, tuples `[...]`, function types `(...) => ...`, and generics `<...>`), stopping at
-/// the function body `{`, arrow `=>`, `;`, or an ASI newline / declaration boundary.
+/// Skips an optional TypeScript `: ReturnType` annotation after `)` up to `{`, `=>`, `;`, or ASI boundary.
 fn skip_ts_return_type(
     lex: &LexScratch,
     src: &[u8],
@@ -109,14 +108,8 @@ fn skip_ts_return_type(
         }
         match toks[r].kind {
             TKind::Semi | TKind::RBrace => return r,
-            TKind::Arrow if (toks[r].flags & TOK_FLAG_FAT_ARROW) != 0 => {
-                // In `const f = (): R => ...`, `=>` ends the return type EXCEPT when preceded by `)` of a function type `(): () => void => ...`
-                return r;
-            }
+            TKind::Arrow if (toks[r].flags & TOK_FLAG_FAT_ARROW) != 0 => return r,
             TKind::LBrace => {
-                // Distinguish `: { a: number } { body }` / `: { a: number } =>` / `: A | { b: number } { body }`
-                // from `function f(): RetType { body }`!
-                // An `{` is an inline object return type ONLY if directly after `:` or union/intersection `|`/`&`!
                 let prev_allows_obj_type = r == after_rparen + 1
                     || toks.get(r - 1).is_some_and(|pt| pt.kind == TKind::Other);
                 if prev_allows_obj_type && let Some(cb) = lex.close_of(r) {
@@ -138,7 +131,6 @@ fn skip_ts_return_type(
             TKind::LParen | TKind::LBrack => {
                 if let Some(cb) = lex.close_of(r) {
                     r = cb + 1;
-                    // Function return type `: (x: number) => boolean` consumes its own `=>`
                     if r < n
                         && toks[r].kind == TKind::Arrow
                         && (toks[r].flags & TOK_FLAG_FAT_ARROW) != 0
@@ -149,8 +141,6 @@ fn skip_ts_return_type(
                 }
             }
             TKind::LAngle => {
-                // Generic return type `Promise<{ a: string; b: number }>` — jump over nested `{}`/`()`/`[]`
-                // inside `<...>` so `;` inside an object type never aborts `<...>` prematurely!
                 let mut ad = 1u32;
                 r += 1;
                 while r < r_lim && ad > 0 {
@@ -172,7 +162,7 @@ fn skip_ts_return_type(
             }
             _ => {}
         }
-        if crate::simd::line_for_offset(ctx_lines, toks[r].off, &mut hint) > max_line {
+        if line_for_offset(ctx_lines, toks[r].off, &mut hint) > max_line {
             break;
         }
         r += 1;
@@ -180,8 +170,7 @@ fn skip_ts_return_type(
     r
 }
 
-/// Only consumes trailing `TKind::Doc` tokens after a signature when they precede `{` or `;`,
-/// never stealing the next declaration's JSDoc on semicolon-free ASI prototypes/overloads!
+/// Only consumes trailing `TKind::Doc` tokens after a signature when they precede `{` or `;`.
 #[inline]
 fn skip_doc_before_body_or_semi(toks: &[Tok], r: usize) -> usize {
     let mut rd = r;
@@ -194,14 +183,15 @@ fn skip_doc_before_body_or_semi(toks: &[Tok], r: usize) -> usize {
 fn parse_ts_decorator(
     lex: &LexScratch,
     src: &[u8],
-    toks: &[Tok],
     at_idx: usize,
-    route_out: &mut Vec<u8>,
+    meta: &mut PendingMeta,
+    out: &mut ParsedUnit,
 ) -> usize {
+    let toks = &lex.toks;
     let n = toks.len();
     let mut p = at_idx + 1;
     let mut dec_name: &[u8] = b"";
-    while p < n && (toks[p].kind == TKind::Ident || toks[p].kind == TKind::Dot) {
+    while p < n && matches!(toks[p].kind, TKind::Ident | TKind::Dot) {
         if toks[p].kind == TKind::Ident {
             dec_name = toks[p].slice(src);
         }
@@ -211,7 +201,6 @@ fn parse_ts_decorator(
         let Some(cp) = lex.close_of(p) else {
             return p + 1;
         };
-        // NestJS / Java Spring / Angular HTTP route decorators: `@Get('/users')`
         if matches!(
             dec_name,
             b"Get"
@@ -225,14 +214,8 @@ fn parse_ts_decorator(
         ) {
             for t in &toks[p + 1..cp] {
                 if t.kind == TKind::Str {
-                    route_out.clear();
                     let verb = dec_name.strip_suffix(b"Mapping").unwrap_or(dec_name);
-                    for &c in verb {
-                        route_out.push(c.to_ascii_uppercase());
-                    }
-                    route_out.push(b' ');
-                    let path_b = strip_quotes(t.slice(src));
-                    route_out.extend_from_slice(truncate_utf8_bytes(path_b, 64));
+                    meta.route = push_http_route(verb, strip_quotes(t.slice(src)), out);
                     break;
                 }
             }
@@ -242,14 +225,123 @@ fn parse_ts_decorator(
     p
 }
 
+/// Scans `<T>(params): ReturnType` header for both named and anonymous `function` declarations.
+fn scan_ts_fn_header(
+    ctx: &mut ExtractCtx<'_>,
+    start: usize,
+    decl_ln: u32,
+    stop_comma: bool,
+) -> (usize, Option<(usize, usize)>) {
+    let toks = &ctx.lex.toks;
+    let n = toks.len();
+    let lim = if stop_comma { (start + 256).min(n) } else { n };
+    let mut r = start;
+    let mut params = None;
+    let mut max_hdr_ln = decl_ln + 12;
+    while r < lim
+        && !matches!(toks[r].kind, TKind::LBrace | TKind::Semi)
+        && !(stop_comma && toks[r].kind == TKind::Comma)
+    {
+        if toks[r].kind == TKind::LParen
+            && let Some(cp) = ctx.lex.close_of(r)
+        {
+            if params.is_none() {
+                params = Some((r, cp));
+                max_hdr_ln = ctx.line(toks[cp].off) + 12;
+                r = skip_doc_before_body_or_semi(
+                    toks,
+                    skip_ts_return_type(ctx.lex, ctx.src, toks, cp + 1, max_hdr_ln, ctx.line_offs),
+                );
+                break;
+            }
+            r = cp + 1;
+            continue;
+        }
+        if ctx.line(toks[r].off) > max_hdr_ln {
+            break;
+        }
+        r += 1;
+    }
+    (r, params)
+}
+
+/// Scans `extends` / `implements` / `is` heritage clauses up to `{` across TS, Java, and Solidity.
+fn scan_heritage_to_lbrace(
+    ctx: &mut ExtractCtx<'_>,
+    start: usize,
+    limit: usize,
+    cname: &[u8],
+    decl_ln: u32,
+) -> usize {
+    let toks = &ctx.lex.toks;
+    let lim = limit.min(toks.len());
+    let is_sol = ctx.lang == Lang::Solidity;
+    let is_java = ctx.lang == Lang::Java;
+    let mut q = start;
+    let mut rel = 0u8; // 1 = extends/is, 2 = implements
+    let mut ad = 0u32;
+    while q < lim && toks[q].kind != TKind::LBrace {
+        match toks[q].kind {
+            TKind::LAngle => ad += 1,
+            TKind::RAngle => ad = ad.saturating_sub(1),
+            TKind::LParen if is_java || is_sol => {
+                if let Some(cp) = ctx.lex.close_of(q) {
+                    q = cp + 1;
+                    continue;
+                }
+            }
+            TKind::Ident if ad == 0 => match toks[q].slice(ctx.src) {
+                b"extends" if !is_sol => rel = 1,
+                b"is" if is_sol => rel = 1,
+                b"implements" if !is_sol => rel = 2,
+                b"permits" if is_java => rel = 0,
+                target if rel != 0 => {
+                    let rk = if rel == 1 { RefKind::Extends } else { RefKind::Impl };
+                    ctx.emit_ref(target, cname, u32::MAX, decl_ln, rk, false);
+                }
+                _ => {}
+            },
+            TKind::Semi => break,
+            _ => {}
+        }
+        q += 1;
+    }
+    q
+}
+
+/// Advances across a balanced TS/JS expression up to `;`, `}`, or an ASI line break.
+fn skip_ts_asi_expr(
+    ctx: &mut ExtractCtx<'_>,
+    start: usize,
+    mut cur_ln: u32,
+    allow_first_nl: bool,
+) -> usize {
+    let toks = &ctx.lex.toks;
+    let n = toks.len();
+    let mut k = start;
+    while k < n && !matches!(toks[k].kind, TKind::Semi | TKind::RBrace) {
+        if matches!(toks[k].kind, TKind::LParen | TKind::LBrace | TKind::LBrack)
+            && let Some(cb) = ctx.lex.close_of(k)
+        {
+            cur_ln = ctx.line(toks[cb].off + toks[cb].len.saturating_sub(1) as u32);
+            k = cb + 1;
+            continue;
+        }
+        if (k > start || !allow_first_nl) && ctx.line(toks[k].off) > cur_ln {
+            break;
+        }
+        cur_ln = ctx.line(toks[k].off + toks[k].len.saturating_sub(1) as u32);
+        k += 1;
+    }
+    k
+}
+
 // ==================== TYPESCRIPT / TSX / JAVASCRIPT ====================
-pub(crate) fn extract_ts_js(ctx: &mut ExtractCtx<'_>) {
+pub(in crate::scan) fn extract_ts_js(ctx: &mut ExtractCtx<'_>) {
     let toks = &ctx.lex.toks;
     let n = toks.len();
     let mut scopes = ScopeStack::new();
-    let mut pending_doc: Option<Tok> = None;
-    let mut pending_attr_line: Option<u32> = None;
-    let mut pending_route: Vec<u8> = Vec::new();
+    let mut meta = PendingMeta::default();
     let mut locals = LocalSet::new();
     let mut i = 0usize;
 
@@ -264,22 +356,17 @@ pub(crate) fn extract_ts_js(ctx: &mut ExtractCtx<'_>) {
         match t.kind {
             TKind::Doc => {
                 let ln = ctx.line(t.off);
-                pending_attr_line.get_or_insert(ln);
-                if pending_doc.is_none() {
-                    pending_doc = Some(t);
-                }
+                meta.note_doc(t, ln);
                 i += 1;
             }
             TKind::At => {
                 let ln = ctx.line(t.off);
-                pending_attr_line.get_or_insert(ln);
-                let next_p = parse_ts_decorator(ctx.lex, ctx.src, toks, i, &mut pending_route);
+                meta.note_attr(ln);
+                let next_p = parse_ts_decorator(ctx.lex, ctx.src, i, &mut meta, ctx.out);
                 i = next_p.max(i + 1);
             }
             TKind::LBrace if scopes.is_empty() => {
-                pending_doc = None;
-                pending_attr_line = None;
-                pending_route.clear();
+                meta.clear();
                 if let Some(cb) = ctx.lex.close_of(i) {
                     locals.clear();
                     scan_body_calls(ctx, u32::MAX, i, cb, ctx.out.is_test_file, &mut locals);
@@ -289,9 +376,7 @@ pub(crate) fn extract_ts_js(ctx: &mut ExtractCtx<'_>) {
                 }
             }
             TKind::LParen if scopes.is_empty() => {
-                pending_doc = None;
-                pending_attr_line = None;
-                pending_route.clear();
+                meta.clear();
                 if let Some(cp) = ctx.lex.close_of(i) {
                     locals.clear();
                     scan_body_calls(ctx, u32::MAX, i, cp + 1, ctx.out.is_test_file, &mut locals);
@@ -307,7 +392,6 @@ pub(crate) fn extract_ts_js(ctx: &mut ExtractCtx<'_>) {
                 let mut saw_default = false;
                 let mut is_async = false;
 
-                // Consume modifiers: `export`, `default`, `declare`, `abstract`, `async`, `public`, `private`, `static`, `readonly`
                 loop {
                     if p >= n || toks[p].kind != TKind::Ident {
                         break;
@@ -322,9 +406,7 @@ pub(crate) fn extract_ts_js(ctx: &mut ExtractCtx<'_>) {
                             p += 1;
                         }
                         b"declare" | b"abstract" | b"public" | b"protected" | b"private"
-                        | b"static" | b"readonly" | b"override" => {
-                            p += 1;
-                        }
+                        | b"static" | b"readonly" | b"override" => p += 1,
                         b"async" => {
                             is_async = true;
                             p += 1;
@@ -333,8 +415,6 @@ pub(crate) fn extract_ts_js(ctx: &mut ExtractCtx<'_>) {
                     }
                 }
 
-                // Class `static { ... }` initializer block OR `export default { ... }` object literal:
-                // scan calls inside `{ ... }` and skip block cleanly (never misread as `export { a }`!)
                 if ((cur_class.len > 0 && p > i) || (is_exported && saw_default))
                     && p < n
                     && toks[p].kind == TKind::LBrace
@@ -342,14 +422,11 @@ pub(crate) fn extract_ts_js(ctx: &mut ExtractCtx<'_>) {
                     let cb = ctx.lex.close_of(p).unwrap_or(p);
                     locals.clear();
                     scan_body_calls(ctx, u32::MAX, p, cb, ctx.out.is_test_file, &mut locals);
-                    pending_doc = None;
-                    pending_attr_line = None;
-                    pending_route.clear();
+                    meta.clear();
                     i = cb + 1;
                     continue;
                 }
 
-                // `export * from './mod'` or `export { a, b as c } from './mod'`
                 if is_exported
                     && !saw_default
                     && p < n
@@ -357,23 +434,19 @@ pub(crate) fn extract_ts_js(ctx: &mut ExtractCtx<'_>) {
                 {
                     let decl_ln = ctx.line(t.off);
                     parse_ts_import_or_reexport(ctx, p, true, decl_ln, &mut i);
-                    pending_doc = None;
-                    pending_attr_line = None;
-                    pending_route.clear();
+                    meta.clear();
                     continue;
                 }
 
                 if p >= n || toks[p].kind != TKind::Ident {
-                    pending_doc = None;
-                    pending_attr_line = None;
-                    pending_route.clear();
+                    meta.clear();
                     i = p.max(i + 1);
                     continue;
                 }
 
                 let kw = toks[p].slice(ctx.src);
                 let decl_ln = ctx.line(toks[p].off);
-                let attr_ln = pending_attr_line.unwrap_or(decl_ln);
+                let attr_ln = meta.attr_or(decl_ln);
                 let mut flags =
                     if is_exported || cur_class.len > 0 { SYM_FLAG_EXPORTED } else { 0 };
                 if is_async {
@@ -385,9 +458,7 @@ pub(crate) fn extract_ts_js(ctx: &mut ExtractCtx<'_>) {
                         if p + 1 < n && !matches!(toks[p + 1].kind, TKind::Dot | TKind::LParen) =>
                     {
                         parse_ts_import_or_reexport(ctx, p + 1, false, decl_ln, &mut i);
-                        pending_doc = None;
-                        pending_attr_line = None;
-                        pending_route.clear();
+                        meta.clear();
                     }
                     b"type"
                         if is_exported
@@ -395,139 +466,45 @@ pub(crate) fn extract_ts_js(ctx: &mut ExtractCtx<'_>) {
                             && matches!(toks[p + 1].kind, TKind::LBrace | TKind::Star) =>
                     {
                         parse_ts_import_or_reexport(ctx, p + 1, true, decl_ln, &mut i);
-                        pending_doc = None;
-                        pending_attr_line = None;
-                        pending_route.clear();
+                        meta.clear();
                     }
                     b"function" => {
                         let mut q = p + 1;
                         if q < n && toks[q].kind == TKind::Star {
-                            q += 1; // generator `function*`
+                            q += 1;
                         }
                         if q < n && toks[q].kind == TKind::Ident {
                             let fname = toks[q].slice(ctx.src);
-                            let mut r = q + 1;
-                            let mut open_p = None;
-                            let mut close_p = None;
-                            let mut max_hdr_ln = decl_ln + 12;
-                            while r < n && !matches!(toks[r].kind, TKind::LBrace | TKind::Semi) {
-                                if toks[r].kind == TKind::LParen
-                                    && let Some(cp) = ctx.lex.close_of(r)
-                                {
-                                    if open_p.is_none() {
-                                        open_p = Some(r);
-                                        close_p = Some(cp);
-                                        let close_ln = ctx.line(toks[cp].off);
-                                        max_hdr_ln = close_ln + 12;
-                                        r = skip_doc_before_body_or_semi(
-                                            toks,
-                                            skip_ts_return_type(
-                                                ctx.lex,
-                                                ctx.src,
-                                                toks,
-                                                cp + 1,
-                                                max_hdr_ln,
-                                                ctx.line_offs,
-                                            ),
-                                        );
-                                        // Stop right at ASI overload / `declare function` boundary!
-                                        break;
-                                    } else {
-                                        r = cp + 1;
-                                    }
-                                    continue;
-                                }
-                                if ctx.line(toks[r].off) > max_hdr_ln {
-                                    break;
-                                }
-                                r += 1;
-                            }
-                            let is_proto = !(r < n && toks[r].kind == TKind::LBrace);
+                            let (r, params) = scan_ts_fn_header(ctx, q + 1, decl_ln, false);
                             let sig_end =
                                 toks[(r - 1).max(q)].off + toks[(r - 1).max(q)].len as u32;
-                            let (end_ln, body) = if r < n && toks[r].kind == TKind::LBrace {
-                                let cb = ctx.lex.close_of(r).unwrap_or(r);
-                                (ctx.line(toks[cb].off), Some((r, cb)))
-                            } else {
-                                (decl_ln, None)
-                            };
-                            let sym_id = ctx.emit_sym(
-                                fname,
-                                cur_class,
-                                sig_start,
-                                sig_end,
-                                pending_doc.take(),
-                                &pending_route,
-                                SymKind::Function,
-                                flags | if is_proto { SYM_FLAG_PROTOTYPE } else { 0 },
-                                attr_ln,
-                                decl_ln,
-                                end_ln,
-                                false,
-                            );
-                            if let Some((ob, cb)) = body {
-                                locals.clear();
-                                if let (Some(op), Some(cp)) = (open_p, close_p) {
-                                    collect_param_locals(ctx.src, toks, op, cp, &mut locals);
-                                }
-                                scan_body_calls(ctx, sym_id, ob, cb, false, &mut locals);
-                                i = cb + 1;
-                            } else {
-                                i = if r < n && toks[r].kind == TKind::Semi {
-                                    r + 1
-                                } else {
-                                    r.max(q + 1).min(n)
-                                };
-                            }
-                        } else {
-                            // Anonymous `export default function(...) { ... }`: scan body without leaking inner `const`s
-                            let mut r = q;
-                            let r_lim = (q + 256).min(n);
-                            let mut open_p = None;
-                            let mut close_p = None;
-                            let mut max_hdr_ln = decl_ln + 12;
-                            while r < r_lim
-                                && !matches!(
-                                    toks[r].kind,
-                                    TKind::LBrace | TKind::Semi | TKind::Comma
+                            i = ctx
+                                .emit_callable(
+                                    fname,
+                                    cur_class,
+                                    sig_start,
+                                    sig_end,
+                                    &mut meta,
+                                    SymKind::Function,
+                                    flags,
+                                    attr_ln,
+                                    decl_ln,
+                                    decl_ln,
+                                    r,
+                                    params,
+                                    false,
+                                    &mut locals,
                                 )
-                            {
-                                if toks[r].kind == TKind::LParen
-                                    && let Some(cp) = ctx.lex.close_of(r)
-                                {
-                                    if open_p.is_none() {
-                                        open_p = Some(r);
-                                        close_p = Some(cp);
-                                        let close_ln = ctx.line(toks[cp].off);
-                                        max_hdr_ln = close_ln + 12;
-                                        r = skip_doc_before_body_or_semi(
-                                            toks,
-                                            skip_ts_return_type(
-                                                ctx.lex,
-                                                ctx.src,
-                                                toks,
-                                                cp + 1,
-                                                max_hdr_ln,
-                                                ctx.line_offs,
-                                            ),
-                                        );
-                                        break;
-                                    } else {
-                                        r = cp + 1;
-                                    }
-                                    continue;
-                                }
-                                if ctx.line(toks[r].off) > max_hdr_ln {
-                                    break;
-                                }
-                                r += 1;
-                            }
+                                .max(q + 1)
+                                .min(n);
+                        } else {
+                            let (r, params) = scan_ts_fn_header(ctx, q, decl_ln, true);
                             if r < n
                                 && toks[r].kind == TKind::LBrace
                                 && let Some(cb) = ctx.lex.close_of(r)
                             {
                                 locals.clear();
-                                if let (Some(op), Some(cp)) = (open_p, close_p) {
+                                if let Some((op, cp)) = params {
                                     collect_param_locals(ctx.src, toks, op, cp, &mut locals);
                                 }
                                 scan_body_calls(
@@ -542,10 +519,8 @@ pub(crate) fn extract_ts_js(ctx: &mut ExtractCtx<'_>) {
                             } else {
                                 i = r.max(q + 1).min(n);
                             }
+                            meta.clear();
                         }
-                        pending_doc = None;
-                        pending_attr_line = None;
-                        pending_route.clear();
                     }
                     b"class" | b"interface" | b"enum" | b"namespace"
                         if p + 1 < n && toks[p + 1].kind == TKind::Ident =>
@@ -557,31 +532,7 @@ pub(crate) fn extract_ts_js(ctx: &mut ExtractCtx<'_>) {
                             b"enum" => SymKind::Enum,
                             _ => SymKind::Module,
                         };
-                        let mut q = p + 2;
-                        let mut rel_mode = 0u8; // 1 = extends, 2 = implements
-                        let mut ad = 0u32;
-                        while q < n && toks[q].kind != TKind::LBrace {
-                            match toks[q].kind {
-                                TKind::LAngle => ad += 1,
-                                TKind::RAngle => ad = ad.saturating_sub(1),
-                                TKind::Ident if ad == 0 => match toks[q].slice(ctx.src) {
-                                    b"extends" => rel_mode = 1,
-                                    b"implements" => rel_mode = 2,
-                                    target if rel_mode != 0 => {
-                                        let rk = if rel_mode == 1 {
-                                            RefKind::Extends
-                                        } else {
-                                            RefKind::Impl
-                                        };
-                                        ctx.emit_ref(target, cname, u32::MAX, decl_ln, rk, false);
-                                    }
-                                    _ => {}
-                                },
-                                TKind::Semi => break,
-                                _ => {}
-                            }
-                            q += 1;
-                        }
+                        let q = scan_heritage_to_lbrace(ctx, p + 2, n, cname, decl_ln);
                         let sig_end =
                             toks[(q - 1).max(p + 1)].off + toks[(q - 1).max(p + 1)].len as u32;
                         if q < n && toks[q].kind == TKind::LBrace {
@@ -589,18 +540,8 @@ pub(crate) fn extract_ts_js(ctx: &mut ExtractCtx<'_>) {
                             let end_ln = ctx.line(toks[cb].off);
                             let sp = ctx.out.push_bytes(cname);
                             ctx.emit_sym(
-                                cname,
-                                cur_class,
-                                sig_start,
-                                sig_end,
-                                pending_doc.take(),
-                                &pending_route,
-                                kind,
-                                flags,
-                                attr_ln,
-                                decl_ln,
-                                end_ln,
-                                false,
+                                cname, cur_class, sig_start, sig_end, meta.doc, meta.route, kind,
+                                flags, attr_ln, decl_ln, end_ln, false,
                             );
                             if matches!(kind, SymKind::Class | SymKind::Module) {
                                 scopes.push(ScopeFrame {
@@ -617,9 +558,7 @@ pub(crate) fn extract_ts_js(ctx: &mut ExtractCtx<'_>) {
                         } else {
                             i = (q + 1).min(n);
                         }
-                        pending_doc = None;
-                        pending_attr_line = None;
-                        pending_route.clear();
+                        meta.clear();
                     }
                     b"type" if p + 1 < n && toks[p + 1].kind == TKind::Ident => {
                         let tname = toks[p + 1].slice(ctx.src);
@@ -656,8 +595,8 @@ pub(crate) fn extract_ts_js(ctx: &mut ExtractCtx<'_>) {
                             cur_class,
                             sig_start,
                             sig_end,
-                            pending_doc.take(),
-                            b"",
+                            meta.doc,
+                            Span32::default(),
                             SymKind::TypeAlias,
                             flags,
                             attr_ln,
@@ -665,18 +604,13 @@ pub(crate) fn extract_ts_js(ctx: &mut ExtractCtx<'_>) {
                             end_ln,
                             false,
                         );
-                        pending_doc = None;
-                        pending_attr_line = None;
-                        pending_route.clear();
-                        // If terminated by `;`, advance past `;`; if ASI, `toks[q]` is already the next statement!
+                        meta.clear();
                         i = if q < n && toks[q].kind == TKind::Semi { q + 1 } else { q.max(p + 2) };
                     }
                     b"const" | b"let" | b"var" if p + 1 < n && toks[p + 1].kind == TKind::Ident => {
                         let vname = toks[p + 1].slice(ctx.src);
-                        // Detect arrow function `const foo = async (a: T): R => { ... }` vs top-level constant
                         let mut q = p + 2;
                         let q_lim = (p + 2 + 256).min(n);
-                        // Optional `: TypeAnnotation` before `=`
                         while q < q_lim && toks[q].kind != TKind::Eq && toks[q].kind != TKind::Semi
                         {
                             if matches!(toks[q].kind, TKind::LParen | TKind::LBrace | TKind::LBrack)
@@ -699,34 +633,27 @@ pub(crate) fn extract_ts_js(ctx: &mut ExtractCtx<'_>) {
                                 flags |= SYM_FLAG_ASYNC;
                                 rhs += 1;
                             }
-                            // Skip optional generic `<T>` on arrow fn
                             if rhs < n && toks[rhs].kind == TKind::LAngle {
-                                let mut ad = 1u32;
-                                let mut probe = rhs + 1;
-                                while probe < n && ad > 0 && (probe - rhs) < 24 {
-                                    match toks[probe].kind {
-                                        TKind::LAngle => ad += 1,
-                                        TKind::RAngle => ad -= 1,
-                                        _ => {}
-                                    }
-                                    probe += 1;
-                                }
-                                if ad == 0 && probe < n && toks[probe].kind == TKind::LParen {
+                                let lim = (rhs + 25).min(n);
+                                let probe = skip_angles(toks, rhs, lim);
+                                if probe < lim
+                                    && toks[probe - 1].kind == TKind::RAngle
+                                    && toks[probe].kind == TKind::LParen
+                                {
                                     rhs = probe;
                                 }
                             }
-                            // Detect `(a: T): R => ...` OR single-param `x => ...` arrow function
-                            type ArrowSpec<'s> = (Option<(usize, usize)>, Option<&'s [u8]>, usize);
-                            let arrow_spec: Option<ArrowSpec<'_>> = if rhs < n
+                            let arrow_spec: Option<((usize, usize), usize)> = if rhs < n
                                 && toks[rhs].kind == TKind::LParen
                                 && let Some(cp) = ctx.lex.close_of(rhs)
                             {
+                                let close_ln = ctx.line(toks[cp].off);
                                 let mut fa = skip_ts_return_type(
                                     ctx.lex,
                                     ctx.src,
                                     toks,
                                     cp + 1,
-                                    ctx.line(toks[cp].off) + 6,
+                                    close_ln + 6,
                                     ctx.line_offs,
                                 );
                                 let fa_lim = (fa + 256).min(n);
@@ -736,7 +663,7 @@ pub(crate) fn extract_ts_js(ctx: &mut ExtractCtx<'_>) {
                                     && toks[fa].kind != TKind::Semi
                                     && toks[fa].kind != TKind::LBrace
                                 {
-                                    if ctx.line(toks[fa].off) > ctx.line(toks[cp].off) + 4 {
+                                    if ctx.line(toks[fa].off) > close_ln + 4 {
                                         break;
                                     }
                                     fa += 1;
@@ -744,127 +671,85 @@ pub(crate) fn extract_ts_js(ctx: &mut ExtractCtx<'_>) {
                                 (fa < n
                                     && toks[fa].kind == TKind::Arrow
                                     && (toks[fa].flags & TOK_FLAG_FAT_ARROW) != 0)
-                                    .then_some((Some((rhs, cp)), None, fa))
-                            } else if rhs + 1 < n
+                                    .then_some(((rhs, cp), fa))
+                            } else if rhs >= 1
+                                && rhs + 1 < n
                                 && toks[rhs].kind == TKind::Ident
                                 && toks[rhs + 1].kind == TKind::Arrow
                                 && (toks[rhs + 1].flags & TOK_FLAG_FAT_ARROW) != 0
                             {
-                                Some((None, Some(toks[rhs].slice(ctx.src)), rhs + 1))
+                                Some(((rhs - 1, rhs + 1), rhs + 1))
                             } else {
                                 None
                             };
 
-                            if let Some((paren_pair, single_param, fa)) = arrow_spec {
+                            if let Some((param_span, fa)) = arrow_spec {
                                 let sig_end = toks[fa - 1].off + toks[fa - 1].len as u32;
                                 let body_start = fa + 1;
-                                let (end_ln, body, expr_end) = if body_start < n
-                                    && toks[body_start].kind == TKind::LBrace
-                                {
-                                    let cb = ctx.lex.close_of(body_start).unwrap_or(body_start);
-                                    (ctx.line(toks[cb].off), Some((body_start, cb)), None)
+                                if body_start < n && toks[body_start].kind == TKind::LBrace {
+                                    i = ctx.emit_callable(
+                                        vname,
+                                        cur_class,
+                                        sig_start,
+                                        sig_end,
+                                        &mut meta,
+                                        SymKind::Function,
+                                        flags,
+                                        attr_ln,
+                                        decl_ln,
+                                        decl_ln,
+                                        body_start,
+                                        Some(param_span),
+                                        false,
+                                        &mut locals,
+                                    );
                                 } else {
-                                    // Concise arrow expression `const f = (x) => helper(x);`
-                                    let mut ee = body_start;
-                                    let mut cur_ln = if body_start < n {
-                                        ctx.line(toks[body_start].off)
-                                    } else {
-                                        decl_ln
-                                    };
-                                    while ee < n
-                                        && !matches!(toks[ee].kind, TKind::Semi | TKind::RBrace)
-                                    {
-                                        if matches!(
-                                            toks[ee].kind,
-                                            TKind::LParen | TKind::LBrace | TKind::LBrack
-                                        ) && let Some(cb) = ctx.lex.close_of(ee)
-                                        {
-                                            cur_ln = ctx.line(toks[cb].off + toks[cb].len as u32);
-                                            ee = cb + 1;
-                                            continue;
-                                        }
-                                        if ee > body_start && ctx.line(toks[ee].off) > cur_ln {
-                                            break;
-                                        }
-                                        cur_ln = ctx.line(
-                                            toks[ee].off + toks[ee].len.saturating_sub(1) as u32,
-                                        );
-                                        ee += 1;
-                                    }
+                                    let ee = skip_ts_asi_expr(ctx, body_start, decl_ln, true);
                                     let last_t = ee.saturating_sub(1).max(fa);
-                                    (
-                                        ctx.line(
-                                            toks[last_t].off
-                                                + toks[last_t].len.saturating_sub(1) as u32,
-                                        ),
-                                        None,
-                                        Some(ee),
-                                    )
-                                };
-                                let sym_id = ctx.emit_sym(
-                                    vname,
-                                    cur_class,
-                                    sig_start,
-                                    sig_end,
-                                    pending_doc.take(),
-                                    &pending_route,
-                                    SymKind::Function,
-                                    flags,
-                                    attr_ln,
-                                    decl_ln,
-                                    end_ln,
-                                    false,
-                                );
-                                locals.clear();
-                                if let Some((op, cp)) = paren_pair {
-                                    collect_param_locals(ctx.src, toks, op, cp, &mut locals);
-                                } else if let Some(sp_ident) = single_param {
-                                    locals.push(crate::auth::fnv1a_64(sp_ident));
-                                }
-                                if let Some((ob, cb)) = body {
-                                    scan_body_calls(ctx, sym_id, ob, cb, false, &mut locals);
-                                    i = cb + 1;
-                                } else if let Some(ee) = expr_end {
+                                    let end_ln = ctx.line(
+                                        toks[last_t].off
+                                            + toks[last_t].len.saturating_sub(1) as u32,
+                                    );
+                                    let sym_id = ctx.emit_sym(
+                                        vname,
+                                        cur_class,
+                                        sig_start,
+                                        sig_end,
+                                        meta.doc,
+                                        meta.route,
+                                        SymKind::Function,
+                                        flags,
+                                        attr_ln,
+                                        decl_ln,
+                                        end_ln,
+                                        false,
+                                    );
+                                    locals.clear();
+                                    collect_param_locals(
+                                        ctx.src,
+                                        toks,
+                                        param_span.0,
+                                        param_span.1,
+                                        &mut locals,
+                                    );
                                     scan_body_calls(ctx, sym_id, fa, ee, false, &mut locals);
+                                    meta.clear();
                                     i = if ee < n && toks[ee].kind == TKind::Semi {
                                         ee + 1
                                     } else {
                                         ee.max(body_start)
                                     };
-                                } else {
-                                    i = body_start + 1;
                                 }
-                                pending_doc = None;
-                                pending_attr_line = None;
-                                pending_route.clear();
                                 continue;
                             }
                         }
-                        // Non-arrow `const`/`let`/`var`: skip balanced `{}`/`()`/`[]` initializer cleanly
-                        let mut init_end =
-                            if q < n && toks[q].kind == TKind::Eq { q + 1 } else { p + 2 };
-                        let mut cur_ln = decl_ln;
-                        while init_end < n
-                            && !matches!(toks[init_end].kind, TKind::Semi | TKind::RBrace)
-                        {
-                            if matches!(
-                                toks[init_end].kind,
-                                TKind::LParen | TKind::LBrace | TKind::LBrack
-                            ) && let Some(cb) = ctx.lex.close_of(init_end)
-                            {
-                                cur_ln =
-                                    ctx.line(toks[cb].off + toks[cb].len.saturating_sub(1) as u32);
-                                init_end = cb + 1;
-                                continue;
-                            }
-                            if init_end > q + 1 && ctx.line(toks[init_end].off) > cur_ln {
-                                break;
-                            }
-                            cur_ln = ctx.line(
-                                toks[init_end].off + toks[init_end].len.saturating_sub(1) as u32,
-                            );
-                            init_end += 1;
-                        }
+                        let has_eq = q < n && toks[q].kind == TKind::Eq;
+                        let init_end = skip_ts_asi_expr(
+                            ctx,
+                            if has_eq { q + 1 } else { p + 2 },
+                            decl_ln,
+                            has_eq,
+                        );
                         let end_ln = if init_end > p + 1 {
                             let lt = (init_end - 1).min(n - 1);
                             ctx.line(toks[lt].off + toks[lt].len.saturating_sub(1) as u32)
@@ -879,8 +764,8 @@ pub(crate) fn extract_ts_js(ctx: &mut ExtractCtx<'_>) {
                                 cur_class,
                                 sig_start,
                                 sig_end,
-                                pending_doc.take(),
-                                b"",
+                                meta.doc,
+                                Span32::default(),
                                 SymKind::Constant,
                                 flags,
                                 attr_ln,
@@ -889,13 +774,11 @@ pub(crate) fn extract_ts_js(ctx: &mut ExtractCtx<'_>) {
                                 false,
                             );
                         }
-                        if q < n && toks[q].kind == TKind::Eq && init_end > q {
+                        if has_eq && init_end > q {
                             locals.clear();
                             scan_body_calls(ctx, u32::MAX, q, init_end, false, &mut locals);
                         }
-                        pending_doc = None;
-                        pending_attr_line = None;
-                        pending_route.clear();
+                        meta.clear();
                         i = if init_end < n && toks[init_end].kind == TKind::Semi {
                             init_end + 1
                         } else {
@@ -903,7 +786,6 @@ pub(crate) fn extract_ts_js(ctx: &mut ExtractCtx<'_>) {
                         };
                     }
                     _ if cur_class.len > 0 && !is_non_call_keyword(ctx.lang, kw) => {
-                        // Class method `[get|set] methodName<T>(...): Ret { ... }`
                         let mut m_idx = p;
                         if matches!(kw, b"get" | b"set")
                             && m_idx + 1 < n
@@ -913,27 +795,13 @@ pub(crate) fn extract_ts_js(ctx: &mut ExtractCtx<'_>) {
                         }
                         let mname = toks[m_idx].slice(ctx.src);
                         let mut q = m_idx + 1;
-                        // Skip TypeScript optional `?` or definite assignment `!` on class methods/fields
                         while q < n
                             && (toks[q].kind == TKind::Bang
                                 || (toks[q].kind == TKind::Other && toks[q].slice(ctx.src) == b"?"))
                         {
                             q += 1;
                         }
-                        if q < n && toks[q].kind == TKind::LAngle {
-                            let mut ad = 1u32;
-                            q += 1;
-                            let q_lim = (q + 256).min(n);
-                            while q < q_lim && ad > 0 {
-                                match toks[q].kind {
-                                    TKind::LAngle => ad += 1,
-                                    TKind::RAngle => ad -= 1,
-                                    TKind::LParen | TKind::LBrace | TKind::Semi => break,
-                                    _ => {}
-                                }
-                                q += 1;
-                            }
-                        }
+                        q = skip_angles(toks, q, (q + 257).min(n));
                         if q < n
                             && toks[q].kind == TKind::LParen
                             && let Some(cp) = ctx.lex.close_of(q)
@@ -962,8 +830,6 @@ pub(crate) fn extract_ts_js(ctx: &mut ExtractCtx<'_>) {
                             if (r < n && matches!(toks[r].kind, TKind::LBrace | TKind::Semi))
                                 || is_asi_proto
                             {
-                                let has_body = r < n && toks[r].kind == TKind::LBrace;
-                                let is_proto = !has_body;
                                 let mkind = if mname == b"constructor" {
                                     SymKind::Constructor
                                 } else {
@@ -971,47 +837,30 @@ pub(crate) fn extract_ts_js(ctx: &mut ExtractCtx<'_>) {
                                 };
                                 let sig_end =
                                     toks[(r - 1).max(cp)].off + toks[(r - 1).max(cp)].len as u32;
-                                let (end_ln, body) = if has_body {
-                                    let cb = ctx.lex.close_of(r).unwrap_or(r);
-                                    (ctx.line(toks[cb].off), Some((r, cb)))
-                                } else {
-                                    (close_ln, None)
-                                };
-                                let sym_id = ctx.emit_sym(
-                                    mname,
-                                    cur_class,
-                                    sig_start,
-                                    sig_end,
-                                    pending_doc.take(),
-                                    &pending_route,
-                                    mkind,
-                                    flags | if is_proto { SYM_FLAG_PROTOTYPE } else { 0 },
-                                    attr_ln,
-                                    decl_ln,
-                                    end_ln,
-                                    false,
-                                );
-                                if let Some((ob, cb)) = body {
-                                    locals.clear();
-                                    collect_param_locals(ctx.src, toks, q, cp, &mut locals);
-                                    scan_body_calls(ctx, sym_id, ob, cb, false, &mut locals);
-                                    i = cb + 1;
-                                } else {
-                                    i = if r < n && toks[r].kind == TKind::Semi {
-                                        r + 1
-                                    } else {
-                                        r.max(cp + 1).min(n)
-                                    };
-                                }
-                                pending_doc = None;
-                                pending_attr_line = None;
-                                pending_route.clear();
+                                i = ctx
+                                    .emit_callable(
+                                        mname,
+                                        cur_class,
+                                        sig_start,
+                                        sig_end,
+                                        &mut meta,
+                                        mkind,
+                                        flags,
+                                        attr_ln,
+                                        decl_ln,
+                                        close_ln,
+                                        r,
+                                        Some((q, cp)),
+                                        false,
+                                        &mut locals,
+                                    )
+                                    .max(cp + 1)
+                                    .min(n);
                                 continue;
                             }
                         } else if q < n
                             && matches!(toks[q].kind, TKind::Eq | TKind::Colon | TKind::Semi)
                         {
-                            // Class field declaration (`prop = init(() => {})`): skip past field initializer
                             let mut fe = q;
                             while fe < n && !matches!(toks[fe].kind, TKind::Semi | TKind::RBrace) {
                                 if matches!(
@@ -1039,9 +888,7 @@ pub(crate) fn extract_ts_js(ctx: &mut ExtractCtx<'_>) {
                             }
                             locals.clear();
                             scan_body_calls(ctx, u32::MAX, q, fe, false, &mut locals);
-                            pending_doc = None;
-                            pending_attr_line = None;
-                            pending_route.clear();
+                            meta.clear();
                             i = if fe < n && toks[fe].kind == TKind::Semi {
                                 fe + 1
                             } else {
@@ -1049,13 +896,10 @@ pub(crate) fn extract_ts_js(ctx: &mut ExtractCtx<'_>) {
                             };
                             continue;
                         }
-                        pending_doc = None;
-                        pending_attr_line = None;
-                        pending_route.clear();
+                        meta.clear();
                         i = p + 1;
                     }
                     _ => {
-                        // Top-level Express/Fastify route registration `app.get('/path', handler)` or Jest `describe`/`test`
                         if scopes.is_empty()
                             && p + 3 < n
                             && toks[p + 1].kind == TKind::Dot
@@ -1071,14 +915,11 @@ pub(crate) fn extract_ts_js(ctx: &mut ExtractCtx<'_>) {
                                 if path_b.starts_with(b"/")
                                     && let Some(cp) = ctx.lex.close_of(p + 3)
                                 {
-                                    let mut rbuf =
-                                        Vec::with_capacity(verb.len() + 1 + path_b.len());
-                                    for &c in verb {
-                                        rbuf.push(c.to_ascii_uppercase());
-                                    }
-                                    rbuf.push(b' ');
-                                    rbuf.extend_from_slice(path_b);
-                                    // Record handler reference if identifier passed as arg
+                                    let r_sp = push_http_route(verb, path_b, ctx.out);
+                                    let mut rname = [0u8; 96];
+                                    let rb = ctx.out.bytes_at(r_sp);
+                                    let rlen = rb.len().min(rname.len());
+                                    rname[..rlen].copy_from_slice(&rb[..rlen]);
                                     for ht in &toks[p + 5..cp] {
                                         if ht.kind == TKind::Ident {
                                             ctx.emit_ref(
@@ -1093,12 +934,12 @@ pub(crate) fn extract_ts_js(ctx: &mut ExtractCtx<'_>) {
                                     }
                                     let route_end_ln = ctx.line(toks[cp].off);
                                     ctx.emit_sym(
-                                        &rbuf,
+                                        &rname[..rlen],
                                         Span32::default(),
                                         toks[p].off,
                                         toks[p + 4].off + toks[p + 4].len as u32,
-                                        None,
-                                        &rbuf,
+                                        Span32::default(),
+                                        r_sp,
                                         SymKind::Endpoint,
                                         SYM_FLAG_EXPORTED,
                                         decl_ln,
@@ -1106,15 +947,12 @@ pub(crate) fn extract_ts_js(ctx: &mut ExtractCtx<'_>) {
                                         route_end_ln,
                                         false,
                                     );
+                                    meta.clear();
                                     i = cp + 1;
                                     continue;
                                 }
                             }
                         }
-                        // Top-level call statement (`describe('suite', () => { ... })`, `main()`):
-                        // index nested calls (`scan_stmt_calls` starts AT `p`!) and skip balanced
-                        // `( ... )` so callback `const`s don't leak; if no `(` follows a `.ident`
-                        // chain, advance `i = ce` so `a.a.a...` stays strictly `O(N)`!
                         if scopes.is_empty() && !is_non_call_keyword(ctx.lang, kw) {
                             let mut ce = p + 1;
                             while ce + 1 < n
@@ -1136,29 +974,21 @@ pub(crate) fn extract_ts_js(ctx: &mut ExtractCtx<'_>) {
                                     ctx.out.is_test_file,
                                     &mut locals,
                                 );
-                                pending_doc = None;
-                                pending_attr_line = None;
-                                pending_route.clear();
+                                meta.clear();
                                 i = cp + 1;
                                 continue;
                             }
-                            pending_doc = None;
-                            pending_attr_line = None;
-                            pending_route.clear();
+                            meta.clear();
                             i = ce;
                             continue;
                         }
-                        pending_doc = None;
-                        pending_attr_line = None;
-                        pending_route.clear();
+                        meta.clear();
                         i = p + 1;
                     }
                 }
             }
             _ => {
-                pending_doc = None;
-                pending_attr_line = None;
-                pending_route.clear();
+                meta.clear();
                 i += 1;
             }
         }
@@ -1178,16 +1008,9 @@ fn parse_ts_import_or_reexport(
     if p < n && toks[p].kind == TKind::Ident && toks[p].slice(ctx.src) == b"type" {
         p += 1;
     }
-    // Side-effect import `import './polyfill'`
     if !is_reexport && p < n && toks[p].kind == TKind::Str {
         let ms = ctx.out.push_bytes(strip_quotes(toks[p].slice(ctx.src)));
-        ctx.out.imports.push(ExtractedImport {
-            module_spec: ms,
-            imported_sym: Span32::default(),
-            local_alias: Span32::default(),
-            line,
-            flags: 0,
-        });
+        ctx.out.imports.push(ExtractedImport::new(ms, Span32::default()));
         p += 1;
         if p < n && toks[p].kind == TKind::Semi {
             p += 1;
@@ -1195,7 +1018,6 @@ fn parse_ts_import_or_reexport(
         *next_i = p;
         return;
     }
-    // CommonJS TypeScript `import foo = require('./bar')` / `export import foo = require('./bar')`
     if p + 4 < n
         && toks[p].kind == TKind::Ident
         && toks[p + 1].kind == TKind::Eq
@@ -1204,15 +1026,8 @@ fn parse_ts_import_or_reexport(
         && toks[p + 3].kind == TKind::LParen
         && toks[p + 4].kind == TKind::Str
     {
-        let al = ctx.out.push_bytes(toks[p].slice(ctx.src));
         let ms = ctx.out.push_bytes(strip_quotes(toks[p + 4].slice(ctx.src)));
-        ctx.out.imports.push(ExtractedImport {
-            module_spec: ms,
-            imported_sym: Span32::default(),
-            local_alias: al,
-            line,
-            flags: if is_reexport { IMP_FLAG_REEXPORT } else { 0 },
-        });
+        ctx.out.imports.push(ExtractedImport::new(ms, Span32::default()));
         let mut end_p = ctx.lex.close_of(p + 3).map_or(p + 5, |cp| cp + 1);
         if end_p < n && toks[end_p].kind == TKind::Semi {
             end_p += 1;
@@ -1221,7 +1036,7 @@ fn parse_ts_import_or_reexport(
         return;
     }
 
-    let mut named: Vec<(&[u8], &[u8], u8)> = Vec::new();
+    let mut named: Vec<(&[u8], &[u8])> = Vec::new();
     let mut saw_star_no_alias = false;
     while p < n && toks[p].kind != TKind::Semi {
         if toks[p].kind == TKind::Ident && toks[p].slice(ctx.src) == b"from" {
@@ -1234,7 +1049,7 @@ fn parse_ts_import_or_reexport(
                 && toks[p + 1].slice(ctx.src) == b"as"
                 && toks[p + 2].kind == TKind::Ident
             {
-                named.push((b"*", toks[p + 2].slice(ctx.src), IMP_FLAG_WILDCARD));
+                named.push((b"*", toks[p + 2].slice(ctx.src)));
                 p += 3;
                 continue;
             }
@@ -1264,21 +1079,18 @@ fn parse_ts_import_or_reexport(
                     } else {
                         s
                     };
-                    named.push((s, alias, 0));
+                    named.push((s, alias));
                 }
                 k += 1;
             }
             p = cb + 1;
-            // For `export { a, b }` without `from './mod'` (including semicolon-free ASI!), stop
-            // right after `}` unless immediately followed by `from`!
             if p < n && toks[p].kind == TKind::Ident && toks[p].slice(ctx.src) == b"from" {
                 p += 1;
             }
             break;
         }
         if toks[p].kind == TKind::Ident {
-            let def_alias = toks[p].slice(ctx.src);
-            named.push((b"default", def_alias, IMP_FLAG_DEFAULT));
+            named.push((b"default", toks[p].slice(ctx.src)));
             p += 1;
             if p < n && toks[p].kind == TKind::Comma {
                 p += 1;
@@ -1300,47 +1112,26 @@ fn parse_ts_import_or_reexport(
         p += 1;
         s
     } else {
-        b"" as &[u8]
+        b""
     };
     let ms = ctx.out.push_bytes(mod_spec);
-    let base_f = if is_reexport { IMP_FLAG_REEXPORT } else { 0 };
     if saw_star_no_alias {
-        ctx.out.imports.push(ExtractedImport {
-            module_spec: ms,
-            imported_sym: Span32::default(),
-            local_alias: Span32::default(),
-            line,
-            flags: base_f | IMP_FLAG_WILDCARD,
-        });
+        ctx.out.imports.push(ExtractedImport::new(ms, Span32::default()));
     }
-    for (im_b, al_b, fl) in named {
-        let im = ctx.out.push_bytes(im_b);
-        let al = ctx.out.push_bytes(al_b);
+    for (im_b, al_b) in named {
         if !mod_spec.is_empty() {
-            ctx.out.imports.push(ExtractedImport {
-                module_spec: ms,
-                imported_sym: im,
-                local_alias: al,
-                line,
-                flags: base_f | fl,
-            });
+            let im = ctx.out.push_bytes(im_b);
+            ctx.out.imports.push(ExtractedImport::new(ms, im));
         }
         if is_reexport && !al_b.is_empty() {
-            ctx.emit_sym(
+            let last_t = (p - 1).min(n - 1);
+            ctx.emit_reexport(
                 al_b,
-                Span32::default(),
+                im_b,
                 toks[start.saturating_sub(1)].off,
-                toks[(p - 1).min(n - 1)].off + toks[(p - 1).min(n - 1)].len as u32,
-                None,
-                b"",
-                SymKind::TypeAlias,
-                SYM_FLAG_EXPORTED | SYM_FLAG_REEXPORT,
+                toks[last_t].off + toks[last_t].len as u32,
                 line,
-                line,
-                line,
-                false,
             );
-            ctx.emit_ref(im_b, b"", u32::MAX, line, RefKind::ReExport, false);
         }
     }
     if p < n && toks[p].kind == TKind::Semi {
@@ -1350,14 +1141,11 @@ fn parse_ts_import_or_reexport(
 }
 
 // ==================== JAVA EXTRACTOR ====================
-pub(crate) fn extract_java(ctx: &mut ExtractCtx<'_>) {
+pub(in crate::scan) fn extract_java(ctx: &mut ExtractCtx<'_>) {
     let toks = &ctx.lex.toks;
     let n = toks.len();
     let mut scopes = ScopeStack::new();
-    let mut pending_doc: Option<Tok> = None;
-    let mut pending_attr_line: Option<u32> = None;
-    let mut pending_route: Vec<u8> = Vec::new();
-    let mut next_is_test = false;
+    let mut meta = PendingMeta::default();
     let mut locals = LocalSet::new();
     let mut i = 0usize;
 
@@ -1371,33 +1159,26 @@ pub(crate) fn extract_java(ctx: &mut ExtractCtx<'_>) {
         match t.kind {
             TKind::Doc => {
                 let ln = ctx.line(t.off);
-                pending_attr_line.get_or_insert(ln);
-                if pending_doc.is_none() {
-                    pending_doc = Some(t);
-                }
+                meta.note_doc(t, ln);
                 i += 1;
             }
             TKind::At => {
                 let ln = ctx.line(t.off);
-                pending_attr_line.get_or_insert(ln);
+                meta.note_attr(ln);
                 if i + 1 < n
                     && toks[i + 1].kind == TKind::Ident
                     && toks[i + 1].slice(ctx.src) == b"Test"
                 {
-                    next_is_test = true;
+                    meta.test_fn = true;
                 }
-                let next_p = parse_ts_decorator(ctx.lex, ctx.src, toks, i, &mut pending_route);
+                let next_p = parse_ts_decorator(ctx.lex, ctx.src, i, &mut meta, ctx.out);
                 i = next_p.max(i + 1);
             }
             TKind::Ident => {
                 let sig_start = t.off;
                 let s = t.slice(ctx.src);
                 if s == b"import" {
-                    let ln = ctx.line(t.off);
-                    let mut semi = i + 1;
-                    while semi < n && toks[semi].kind != TKind::Semi {
-                        semi += 1;
-                    }
+                    let semi = skip_to_semi(ctx.lex, i + 1, n);
                     if semi > i + 1 {
                         let start_b = toks[i + 1].off as usize;
                         let end_b = (toks[semi - 1].off + toks[semi - 1].len as u32) as usize;
@@ -1407,38 +1188,22 @@ pub(crate) fn extract_java(ctx: &mut ExtractCtx<'_>) {
                         let last = spec.rsplit(|&b| b == b'.').next().unwrap_or(spec);
                         let ms = ctx.out.push_bytes(spec);
                         let im = ctx.out.push_bytes(last);
-                        ctx.out.imports.push(ExtractedImport {
-                            module_spec: ms,
-                            imported_sym: im,
-                            local_alias: im,
-                            line: ln,
-                            flags: if last == b"*" { IMP_FLAG_WILDCARD } else { 0 },
-                        });
+                        ctx.out.imports.push(ExtractedImport::new(ms, im));
                     }
-                    pending_doc = None;
-                    pending_attr_line = None;
-                    pending_route.clear();
+                    meta.clear();
                     i = (semi + 1).min(n);
                     continue;
                 }
                 if s == b"package" {
-                    while i < n && toks[i].kind != TKind::Semi {
-                        i += 1;
-                    }
-                    pending_doc = None;
-                    pending_attr_line = None;
-                    pending_route.clear();
-                    i = (i + 1).min(n);
+                    let semi = skip_to_semi(ctx.lex, i + 1, n);
+                    meta.clear();
+                    i = (semi + 1).min(n);
                     continue;
                 }
 
                 let mut p = i;
                 let mut is_private = false;
-                loop {
-                    if p >= n {
-                        break;
-                    }
-                    // Allow inline Java annotations (`private @Nullable User load(...)`) inside modifiers!
+                while p < n {
                     if toks[p].kind == TKind::At {
                         p += 1;
                         if p < n && toks[p].kind == TKind::Ident {
@@ -1477,20 +1242,7 @@ pub(crate) fn extract_java(ctx: &mut ExtractCtx<'_>) {
                         _ => break,
                     }
                 }
-                if p < n && toks[p].kind == TKind::LAngle {
-                    let mut ad = 1u32;
-                    p += 1;
-                    while p < n && ad > 0 {
-                        match toks[p].kind {
-                            TKind::LAngle => ad += 1,
-                            TKind::RAngle => ad -= 1,
-                            TKind::LBrace | TKind::Semi => break,
-                            _ => {}
-                        }
-                        p += 1;
-                    }
-                }
-                // Java `static { ... }` or instance `{ ... }` initializer block
+                p = skip_angles(toks, p, n);
                 if !scopes.is_empty() && p < n && toks[p].kind == TKind::LBrace {
                     if let Some(cb) = ctx.lex.close_of(p) {
                         locals.clear();
@@ -1499,15 +1251,17 @@ pub(crate) fn extract_java(ctx: &mut ExtractCtx<'_>) {
                     } else {
                         i = p + 1;
                     }
+                    meta.clear();
                     continue;
                 }
                 if p >= n || toks[p].kind != TKind::Ident {
+                    meta.clear();
                     i = p.max(i + 1);
                     continue;
                 }
                 let kw = toks[p].slice(ctx.src);
                 let decl_ln = ctx.line(toks[p].off);
-                let attr_ln = pending_attr_line.unwrap_or(decl_ln);
+                let attr_ln = meta.attr_or(decl_ln);
                 let flags = if !is_private { SYM_FLAG_EXPORTED } else { 0 };
 
                 if matches!(kw, b"class" | b"interface" | b"enum" | b"record")
@@ -1520,96 +1274,38 @@ pub(crate) fn extract_java(ctx: &mut ExtractCtx<'_>) {
                         b"enum" => SymKind::Enum,
                         _ => SymKind::Class,
                     };
-                    let mut q = p + 2;
-                    let q_lim = (p + 2 + 512).min(n);
-                    let mut rel = 0u8;
-                    let mut ad = 0u32;
-                    while q < q_lim && toks[q].kind != TKind::LBrace {
-                        match toks[q].kind {
-                            TKind::LAngle => ad += 1,
-                            TKind::RAngle => ad = ad.saturating_sub(1),
-                            TKind::LParen => {
-                                if let Some(cp) = ctx.lex.close_of(q) {
-                                    q = cp + 1;
-                                    continue;
-                                }
-                            }
-                            TKind::Ident if ad == 0 => match toks[q].slice(ctx.src) {
-                                b"extends" => rel = 1,
-                                b"implements" => rel = 2,
-                                b"permits" => rel = 0,
-                                target if rel != 0 => {
-                                    ctx.emit_ref(
-                                        target,
-                                        cname,
-                                        u32::MAX,
-                                        decl_ln,
-                                        if rel == 1 { RefKind::Extends } else { RefKind::Impl },
-                                        false,
-                                    );
-                                }
-                                _ => {}
-                            },
-                            _ => {}
-                        }
-                        q += 1;
-                    }
+                    let q = scan_heritage_to_lbrace(ctx, p + 2, (p + 514).min(n), cname, decl_ln);
                     let sig_end =
                         toks[(q - 1).max(p + 1)].off + toks[(q - 1).max(p + 1)].len as u32;
                     if q < n && toks[q].kind == TKind::LBrace {
                         let cb = ctx.lex.close_of(q).unwrap_or(q);
                         let end_ln = ctx.line(toks[cb].off);
                         let sp = ctx.out.push_bytes(cname);
+                        let is_test = meta.test_fn;
                         ctx.emit_sym(
-                            cname,
-                            cur_class,
-                            sig_start,
-                            sig_end,
-                            pending_doc.take(),
-                            &pending_route,
-                            kind,
-                            flags,
-                            attr_ln,
-                            decl_ln,
-                            end_ln,
-                            next_is_test,
+                            cname, cur_class, sig_start, sig_end, meta.doc, meta.route, kind,
+                            flags, attr_ln, decl_ln, end_ln, is_test,
                         );
                         scopes.push(ScopeFrame {
                             close_tok: cb,
                             name: sp,
-                            is_test_mod: next_is_test,
+                            is_test_mod: is_test,
                             is_type_body: true,
                             members_exported: false,
                         });
                         if kind == SymKind::Enum {
-                            // Advance past Java enum constant list (`OK(200), FAIL(500);` or `A(1), B(2) }`)
-                            // up to the first top-level `;` or closing `}` so `OK(200)` never hijacks methods!
-                            let mut ce = q + 1;
-                            while ce < cb && toks[ce].kind != TKind::Semi {
-                                if matches!(
-                                    toks[ce].kind,
-                                    TKind::LParen | TKind::LBrace | TKind::LBrack
-                                ) && let Some(inner_cb) = ctx.lex.close_of(ce)
-                                {
-                                    ce = inner_cb + 1;
-                                    continue;
-                                }
-                                ce += 1;
-                            }
+                            let ce = skip_to_semi(ctx.lex, q + 1, cb);
                             locals.clear();
-                            scan_body_calls(ctx, u32::MAX, q, ce, next_is_test, &mut locals);
+                            scan_body_calls(ctx, u32::MAX, q, ce, is_test, &mut locals);
                             i = if ce < cb && toks[ce].kind == TKind::Semi { ce + 1 } else { cb };
                         } else {
                             i = q + 1;
                         }
-                        pending_attr_line = None;
-                        pending_route.clear();
-                        next_is_test = false;
+                        meta.clear();
                         continue;
                     }
                 }
 
-                // Java method or constructor inside a class/interface
                 if cur_class.len > 0 {
                     let mut q = p;
                     let mut steps = 0usize;
@@ -1618,27 +1314,13 @@ pub(crate) fn extract_java(ctx: &mut ExtractCtx<'_>) {
                         steps += 1;
                         match toks[q].kind {
                             TKind::LAngle => {
-                                let mut ad = 1u32;
-                                q += 1;
-                                let q_lim = (q + 128).min(n);
-                                while q < q_lim && ad > 0 {
-                                    match toks[q].kind {
-                                        TKind::LAngle => ad += 1,
-                                        TKind::RAngle => ad -= 1,
-                                        TKind::LBrace | TKind::Semi => break,
-                                        _ => {}
-                                    }
-                                    q += 1;
-                                }
-                                if ad != 0 {
+                                let lim = (q + 129).min(n);
+                                q = skip_angles(toks, q, lim);
+                                if q == lim {
                                     break;
                                 }
                             }
                             TKind::LParen if q > p && toks[q - 1].kind == TKind::Ident => {
-                                paren_at = Some(q);
-                                break;
-                            }
-                            TKind::LParen if q == p && toks[p].kind == TKind::Ident => {
                                 paren_at = Some(q);
                                 break;
                             }
@@ -1665,82 +1347,46 @@ pub(crate) fn extract_java(ctx: &mut ExtractCtx<'_>) {
                             }
                             if r < n && matches!(toks[r].kind, TKind::LBrace | TKind::Semi) {
                                 let sig_end = toks[r - 1].off + toks[r - 1].len as u32;
-                                let (end_ln, body) = if toks[r].kind == TKind::LBrace {
-                                    let cb = ctx.lex.close_of(r).unwrap_or(r);
-                                    (ctx.line(toks[cb].off), Some((r, cb)))
-                                } else {
-                                    (decl_ln, None)
-                                };
                                 let mkind = if ctx.out.bytes_at(cur_class) == mname {
                                     SymKind::Constructor
                                 } else {
                                     SymKind::Method
                                 };
-                                let is_proto = toks[r].kind == TKind::Semi;
-                                let sym_id = ctx.emit_sym(
+                                let in_test = meta.test_fn;
+                                i = ctx.emit_callable(
                                     mname,
                                     cur_class,
                                     sig_start,
                                     sig_end,
-                                    pending_doc.take(),
-                                    &pending_route,
+                                    &mut meta,
                                     mkind,
-                                    flags | if is_proto { SYM_FLAG_PROTOTYPE } else { 0 },
+                                    flags,
                                     attr_ln,
                                     decl_ln,
-                                    end_ln,
-                                    next_is_test,
+                                    decl_ln,
+                                    r,
+                                    Some((op, cp)),
+                                    in_test,
+                                    &mut locals,
                                 );
-                                if let Some((ob, cb)) = body {
-                                    locals.clear();
-                                    collect_param_locals(ctx.src, toks, op, cp, &mut locals);
-                                    scan_body_calls(ctx, sym_id, ob, cb, next_is_test, &mut locals);
-                                    i = cb + 1;
-                                } else {
-                                    i = r + 1;
-                                }
-                                pending_attr_line = None;
-                                pending_route.clear();
-                                next_is_test = false;
                                 continue;
                             }
                         }
                     } else if q < n && toks[q].kind == TKind::Eq {
-                        // Java field initializer (`private final Foo f = makeFoo();`): scan calls and skip to `;`
-                        let mut fe = q + 1;
-                        while fe < n && toks[fe].kind != TKind::Semi {
-                            if matches!(
-                                toks[fe].kind,
-                                TKind::LParen | TKind::LBrace | TKind::LBrack
-                            ) && let Some(cb) = ctx.lex.close_of(fe)
-                            {
-                                fe = cb + 1;
-                                continue;
-                            }
-                            fe += 1;
-                        }
+                        let fe = skip_to_semi(ctx.lex, q + 1, n);
                         locals.clear();
-                        scan_body_calls(ctx, u32::MAX, q, fe, next_is_test, &mut locals);
-                        pending_doc = None;
-                        pending_attr_line = None;
-                        pending_route.clear();
-                        next_is_test = false;
+                        scan_body_calls(ctx, u32::MAX, q, fe, meta.test_fn, &mut locals);
+                        meta.clear();
                         i = (fe + 1).min(n);
                         continue;
                     }
                 }
-                pending_doc = None;
-                pending_attr_line = None;
-                pending_route.clear();
-                next_is_test = false;
+                meta.clear();
                 i = p + 1;
             }
             _ => {
                 if matches!(t.kind, TKind::LBrace | TKind::RBrace | TKind::Semi) {
-                    pending_doc = None;
-                    pending_attr_line = None;
-                    pending_route.clear();
-                    next_is_test = false;
+                    meta.clear();
                 }
                 i += 1;
             }
@@ -1749,12 +1395,11 @@ pub(crate) fn extract_java(ctx: &mut ExtractCtx<'_>) {
 }
 
 // ==================== SOLIDITY EXTRACTOR ====================
-pub(crate) fn extract_solidity(ctx: &mut ExtractCtx<'_>) {
+pub(in crate::scan) fn extract_solidity(ctx: &mut ExtractCtx<'_>) {
     let toks = &ctx.lex.toks;
     let n = toks.len();
     let mut scopes = ScopeStack::new();
-    let mut pending_doc: Option<Tok> = None;
-    let mut pending_doc_line: Option<u32> = None;
+    let mut meta = PendingMeta::default();
     let mut locals = LocalSet::new();
     let mut i = 0usize;
 
@@ -1767,23 +1412,19 @@ pub(crate) fn extract_solidity(ctx: &mut ExtractCtx<'_>) {
         match t.kind {
             TKind::Doc => {
                 let ln = ctx.line(t.off);
-                pending_doc_line.get_or_insert(ln);
-                if pending_doc.is_none() {
-                    pending_doc = Some(t);
-                }
+                meta.note_doc(t, ln);
                 i += 1;
             }
             TKind::Ident => {
                 let kw = t.slice(ctx.src);
                 let decl_ln = ctx.line(t.off);
-                let attr_ln = pending_doc_line.unwrap_or(decl_ln);
+                let attr_ln = meta.attr_or(decl_ln);
                 match kw {
                     b"import" => {
                         let mut next_p = i + 1;
                         parse_ts_import_or_reexport(ctx, i + 1, false, decl_ln, &mut next_p);
                         i = next_p;
-                        pending_doc = None;
-                        pending_doc_line = None;
+                        meta.clear();
                     }
                     b"contract" | b"library" | b"interface" | b"abstract" => {
                         let mut p = i;
@@ -1800,30 +1441,7 @@ pub(crate) fn extract_solidity(ctx: &mut ExtractCtx<'_>) {
                             } else {
                                 SymKind::Contract
                             };
-                            let mut q = p + 2;
-                            let mut after_is = false;
-                            while q < n && toks[q].kind != TKind::LBrace {
-                                if toks[q].kind == TKind::Ident {
-                                    let s = toks[q].slice(ctx.src);
-                                    if s == b"is" {
-                                        after_is = true;
-                                    } else if after_is {
-                                        ctx.emit_ref(
-                                            s,
-                                            cname,
-                                            u32::MAX,
-                                            decl_ln,
-                                            RefKind::Extends,
-                                            false,
-                                        );
-                                    }
-                                } else if toks[q].kind == TKind::LParen
-                                    && let Some(cp) = ctx.lex.close_of(q)
-                                {
-                                    q = cp;
-                                }
-                                q += 1;
-                            }
+                            let q = scan_heritage_to_lbrace(ctx, p + 2, n, cname, decl_ln);
                             if q < n && toks[q].kind == TKind::LBrace {
                                 let cb = ctx.lex.close_of(q).unwrap_or(q);
                                 let end_ln = ctx.line(toks[cb].off);
@@ -1834,8 +1452,8 @@ pub(crate) fn extract_solidity(ctx: &mut ExtractCtx<'_>) {
                                     cur_contract,
                                     t.off,
                                     sig_end,
-                                    pending_doc.take(),
-                                    b"",
+                                    meta.doc,
+                                    Span32::default(),
                                     kind,
                                     SYM_FLAG_EXPORTED,
                                     attr_ln,
@@ -1850,170 +1468,100 @@ pub(crate) fn extract_solidity(ctx: &mut ExtractCtx<'_>) {
                                     is_type_body: true,
                                     members_exported: false,
                                 });
-                                i = q + 1;
-                            } else {
-                                i = q + 1;
                             }
+                            i = (q + 1).min(n);
                         } else {
                             i += 1;
                         }
-                        pending_doc = None;
-                        pending_doc_line = None;
+                        meta.clear();
                     }
                     b"constructor" if cur_contract.len > 0 => {
-                        let mut q = i + 1;
-                        let mut open_p = None;
-                        let mut close_p = None;
+                        let (q, params) = scan_params_to_body(ctx.lex, i + 1);
+                        let sig_end = toks[(q - 1).max(i)].off + toks[(q - 1).max(i)].len as u32;
+                        i = ctx
+                            .emit_callable(
+                                b"constructor",
+                                cur_contract,
+                                t.off,
+                                sig_end,
+                                &mut meta,
+                                SymKind::Constructor,
+                                SYM_FLAG_EXPORTED,
+                                attr_ln,
+                                decl_ln,
+                                decl_ln,
+                                q,
+                                params,
+                                false,
+                                &mut locals,
+                            )
+                            .max(i + 1)
+                            .min(n);
+                    }
+                    b"function" | b"modifier" | b"event" | b"error" | b"struct" | b"enum"
+                        if i + 1 < n && toks[i + 1].kind == TKind::Ident =>
+                    {
+                        let fname = toks[i + 1].slice(ctx.src);
+                        let kind = match kw {
+                            b"struct" => SymKind::Struct,
+                            b"enum" => SymKind::Enum,
+                            b"event" => SymKind::Event,
+                            b"error" => SymKind::ErrorDef,
+                            b"modifier" => SymKind::Modifier,
+                            _ if cur_contract.len > 0 => SymKind::Method,
+                            _ => SymKind::Function,
+                        };
+                        let mut q = i + 2;
+                        let mut is_priv = false;
+                        let mut params = None;
                         while q < n && !matches!(toks[q].kind, TKind::LBrace | TKind::Semi) {
                             if toks[q].kind == TKind::LParen
                                 && let Some(cp) = ctx.lex.close_of(q)
                             {
-                                if open_p.is_none() {
-                                    open_p = Some(q);
-                                    close_p = Some(cp);
+                                if params.is_none() {
+                                    params = Some((q, cp));
                                 }
                                 q = cp + 1;
                                 continue;
                             }
+                            if toks[q].kind == TKind::Ident
+                                && matches!(toks[q].slice(ctx.src), b"private" | b"internal")
+                            {
+                                is_priv = true;
+                            }
                             q += 1;
                         }
-                        let sig_end = toks[(q - 1).max(i)].off + toks[(q - 1).max(i)].len as u32;
-                        let (end_ln, body) = if q < n && toks[q].kind == TKind::LBrace {
-                            let cb = ctx.lex.close_of(q).unwrap_or(q);
-                            (ctx.line(toks[cb].off), Some((q, cb)))
-                        } else {
-                            (decl_ln, None)
-                        };
-                        let sym_id = ctx.emit_sym(
-                            b"constructor",
-                            cur_contract,
-                            t.off,
-                            sig_end,
-                            pending_doc.take(),
-                            b"",
-                            SymKind::Constructor,
-                            SYM_FLAG_EXPORTED,
-                            attr_ln,
-                            decl_ln,
-                            end_ln,
-                            false,
-                        );
-                        if let Some((ob, cb)) = body {
-                            locals.clear();
-                            if let (Some(op), Some(cp)) = (open_p, close_p) {
-                                collect_param_locals(ctx.src, toks, op, cp, &mut locals);
-                            }
-                            scan_body_calls(ctx, sym_id, ob, cb, false, &mut locals);
-                            i = cb + 1;
-                        } else {
-                            i = (q + 1).min(n);
-                        }
-                        pending_doc = None;
-                        pending_doc_line = None;
-                    }
-                    b"function" | b"modifier" | b"event" | b"error" | b"struct" | b"enum" => {
-                        if i + 1 < n && toks[i + 1].kind == TKind::Ident {
-                            let fname = toks[i + 1].slice(ctx.src);
-                            let kind = match kw {
-                                b"struct" => SymKind::Struct,
-                                b"enum" => SymKind::Enum,
-                                b"event" => SymKind::Event,
-                                b"error" => SymKind::ErrorDef,
-                                b"modifier" => SymKind::Modifier,
-                                _ => {
-                                    if cur_contract.len > 0 {
-                                        SymKind::Method
-                                    } else {
-                                        SymKind::Function
-                                    }
-                                }
-                            };
-                            let mut q = i + 2;
-                            let mut is_priv = false;
-                            let mut open_p = None;
-                            let mut close_p = None;
-                            while q < n && !matches!(toks[q].kind, TKind::LBrace | TKind::Semi) {
-                                if toks[q].kind == TKind::LParen
-                                    && let Some(cp) = ctx.lex.close_of(q)
-                                {
-                                    if open_p.is_none() {
-                                        open_p = Some(q);
-                                        close_p = Some(cp);
-                                    }
-                                    q = cp + 1;
-                                    continue;
-                                }
-                                if toks[q].kind == TKind::Ident
-                                    && matches!(toks[q].slice(ctx.src), b"private" | b"internal")
-                                {
-                                    is_priv = true;
-                                }
-                                q += 1;
-                            }
-                            let is_proto = !(q < n && toks[q].kind == TKind::LBrace)
-                                && matches!(kind, SymKind::Function | SymKind::Method);
-                            let sig_end =
-                                toks[(q - 1).max(i + 1)].off + toks[(q - 1).max(i + 1)].len as u32;
-                            let (end_ln, body) = if q < n && toks[q].kind == TKind::LBrace {
-                                let cb = ctx.lex.close_of(q).unwrap_or(q);
-                                (ctx.line(toks[cb].off), Some((q, cb)))
-                            } else {
-                                (decl_ln, None)
-                            };
-                            let sym_id = ctx.emit_sym(
+                        let sig_end =
+                            toks[(q - 1).max(i + 1)].off + toks[(q - 1).max(i + 1)].len as u32;
+                        i = ctx
+                            .emit_callable(
                                 fname,
                                 cur_contract,
                                 t.off,
                                 sig_end,
-                                pending_doc.take(),
-                                b"",
+                                &mut meta,
                                 kind,
-                                (if !is_priv { SYM_FLAG_EXPORTED } else { 0 })
-                                    | (if is_proto { SYM_FLAG_PROTOTYPE } else { 0 }),
+                                if !is_priv { SYM_FLAG_EXPORTED } else { 0 },
                                 attr_ln,
                                 decl_ln,
-                                end_ln,
+                                decl_ln,
+                                q,
+                                params,
                                 fname.starts_with(b"test"),
-                            );
-                            if let Some((ob, cb)) = body {
-                                if matches!(
-                                    kind,
-                                    SymKind::Function | SymKind::Method | SymKind::Modifier
-                                ) {
-                                    locals.clear();
-                                    if let (Some(op), Some(cp)) = (open_p, close_p) {
-                                        collect_param_locals(ctx.src, toks, op, cp, &mut locals);
-                                    }
-                                    scan_body_calls(
-                                        ctx,
-                                        sym_id,
-                                        ob,
-                                        cb,
-                                        fname.starts_with(b"test"),
-                                        &mut locals,
-                                    );
-                                }
-                                i = cb + 1;
-                            } else {
-                                i = (q + 1).min(n);
-                            }
-                        } else {
-                            i += 1;
-                        }
-                        pending_doc = None;
-                        pending_doc_line = None;
+                                &mut locals,
+                            )
+                            .max(i + 2)
+                            .min(n);
                     }
                     _ => {
-                        pending_doc = None;
-                        pending_doc_line = None;
+                        meta.clear();
                         i += 1;
                     }
                 }
             }
             _ => {
                 if matches!(t.kind, TKind::LBrace | TKind::RBrace | TKind::Semi) {
-                    pending_doc = None;
-                    pending_doc_line = None;
+                    meta.clear();
                 }
                 i += 1;
             }

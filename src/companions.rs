@@ -2,77 +2,66 @@
 //! (`ctags`, `readtags`, `git`). `zmap` works 100% standalone with zero companions installed.
 
 use std::{
-    env,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
 
-use crate::wrapper::{ShimKind, find_real_tool};
+use crate::wrapper::{ShimKind, find_in_search_paths, find_real_tool};
 
 #[derive(Clone, Debug)]
-pub struct CompanionStatus {
+pub(crate) struct CompanionStatus {
     pub name: &'static str,
     pub path: Option<PathBuf>,
     pub version_line: String,
 }
 
-pub fn which_executable(bin_name: &str) -> Option<PathBuf> {
-    if let Some(path_os) = env::var_os("PATH") {
-        for dir in env::split_paths(&path_os) {
-            #[cfg(windows)]
-            let cand = dir.join(format!("{bin_name}.exe"));
-            #[cfg(not(windows))]
-            let cand = dir.join(bin_name);
-            if crate::sys::is_executable_file(&cand) {
-                return Some(cand);
-            }
-        }
-    }
-    if let Some(home) = crate::sys::user_home_dir() {
-        #[cfg(windows)]
-        let cand = home.join(".local\\bin").join(format!("{bin_name}.exe"));
-        #[cfg(not(windows))]
-        let cand = home.join(".local/bin").join(bin_name);
-        if crate::sys::is_executable_file(&cand) {
-            return Some(cand);
-        }
-    }
-    #[cfg(unix)]
-    for dir in ["/usr/local/bin", "/usr/bin"] {
-        let cand = Path::new(dir).join(bin_name);
-        if crate::sys::is_executable_file(&cand) {
-            return Some(cand);
-        }
-    }
-    None
+fn which_executable(bin_name: &str) -> Option<PathBuf> {
+    find_in_search_paths(&[bin_name], true, crate::sys::is_executable_file)
 }
 
 fn probe_version(path: &Path) -> String {
     Command::new(path)
         .arg("--version")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
         .output()
         .ok()
         .and_then(|o| String::from_utf8(o.stdout).ok())
         .and_then(|s| s.lines().next().map(|l| l.trim().to_string()))
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "installed".to_string())
 }
 
-pub fn detect_companions() -> Vec<CompanionStatus> {
-    let mut out = Vec::with_capacity(6);
-    for &zen_bin in &["zgit", "zf", "zrg"] {
-        let p = which_executable(zen_bin);
-        let ver = p.as_deref().map(probe_version).unwrap_or_default();
-        out.push(CompanionStatus { name: zen_bin, path: p, version_line: ver });
-    }
-    for (label, kind) in
-        [("ctags (real)", ShimKind::Ctags), ("readtags (real)", ShimKind::Readtags)]
-    {
-        let p = find_real_tool(kind);
-        let ver = p.as_deref().map(probe_version).unwrap_or_default();
-        out.push(CompanionStatus { name: label, path: p, version_line: ver });
-    }
-    let git_p = which_executable("git");
-    let git_ver = git_p.as_deref().map(probe_version).unwrap_or_default();
-    out.push(CompanionStatus { name: "git", path: git_p, version_line: git_ver });
-    out
+pub(crate) fn detect_companions() -> Vec<CompanionStatus> {
+    type Spec = (&'static str, Option<ShimKind>);
+    const SPECS: [Spec; 6] = [
+        ("zgit", None),
+        ("zf", None),
+        ("zrg", None),
+        ("ctags (real)", Some(ShimKind::Ctags)),
+        ("readtags (real)", Some(ShimKind::Readtags)),
+        ("git", None),
+    ];
+    std::thread::scope(|s| {
+        let handles: Vec<_> = SPECS
+            .into_iter()
+            .map(|(name, shim)| {
+                s.spawn(move || {
+                    let path = shim.map_or_else(|| which_executable(name), find_real_tool);
+                    let version_line = path.as_deref().map(probe_version).unwrap_or_default();
+                    CompanionStatus { name, path, version_line }
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join().unwrap_or(CompanionStatus {
+                    name: "unknown",
+                    path: None,
+                    version_line: String::new(),
+                })
+            })
+            .collect()
+    })
 }

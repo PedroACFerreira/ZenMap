@@ -17,8 +17,8 @@ use memmap2::Mmap;
 
 use crate::{
     auth::{
-        AuthKey, fnv1a_128, hex128, keyed_fast_hash64, load_or_create_auth_key, random_build_tag,
-        siphash24_keyed,
+        AuthKey, fast_racy_hash31, fnv1a_128, hex128, keyed_fast_hash64, load_or_create_auth_key,
+        random_build_tag, siphash24_keyed,
     },
     git::WorkspaceInfo,
     index::{
@@ -39,6 +39,20 @@ pub struct OpenIndexResult {
     pub cache_dir: PathBuf,
     pub rebuilt: bool,
     pub build_stats: Option<BuildStats>,
+}
+
+impl OpenIndexResult {
+    #[inline]
+    fn warm(ws: WorkspaceInfo, index: MappedIndex, cp: CachePaths) -> Self {
+        Self {
+            ws,
+            index,
+            index_path: cp.index_path,
+            cache_dir: cp.cache_dir,
+            rebuilt: false,
+            build_stats: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -74,18 +88,13 @@ fn path_hash128(p: &Path) -> u128 {
     }
 }
 
-pub fn cache_paths_for(ws: &WorkspaceInfo) -> io::Result<CachePaths> {
-    cache_paths_for_in(ws, None)
-}
-
 pub fn cache_paths_for_in(
     ws: &WorkspaceInfo,
     cache_override: Option<&Path>,
 ) -> io::Result<CachePaths> {
-    let cache_dir = sys::ensure_cache_root_or(cache_override)?;
+    let cache_dir = sys::cache_root_or(cache_override)?;
     let ws_hash = hex128(path_hash128(&ws.root));
-    let is_scratch = is_scratch_like_path(&ws.root);
-    let prefix = if is_scratch { "ws_tmp_" } else { "ws_" };
+    let prefix = if is_scratch_like_path(&ws.root) { "ws_tmp_" } else { "ws_" };
     let index_stem = format!("{prefix}{}", &ws_hash[..24]);
     let index_path = cache_dir.join(format!("{index_stem}.zmi"));
     let dirs_path = cache_dir.join(format!("{index_stem}.dirs"));
@@ -119,37 +128,17 @@ const DIRS_HDR_BYTES: usize = 88;
 const STAMP_REC_BYTES: usize = 40;
 
 #[inline]
-pub(crate) fn content_racy_tag(bytes: &[u8]) -> u32 {
-    crate::auth::fast_racy_hash31(bytes)
-}
-
-#[inline]
 pub(crate) fn git_oid_racy_tag(oid: &[u8; 20]) -> u32 {
-    let v = u32::from_le_bytes([oid[0], oid[1], oid[2], oid[3]]) | 0x8000_0000;
+    let v = sys::le_u32(oid, 0) | 0x8000_0000;
     if v >= crate::git::RACY_TAG_STAT_ONLY { v & 0xFFFF_FFF0 } else { v }
 }
 
 fn current_git_exclude_metas(ws: &WorkspaceInfo) -> [Option<(PathBuf, FileMeta)>; 2] {
-    let mut out = [None, None];
-    if let Some(gd) = &ws.git_dir {
-        let excl = gd.join("info/exclude");
-        if let Ok(m) = stat_nofollow(&excl)
-            && m.is_reg
-        {
-            out[0] = Some((excl, m));
-        }
-    }
-    if let Some(cd) = &ws.common_git_dir
-        && ws.git_dir.as_ref() != Some(cd)
-    {
-        let excl = cd.join("info/exclude");
-        if let Ok(m) = stat_nofollow(&excl)
-            && m.is_reg
-        {
-            out[1] = Some((excl, m));
-        }
-    }
-    out
+    crate::git::git_exclude_paths(ws).map(|opt| {
+        let excl = opt?;
+        let m = stat_nofollow(&excl).ok()?;
+        m.is_reg.then_some((excl, m))
+    })
 }
 
 fn encode_exclude_digest(metas: &[Option<FileMeta>; 2], auth_key: &AuthKey) -> (u8, u64) {
@@ -167,6 +156,28 @@ fn encode_exclude_digest(metas: &[Option<FileMeta>; 2], auth_key: &AuthKey) -> (
         }
     }
     (mask, siphash24_keyed(auth_key, &buf))
+}
+
+#[inline]
+fn push_stamp_rec(
+    payload: &mut Vec<u8>,
+    mtime: (i64, u32),
+    size: u32,
+    ino_lo: u32,
+    ch: u32,
+    rtag: u32,
+    loc: (u32, u32, u16),
+) {
+    payload.extend_from_slice(&mtime.0.to_le_bytes());
+    payload.extend_from_slice(&mtime.1.to_le_bytes());
+    payload.extend_from_slice(&size.to_le_bytes());
+    payload.extend_from_slice(&ino_lo.to_le_bytes());
+    payload.extend_from_slice(&ch.to_le_bytes());
+    payload.extend_from_slice(&rtag.to_le_bytes());
+    payload.extend_from_slice(&loc.0.to_le_bytes());
+    payload.extend_from_slice(&loc.1.to_le_bytes());
+    payload.extend_from_slice(&loc.2.to_le_bytes());
+    payload.extend_from_slice(&0u16.to_le_bytes());
 }
 
 /// Stages a zero-copy `Mmap`-able flat freshness table (`ZMAPDIR8`) bound to `file_id_tag` with
@@ -193,9 +204,7 @@ pub(crate) fn stage_watched_dirs_snapshot(
     let mut str_arena: Vec<u8> = Vec::with_capacity(rel_dirs.len() * 28 + 8_192);
     // 2,048-slot direct-mapped memo `(tag, off, len)` deduplicating leaf basenames (`file_0.rs\0`, `mod.rs\0`)
     let mut leaf_memo: Box<[(u32, u32, u16); 2048]> = Box::new([(0u32, 0u32, 0u16); 2048]);
-    let mut dir_cnt = 0u32;
-    let mut file_cnt = 0u32;
-    let mut aux_cnt = 0u32;
+    let (mut dir_cnt, mut file_cnt, mut aux_cnt) = (0u32, 0u32, 0u32);
 
     let mut intern_leaf = |leaf: &[u8], str_arena: &mut Vec<u8>| -> Option<(u32, u16)> {
         let len_u16 = u16::try_from(leaf.len()).ok()?;
@@ -229,24 +238,20 @@ pub(crate) fn stage_watched_dirs_snapshot(
         let off = u32::try_from(str_arena.len()).ok()?;
         str_arena.extend_from_slice(d.as_bytes());
         str_arena.push(0);
-        payload.extend_from_slice(&dm.mtime_sec.to_le_bytes());
-        payload.extend_from_slice(&dm.mtime_nsec.to_le_bytes());
-        payload.extend_from_slice(&u32::MAX.to_le_bytes());
-        payload.extend_from_slice(&(dm.ino as u32).to_le_bytes());
-        payload.extend_from_slice(&dm.ctime_hash().to_le_bytes());
-        payload.extend_from_slice(&dtag.to_le_bytes());
-        payload.extend_from_slice(&u32::MAX.to_le_bytes());
-        payload.extend_from_slice(&off.to_le_bytes());
-        payload.extend_from_slice(&(d.len() as u16).to_le_bytes());
-        payload.extend_from_slice(&0u16.to_le_bytes());
+        push_stamp_rec(
+            &mut payload,
+            (dm.mtime_sec, dm.mtime_nsec),
+            u32::MAX,
+            dm.ino as u32,
+            dm.ctime_hash(),
+            *dtag,
+            (u32::MAX, off, d.len() as u16),
+        );
         dir_cnt += 1;
     }
 
     let mut resolve_parent_and_leaf = |rel_str: &str| -> Option<(u32, u32, u16)> {
-        let (parent_str, leaf_str) = match rel_str.rsplit_once('/') {
-            Some((p, l)) => (p, l),
-            None => ("", rel_str),
-        };
+        let (parent_str, leaf_str) = rel_str.rsplit_once('/').unwrap_or(("", rel_str));
         if !leaf_str.is_empty()
             && leaf_str != "."
             && leaf_str != ".."
@@ -264,27 +269,23 @@ pub(crate) fn stage_watched_dirs_snapshot(
 
     for (fid, df) in disk_files.iter().enumerate() {
         let s = df.path.off as usize;
-        let e = s + df.path.len as usize;
-        let rel = &interner_buf[s..e];
-        let Ok(rel_str) = std::str::from_utf8(rel) else {
-            return None;
-        };
+        let rel = &interner_buf[s..s + df.path.len as usize];
+        let Ok(rel_str) = std::str::from_utf8(rel) else { return None };
         if rel.is_empty() || rel.len() > u16::MAX as usize || sys::is_invalid_rel_path(rel_str) {
             return None;
         }
-        let (p_id, off, s_len) = resolve_parent_and_leaf(rel_str)?;
+        let loc = resolve_parent_and_leaf(rel_str)?;
         let ch = file_ctime_hashes.get(fid).copied().unwrap_or(0);
         let rtag = file_racy_tags.get(fid).copied().unwrap_or(u32::MAX);
-        payload.extend_from_slice(&df.mtime_sec.to_le_bytes());
-        payload.extend_from_slice(&df.mtime_nsec.to_le_bytes());
-        payload.extend_from_slice(&df.size.to_le_bytes());
-        payload.extend_from_slice(&df.ino_lo.to_le_bytes());
-        payload.extend_from_slice(&ch.to_le_bytes());
-        payload.extend_from_slice(&rtag.to_le_bytes());
-        payload.extend_from_slice(&p_id.to_le_bytes());
-        payload.extend_from_slice(&off.to_le_bytes());
-        payload.extend_from_slice(&s_len.to_le_bytes());
-        payload.extend_from_slice(&0u16.to_le_bytes());
+        push_stamp_rec(
+            &mut payload,
+            (df.mtime_sec, df.mtime_nsec),
+            df.size,
+            df.ino_lo,
+            ch,
+            rtag,
+            loc,
+        );
         file_cnt += 1;
     }
 
@@ -292,18 +293,17 @@ pub(crate) fn stage_watched_dirs_snapshot(
         if af.is_empty() || af.len() > u16::MAX as usize || sys::is_invalid_rel_path(af) {
             return None;
         }
-        let (p_id, off, s_len) = resolve_parent_and_leaf(af)?;
+        let loc = resolve_parent_and_leaf(af)?;
         let clamped_sz = am.size.min((u32::MAX - 1) as u64) as u32;
-        payload.extend_from_slice(&am.mtime_sec.to_le_bytes());
-        payload.extend_from_slice(&am.mtime_nsec.to_le_bytes());
-        payload.extend_from_slice(&clamped_sz.to_le_bytes());
-        payload.extend_from_slice(&(am.ino as u32).to_le_bytes());
-        payload.extend_from_slice(&am.ctime_hash().to_le_bytes());
-        payload.extend_from_slice(&atag.to_le_bytes());
-        payload.extend_from_slice(&p_id.to_le_bytes());
-        payload.extend_from_slice(&off.to_le_bytes());
-        payload.extend_from_slice(&s_len.to_le_bytes());
-        payload.extend_from_slice(&0u16.to_le_bytes());
+        push_stamp_rec(
+            &mut payload,
+            (am.mtime_sec, am.mtime_nsec),
+            clamped_sz,
+            am.ino as u32,
+            am.ctime_hash(),
+            *atag,
+            loc,
+        );
         aux_cnt += 1;
     }
     drop(resolve_parent_and_leaf);
@@ -343,7 +343,6 @@ pub(crate) fn stage_watched_dirs_snapshot(
     use std::io::{BufWriter, Write};
     let mut bw = BufWriter::with_capacity(64 * 1024, f);
     if bw.write_all(&hdr).is_ok() && bw.write_all(&payload).is_ok() && bw.flush().is_ok() {
-        drop(bw);
         Some(tmp)
     } else {
         drop(bw);
@@ -378,6 +377,24 @@ fn is_racy_stamp(
     exp_total >= lo_total && exp_total <= hi_total
 }
 
+fn verify_locked_identity(lf: &fs::File, lock_path: &Path) -> bool {
+    if sys::try_lock_exclusive(lf).is_err() {
+        return false;
+    }
+    #[cfg(not(windows))]
+    {
+        let (Ok(fd_m), Ok(path_m)) = (lf.metadata(), stat_nofollow(lock_path)) else {
+            return false;
+        };
+        if !sys::same_file_identity(&fd_m, &path_m) {
+            return false;
+        }
+    }
+    #[cfg(windows)]
+    let _ = lock_path;
+    true
+}
+
 /// Returns `true` if every watched directory, every indexed file, and every ignore file still
 /// matches disk metadata (using per-worker cached parent directory FDs + zero-copy NUL-terminated
 /// leaf `fstatat` so 50,000-file deep monorepos verify in ~1.5–2.5 ms).
@@ -399,42 +416,35 @@ pub fn is_index_fresh(
     if mmap.len() < DIRS_HDR_BYTES || &mmap[0..8] != DIRS_MAGIC {
         return Ok(false);
     }
-    let stored_hdr_mac = u64::from_le_bytes(mmap[80..88].try_into().unwrap());
-    if (siphash24_keyed(auth_key, &mmap[0..80]) ^ stored_hdr_mac) != 0 {
+    if (siphash24_keyed(auth_key, &mmap[0..80]) ^ sys::le_u64(&mmap, 80)) != 0 {
         return Ok(false);
     }
-    let stamp_tag = u64::from_le_bytes(mmap[64..72].try_into().unwrap());
+    let stamp_tag = sys::le_u64(&mmap, 64);
     if stamp_tag != idx.trailer.file_id_tag {
         return Ok(false);
     }
-    let stored_body_mac = u64::from_le_bytes(mmap[72..80].try_into().unwrap());
     let actual_body_mac =
         keyed_fast_hash64(auth_key, DIRS_BODY_DOMAIN ^ stamp_tag, &mmap[DIRS_HDR_BYTES..]);
-    if (actual_body_mac ^ stored_body_mac) != 0 {
+    if (actual_body_mac ^ sys::le_u64(&mmap, 72)) != 0 {
         return Ok(false);
     }
-    let dir_cnt = u32::from_le_bytes(mmap[8..12].try_into().unwrap()) as usize;
-    let file_cnt = u32::from_le_bytes(mmap[12..16].try_into().unwrap()) as usize;
-    let aux_cnt = u32::from_le_bytes(mmap[16..20].try_into().unwrap()) as usize;
+    let dir_cnt = sys::le_u32(&mmap, 8) as usize;
+    let file_cnt = sys::le_u32(&mmap, 12) as usize;
+    let aux_cnt = sys::le_u32(&mmap, 16) as usize;
     if file_cnt != idx.trailer.files.count as usize {
         return Ok(false);
     }
 
-    let start_sec = i64::from_le_bytes(mmap[32..40].try_into().unwrap());
-    let start_ns = u32::from_le_bytes(mmap[40..44].try_into().unwrap());
-    let finish_ns = u32::from_le_bytes(mmap[44..48].try_into().unwrap());
-    let finish_sec = i64::from_le_bytes(mmap[48..56].try_into().unwrap());
-    let exp_excl_tags = [
-        u32::from_le_bytes(mmap[56..60].try_into().unwrap()),
-        u32::from_le_bytes(mmap[60..64].try_into().unwrap()),
-    ];
-    let exp_excl_mask = mmap[20];
-    let exp_excl_digest = u64::from_le_bytes(mmap[24..32].try_into().unwrap());
+    let start_sec = sys::le_i64(&mmap, 32);
+    let start_ns = sys::le_u32(&mmap, 40);
+    let finish_ns = sys::le_u32(&mmap, 44);
+    let finish_sec = sys::le_i64(&mmap, 48);
+    let exp_excl_tags = [sys::le_u32(&mmap, 56), sys::le_u32(&mmap, 60)];
     let cur_excl = current_git_exclude_metas(ws);
     let plain_cur_excl =
         [cur_excl[0].as_ref().map(|(_, m)| *m), cur_excl[1].as_ref().map(|(_, m)| *m)];
     let (cur_mask, cur_digest) = encode_exclude_digest(&plain_cur_excl, auth_key);
-    if cur_mask != exp_excl_mask || (cur_digest ^ exp_excl_digest) != 0 {
+    if cur_mask != mmap[20] || (cur_digest ^ sys::le_u64(&mmap, 24)) != 0 {
         return Ok(false);
     }
     let mut had_racy_excl = false;
@@ -451,14 +461,29 @@ pub fn is_index_fresh(
                 finish_ns,
             ) {
                 had_racy_excl = true;
-                if exp_excl_tags[slot] == u32::MAX {
+                let exp_tag = exp_excl_tags[slot];
+                if exp_tag == u32::MAX {
                     return Ok(false);
                 }
-                let Ok(raw) = sys::read_source_bounded(excl_path, 1 << 20) else {
-                    return Ok(false);
-                };
-                if content_racy_tag(&raw) != exp_excl_tags[slot] {
-                    return Ok(false);
+                match sys::read_source_bounded(excl_path, 1 << 20) {
+                    Ok(raw) => {
+                        if exp_tag == crate::git::RACY_TAG_UNREADABLE
+                            || fast_racy_hash31(&raw) != exp_tag
+                        {
+                            return Ok(false);
+                        }
+                    }
+                    Err(e) => {
+                        let unreadable = matches!(
+                            e.kind(),
+                            io::ErrorKind::PermissionDenied
+                                | io::ErrorKind::InvalidData
+                                | io::ErrorKind::InvalidInput
+                        );
+                        if !unreadable || exp_tag != crate::git::RACY_TAG_UNREADABLE {
+                            return Ok(false);
+                        }
+                    }
                 }
             }
         }
@@ -485,22 +510,17 @@ pub fn is_index_fresh(
                       max_sec: &mut i64|
      -> bool {
         let p = i * STAMP_REC_BYTES;
-        let exp_sec = i64::from_le_bytes(recs[p..p + 8].try_into().unwrap());
-        let exp_ns = u32::from_le_bytes(recs[p + 8..p + 12].try_into().unwrap());
-        let f_sz = u32::from_le_bytes(recs[p + 12..p + 16].try_into().unwrap()) as u64;
-        let f_ino = u32::from_le_bytes(recs[p + 16..p + 20].try_into().unwrap());
-        let exp_ch = u32::from_le_bytes(recs[p + 20..p + 24].try_into().unwrap());
-        let racy_tag = u32::from_le_bytes(recs[p + 24..p + 28].try_into().unwrap());
-        let parent_id = u32::from_le_bytes(recs[p + 28..p + 32].try_into().unwrap());
-        let off = u32::from_le_bytes(recs[p + 32..p + 36].try_into().unwrap()) as usize;
-        let len = u16::from_le_bytes(recs[p + 36..p + 38].try_into().unwrap()) as usize;
-        let Some(end_str) = off.checked_add(len) else {
-            return false;
-        };
-        if end_str >= str_arena.len() || str_arena[end_str] != 0 {
-            return false;
-        }
-        if i >= dir_cnt && len == 0 {
+        let exp_sec = sys::le_i64(recs, p);
+        let exp_ns = sys::le_u32(recs, p + 8);
+        let f_sz = sys::le_u32(recs, p + 12) as u64;
+        let f_ino = sys::le_u32(recs, p + 16);
+        let exp_ch = sys::le_u32(recs, p + 20);
+        let racy_tag = sys::le_u32(recs, p + 24);
+        let parent_id = sys::le_u32(recs, p + 28);
+        let off = sys::le_u32(recs, p + 32) as usize;
+        let len = sys::le_u16(recs, p + 36) as usize;
+        let Some(end_str) = off.checked_add(len) else { return false };
+        if end_str >= str_arena.len() || str_arena[end_str] != 0 || (i >= dir_cnt && len == 0) {
             return false;
         }
         let nul_str = &str_arena[off..=end_str];
@@ -510,11 +530,9 @@ pub fn is_index_fresh(
                 return false;
             }
             let dp = did * STAMP_REC_BYTES;
-            let d_off = u32::from_le_bytes(recs[dp + 32..dp + 36].try_into().unwrap()) as usize;
-            let d_len = u16::from_le_bytes(recs[dp + 36..dp + 38].try_into().unwrap()) as usize;
-            let Some(d_end) = d_off.checked_add(d_len) else {
-                return false;
-            };
+            let d_off = sys::le_u32(recs, dp + 32) as usize;
+            let d_len = sys::le_u16(recs, dp + 36) as usize;
+            let Some(d_end) = d_off.checked_add(d_len) else { return false };
             if d_end >= str_arena.len() || str_arena[d_end] != 0 {
                 return false;
             }
@@ -537,11 +555,8 @@ pub fn is_index_fresh(
                 && ino_ok
                 && m.ctime_hash() == exp_ch
         } else {
-            let cmp_sz = if i >= dir_cnt + file_cnt {
-                m.size.min((u32::MAX - 1) as u64)
-            } else {
-                m.size
-            };
+            let cmp_sz =
+                if i >= dir_cnt + file_cnt { m.size.min((u32::MAX - 1) as u64) } else { m.size };
             m.is_reg
                 && m.mtime_sec == exp_sec
                 && m.mtime_nsec == exp_ns
@@ -563,9 +578,7 @@ pub fn is_index_fresh(
         if racy_tag == crate::git::RACY_TAG_STAT_ONLY {
             return true;
         }
-        let Ok(str_part) = std::str::from_utf8(&str_arena[off..end_str]) else {
-            return false;
-        };
+        let Ok(str_part) = std::str::from_utf8(&str_arena[off..end_str]) else { return false };
         let joined_rel: String;
         let rel: &str = if let Some(dir_nul) = dir_nul_opt {
             let Ok(d_str) = std::str::from_utf8(&dir_nul[..dir_nul.len() - 1]) else {
@@ -616,7 +629,7 @@ pub fn is_index_fresh(
             let cur_tag = if (racy_tag & 0x8000_0000) != 0 {
                 git_oid_racy_tag(&crate::auth::git_blob_sha1(racy_buf))
             } else {
-                content_racy_tag(racy_buf)
+                fast_racy_hash31(racy_buf)
             };
             cur_tag == racy_tag
         }
@@ -625,9 +638,7 @@ pub fn is_index_fresh(
     let (fresh, had_racy, max_sec) = if total <= 1024 {
         let mut dir_cache = sys::ParentDirFdCache::new();
         let mut racy_buf = Vec::new();
-        let mut saw_racy = had_racy_excl;
-        let mut max_s = max_excl_sec;
-        let mut ok = true;
+        let (mut saw_racy, mut max_s, mut ok) = (had_racy_excl, max_excl_sec, true);
         for i in 0..total {
             if !check_item(i, &mut dir_cache, &mut racy_buf, &mut saw_racy, &mut max_s) {
                 ok = false;
@@ -646,15 +657,13 @@ pub fn is_index_fresh(
         let worker = || {
             let mut dir_cache = sys::ParentDirFdCache::new();
             let mut racy_buf = Vec::new();
-            let mut local_racy = false;
-            let mut local_max = i64::MIN;
+            let (mut local_racy, mut local_max) = (false, i64::MIN);
             while !stale.load(Ordering::Relaxed) {
                 let base = next.fetch_add(512, Ordering::Relaxed);
                 if base >= total {
                     break;
                 }
-                let end = (base + 512).min(total);
-                for i in base..end {
+                for i in base..(base + 512).min(total) {
                     if !check_item(
                         i,
                         &mut dir_cache,
@@ -692,15 +701,14 @@ pub fn is_index_fresh(
         let hi_win = finish_sec.max(start_sec);
         if now_sec > hi_win.saturating_add(2) && max_sec < now_sec.saturating_sub(2) {
             let lock_path = dirs_path.with_extension("lock");
-            if let Ok(lf) = sys::open_private_rw(&lock_path, false)
-                && sys::try_lock_exclusive(&lf).is_ok()
+            if let Ok(lf) = open_existing_lock_nofollow(&lock_path)
+                && verify_locked_identity(&lf, &lock_path)
                 && stat_nofollow(dirs_path).is_ok_and(|cur_m| cur_m.same_version_as(&meta))
             {
                 let mut updated = mmap.to_vec();
                 drop(mmap);
                 updated[32..40].copy_from_slice(&now_sec.to_le_bytes());
-                updated[40..44].copy_from_slice(&0u32.to_le_bytes());
-                updated[44..48].copy_from_slice(&0u32.to_le_bytes());
+                updated[40..48].fill(0);
                 updated[48..56].copy_from_slice(&now_sec.to_le_bytes());
                 let hdr_mac = siphash24_keyed(auth_key, &updated[0..80]);
                 updated[80..88].copy_from_slice(&hdr_mac.to_le_bytes());
@@ -711,6 +719,46 @@ pub fn is_index_fresh(
     }
 
     Ok(fresh)
+}
+
+fn load_auth_key_lazy_mkdir(cache_dir: &Path) -> io::Result<AuthKey> {
+    match load_or_create_auth_key(cache_dir) {
+        Ok(k) => Ok(k),
+        Err(e) => {
+            sys::create_private_dir_all(cache_dir)?;
+            Err(e)
+        }
+    }
+}
+
+fn verify_or_retry_locked(
+    ws: &WorkspaceInfo,
+    cp: &CachePaths,
+    auth_key: &AuthKey,
+    lock: &mut Option<fs::File>,
+    mut seen_tag: Option<u64>,
+    reject_tag: Option<u64>,
+) -> io::Result<Option<MappedIndex>> {
+    for attempt in 0..3 {
+        if let Ok(idx) = MappedIndex::open(&cp.index_path, auth_key)
+            && Some(idx.trailer.file_id_tag) != reject_tag
+        {
+            if attempt < 2 && Some(idx.trailer.file_id_tag) != seen_tag {
+                seen_tag = Some(idx.trailer.file_id_tag);
+                *lock = None;
+                if matches!(is_index_fresh(ws, &idx, &cp.dirs_path, auth_key), Ok(true)) {
+                    return Ok(Some(idx));
+                }
+                *lock = Some(sys::acquire_exclusive_lock(&cp.lock_path)?);
+                continue;
+            } else if matches!(is_index_fresh(ws, &idx, &cp.dirs_path, auth_key), Ok(true)) {
+                *lock = None;
+                return Ok(Some(idx));
+            }
+        }
+        break;
+    }
+    Ok(None)
 }
 
 /// Opens a fresh authenticated `MappedIndex` for `target_dir`, building or rebuilding under a
@@ -724,81 +772,36 @@ pub fn open_or_build_index_in(
     force_rebuild: bool,
     cache_override: Option<&Path>,
 ) -> io::Result<OpenIndexResult> {
-    let canon = fs::canonicalize(target_dir)?;
-    let check_dir = if canon.is_file() { canon.parent().unwrap_or(&canon) } else { &canon };
-    if is_umbrella_dir(check_dir) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "refusing to index broad umbrella directory '{}' without a project root; cd into a project first",
-                check_dir.display()
-            ),
-        ));
-    }
-
-    let ws = crate::git::discover_workspace(&canon)?;
+    let ws = crate::git::discover_workspace(target_dir)?;
     if is_umbrella_dir(&ws.root) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
-                "refusing to index broad umbrella directory '{}'; cd into a project repository first",
+                "refusing to index broad umbrella directory '{}' without a project root; cd into a project first",
                 ws.root.display()
             ),
         ));
     }
 
     let cp = cache_paths_for_in(&ws, cache_override)?;
-    let auth_key = load_or_create_auth_key(&cp.cache_dir)?;
+    let auth_key = load_auth_key_lazy_mkdir(&cp.cache_dir)?;
 
     let mut prev_tag: Option<u64> = None;
     if !force_rebuild && let Ok(idx) = MappedIndex::open(&cp.index_path, &auth_key) {
         prev_tag = Some(idx.trailer.file_id_tag);
         if matches!(is_index_fresh(&ws, &idx, &cp.dirs_path, &auth_key), Ok(true)) {
-            return Ok(OpenIndexResult {
-                ws,
-                index: idx,
-                index_path: cp.index_path,
-                cache_dir: cp.cache_dir,
-                rebuilt: false,
-                build_stats: None,
-            });
+            return Ok(OpenIndexResult::warm(ws, idx, cp));
         }
     }
 
+    sys::create_private_dir_all(&cp.cache_dir)?;
     // Acquire singleflight lock so 100–500 concurrent agents in the same worktree build ONCE!
-    let mut lock = sys::acquire_exclusive_lock(&cp.lock_path)?;
+    let mut lock = Some(sys::acquire_exclusive_lock(&cp.lock_path)?);
 
-    if !force_rebuild {
-        for attempt in 0..3 {
-            if let Ok(idx) = MappedIndex::open(&cp.index_path, &auth_key) {
-                if attempt < 2 && Some(idx.trailer.file_id_tag) != prev_tag {
-                    prev_tag = Some(idx.trailer.file_id_tag);
-                    drop(lock);
-                    if matches!(is_index_fresh(&ws, &idx, &cp.dirs_path, &auth_key), Ok(true)) {
-                        return Ok(OpenIndexResult {
-                            ws,
-                            index: idx,
-                            index_path: cp.index_path,
-                            cache_dir: cp.cache_dir,
-                            rebuilt: false,
-                            build_stats: None,
-                        });
-                    }
-                    lock = sys::acquire_exclusive_lock(&cp.lock_path)?;
-                    continue;
-                } else if matches!(is_index_fresh(&ws, &idx, &cp.dirs_path, &auth_key), Ok(true)) {
-                    return Ok(OpenIndexResult {
-                        ws,
-                        index: idx,
-                        index_path: cp.index_path,
-                        cache_dir: cp.cache_dir,
-                        rebuilt: false,
-                        build_stats: None,
-                    });
-                }
-            }
-            break;
-        }
+    if !force_rebuild
+        && let Some(idx) = verify_or_retry_locked(&ws, &cp, &auth_key, &mut lock, prev_tag, None)?
+    {
+        return Ok(OpenIndexResult::warm(ws, idx, cp));
     }
 
     let res = build_locked(&ws, &cp, &auth_key, force_rebuild);
@@ -811,49 +814,19 @@ pub fn rebuild_after_corruption(
     ws: &WorkspaceInfo,
     corrupt_file_id_tag: u64,
 ) -> io::Result<OpenIndexResult> {
-    rebuild_after_corruption_in(ws, corrupt_file_id_tag, None)
-}
-
-pub fn rebuild_after_corruption_in(
-    ws: &WorkspaceInfo,
-    corrupt_file_id_tag: u64,
-    cache_override: Option<&Path>,
-) -> io::Result<OpenIndexResult> {
-    let cp = cache_paths_for_in(ws, cache_override)?;
-    let auth_key = load_or_create_auth_key(&cp.cache_dir)?;
-    let mut lock = sys::acquire_exclusive_lock(&cp.lock_path)?;
-    let mut seen_tag = corrupt_file_id_tag;
-    for attempt in 0..3 {
-        if let Ok(idx) = MappedIndex::open(&cp.index_path, &auth_key)
-            && idx.trailer.file_id_tag != corrupt_file_id_tag
-        {
-            if attempt < 2 && idx.trailer.file_id_tag != seen_tag {
-                seen_tag = idx.trailer.file_id_tag;
-                drop(lock);
-                if matches!(is_index_fresh(ws, &idx, &cp.dirs_path, &auth_key), Ok(true)) {
-                    return Ok(OpenIndexResult {
-                        ws: ws.clone(),
-                        index: idx,
-                        index_path: cp.index_path,
-                        cache_dir: cp.cache_dir,
-                        rebuilt: false,
-                        build_stats: None,
-                    });
-                }
-                lock = sys::acquire_exclusive_lock(&cp.lock_path)?;
-                continue;
-            } else if matches!(is_index_fresh(ws, &idx, &cp.dirs_path, &auth_key), Ok(true)) {
-                return Ok(OpenIndexResult {
-                    ws: ws.clone(),
-                    index: idx,
-                    index_path: cp.index_path,
-                    cache_dir: cp.cache_dir,
-                    rebuilt: false,
-                    build_stats: None,
-                });
-            }
-        }
-        break;
+    let cp = cache_paths_for_in(ws, None)?;
+    let auth_key = load_auth_key_lazy_mkdir(&cp.cache_dir)?;
+    sys::create_private_dir_all(&cp.cache_dir)?;
+    let mut lock = Some(sys::acquire_exclusive_lock(&cp.lock_path)?);
+    if let Some(idx) = verify_or_retry_locked(
+        ws,
+        &cp,
+        &auth_key,
+        &mut lock,
+        Some(corrupt_file_id_tag),
+        Some(corrupt_file_id_tag),
+    )? {
+        return Ok(OpenIndexResult::warm(ws.clone(), idx, cp));
     }
     let res = build_locked(ws, &cp, &auth_key, true);
     drop(lock);
@@ -903,24 +876,72 @@ pub struct CacheSummary {
 /// Strict whitelist: `prune_cache_dir` ONLY inspects or unlinks ZenMap's own cache artifacts,
 /// never touching unrelated user files even if `ZMAP_CACHE_DIR` points at a shared folder.
 fn is_managed_zmap_cache_file(name: &str) -> bool {
+    if matches!(
+        name,
+        "zmap.key"
+            | "zmap.key.lock"
+            | "gc.lock"
+            | "stats.json"
+            | "stats.lock"
+            | "autoupdate.stamp"
+            | "autoupdate.lock"
+    ) {
+        return false;
+    }
     if name.starts_with("ws_") || name.starts_with("wtpool_") {
-        return name.ends_with(".zmi")
-            || name.ends_with(".dirs")
-            || name.ends_with(".zmp")
-            || name.ends_with(".lock")
+        return [".zmi", ".dirs", ".zmp", ".lock"].iter().any(|s| name.ends_with(s))
             || name.contains(".tmp.")
             || name.contains(".retire.");
     }
-    name.starts_with("dirs.tmp.")
-        || name.starts_with("dirs.zmap.tmp.")
-        || name.starts_with("dirs_age.")
-        || name.starts_with("stats.json.tmp.")
-        || name.starts_with("stats.zmap.tmp.")
-        || name.starts_with("stats.retire.")
-        || name.starts_with("telemetry.json.tmp.")
-        || name.starts_with("zmap.key.tmp.")
-        || name.starts_with("zmap.key.zmap.tmp.")
-        || name.starts_with("zmap.retire.")
+    const TMP_PREFIXES: &[&str] = &[
+        "dirs.tmp.",
+        "dirs.zmap.tmp.",
+        "dirs_age.",
+        "stats.json.tmp.",
+        "stats.zmap.tmp.",
+        "stats.retire.",
+        "telemetry.json.tmp.",
+        "zmap.key.key.tmp.",
+        "zmap.key.tmp.",
+        "zmap.key.zmap.tmp.",
+        "zmap.retire.",
+        "update-tmp.",
+    ];
+    TMP_PREFIXES.iter().any(|pfx| name.starts_with(pfx))
+}
+
+fn open_existing_lock_nofollow(lock_path: &Path) -> io::Result<fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(lock_path)
+    }
+    #[cfg(not(unix))]
+    {
+        if !stat_nofollow(lock_path)?.is_reg {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "non-regular lock"));
+        }
+        fs::OpenOptions::new().read(true).write(true).open(lock_path)
+    }
+}
+
+fn stem_has_live_siblings(cache_dir: &Path, stem: &str) -> bool {
+    let exts = if stem.starts_with("ws_") { [".zmi", ".dirs"] } else { [".zmp", ".d.zmp"] };
+    exts.iter().any(|ext| cache_dir.join(format!("{stem}{ext}")).exists())
+}
+
+fn unlink_lock_with_guard(lock_path: &Path, lf: fs::File) -> bool {
+    let unlinked = fs::remove_file(lock_path).is_ok();
+    drop(lf);
+    #[cfg(windows)]
+    if !unlinked {
+        return fs::remove_file(lock_path).is_ok();
+    }
+    unlinked
 }
 
 fn remove_managed_cache_file(cache_dir: &Path, name: &str, p: &Path, mode: CachePruneMode) -> bool {
@@ -930,44 +951,47 @@ fn remove_managed_cache_file(cache_dir: &Path, name: &str, p: &Path, mode: Cache
     {
         let stem = name.split('.').next().unwrap_or("");
         let lock_path = cache_dir.join(format!("{stem}.lock"));
-        let Ok(lf) = sys::open_private_rw(&lock_path, false) else {
-            return false;
-        };
-        if sys::try_lock_exclusive(&lf).is_err() {
-            return false;
-        }
-        #[cfg(not(windows))]
-        {
-            let (Ok(fd_m), Ok(path_m)) = (lf.metadata(), stat_nofollow(&lock_path)) else {
-                return false;
-            };
-            if !sys::same_file_identity(&fd_m, &path_m) {
+        if mode == CachePruneMode::ClearAll {
+            let Ok(lf) = sys::open_private_rw(&lock_path, false) else { return false };
+            if !verify_locked_identity(&lf, &lock_path) {
                 return false;
             }
-        }
-        if name.ends_with(".lock") {
-            if mode != CachePruneMode::ClearAll {
-                let has_live = if stem.starts_with("ws_") {
-                    cache_dir.join(format!("{stem}.zmi")).exists()
-                        || cache_dir.join(format!("{stem}.dirs")).exists()
-                } else {
-                    cache_dir.join(format!("{stem}.zmp")).exists()
-                        || cache_dir.join(format!("{stem}.d.zmp")).exists()
-                };
-                if has_live {
-                    return false;
-                }
+            if name.ends_with(".lock") {
+                return unlink_lock_with_guard(p, lf);
             }
             let ok = fs::remove_file(p).is_ok();
-            drop(lf);
+            let _ = unlink_lock_with_guard(&lock_path, lf);
             return ok;
         }
-        let ok = fs::remove_file(p).is_ok();
-        if mode == CachePruneMode::ClearAll {
-            let _ = fs::remove_file(&lock_path);
+
+        // `PruneExpired` / LRU mode: NEVER create a brand-new `.lock` file if none exists!
+        if name.ends_with(".lock") {
+            if stem_has_live_siblings(cache_dir, stem) {
+                return false;
+            }
+            let Ok(lf) = open_existing_lock_nofollow(&lock_path) else { return false };
+            if !verify_locked_identity(&lf, &lock_path) || stem_has_live_siblings(cache_dir, stem) {
+                return false;
+            }
+            return unlink_lock_with_guard(p, lf);
         }
-        drop(lf);
-        return ok;
+
+        return match open_existing_lock_nofollow(&lock_path) {
+            Ok(lf) => {
+                if !verify_locked_identity(&lf, &lock_path) {
+                    return false;
+                }
+                let ok = fs::remove_file(p).is_ok();
+                if !stem_has_live_siblings(cache_dir, stem) {
+                    let _ = unlink_lock_with_guard(&lock_path, lf);
+                } else {
+                    drop(lf);
+                }
+                ok
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => fs::remove_file(p).is_ok(),
+            Err(_) => false,
+        };
     }
     fs::remove_file(p).is_ok()
 }
@@ -979,13 +1003,12 @@ pub fn prune_cache_dir(cache_dir: &Path, mode: CachePruneMode) -> io::Result<Cac
     }
     let _gc_guard = match mode {
         CachePruneMode::StatusOnly => None,
-        CachePruneMode::ClearAll => {
-            let gc_lock_path = cache_dir.join("gc.lock");
-            sys::acquire_exclusive_lock(&gc_lock_path).ok()
-        }
+        CachePruneMode::ClearAll => sys::acquire_exclusive_lock(&cache_dir.join("gc.lock")).ok(),
         CachePruneMode::PruneExpired => {
             let gc_lock_path = cache_dir.join("gc.lock");
-            let Ok(f) = sys::open_private_rw(&gc_lock_path, false) else {
+            let Ok(f) = open_existing_lock_nofollow(&gc_lock_path)
+                .or_else(|_| sys::open_private_rw(&gc_lock_path, false))
+            else {
                 return Ok(summary);
             };
             if sys::try_lock_exclusive(&f).is_err() {
@@ -994,9 +1017,7 @@ pub fn prune_cache_dir(cache_dir: &Path, mode: CachePruneMode) -> io::Result<Cac
             Some(f)
         }
     };
-    let Ok(rd) = fs::read_dir(cache_dir) else {
-        return Ok(summary);
-    };
+    let Ok(rd) = fs::read_dir(cache_dir) else { return Ok(summary) };
     let now = sys::unix_now_secs();
     let mut live: Vec<(PathBuf, u64, u64)> = Vec::new();
 
@@ -1007,19 +1028,32 @@ pub fn prune_cache_dir(cache_dir: &Path, mode: CachePruneMode) -> io::Result<Cac
             continue;
         }
         let Ok(meta) = stat_nofollow(&p) else { continue };
+        let mtime = (meta.mtime_sec.max(0)) as u64;
+        let age = now.saturating_sub(mtime);
+
+        if meta.is_dir && !meta.is_symlink {
+            if mode != CachePruneMode::StatusOnly
+                && name.starts_with("update-tmp.")
+                && age > 3600
+                && fs::remove_dir_all(&p).is_ok()
+            {
+                summary.removed_files += 1;
+            }
+            continue;
+        }
         if !meta.is_reg {
             continue;
         }
+        let is_transient =
+            name.contains(".tmp.") || name.contains(".retire.") || name.starts_with("update-tmp.");
         if mode == CachePruneMode::StatusOnly {
-            if !name.ends_with(".lock") && !name.contains(".tmp.") && !name.contains(".retire.") {
+            if !name.ends_with(".lock") && !is_transient {
                 summary.files += 1;
                 summary.total_bytes += meta.size;
             }
             continue;
         }
-        let mtime = (meta.mtime_sec.max(0)) as u64;
-        let age = now.saturating_sub(mtime);
-        if name.contains(".tmp.") || name.contains(".retire.") {
+        if is_transient {
             if age > 3600 && fs::remove_file(&p).is_ok() {
                 summary.removed_files += 1;
                 summary.removed_bytes += meta.size;
@@ -1048,7 +1082,7 @@ pub fn prune_cache_dir(cache_dir: &Path, mode: CachePruneMode) -> io::Result<Cac
         }
     }
 
-    let mut non_lock_live: Vec<(PathBuf, u64, u64)> = Vec::with_capacity(live.len());
+    let mut non_lock_live: Vec<(String, PathBuf, u64, u64)> = Vec::with_capacity(live.len());
     for (p, sz, mt) in live {
         let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue };
         if name.ends_with(".lock") {
@@ -1056,22 +1090,39 @@ pub fn prune_cache_dir(cache_dir: &Path, mode: CachePruneMode) -> io::Result<Cac
                 let _ = remove_managed_cache_file(cache_dir, name, &p, mode);
             }
         } else {
-            non_lock_live.push((p, sz, mt));
+            non_lock_live.push((name.split('.').next().unwrap_or(name).to_string(), p, sz, mt));
         }
     }
 
     if mode != CachePruneMode::StatusOnly && summary.total_bytes > MAX_CACHE_TOTAL_BYTES {
-        non_lock_live.sort_unstable_by_key(|&(_, _, mt)| mt);
-        for (p, sz, _) in non_lock_live {
+        type StemGroup = (u64, String, Vec<(PathBuf, u64)>);
+        non_lock_live.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let mut groups: Vec<StemGroup> = Vec::new();
+        for (stem, p, sz, mt) in non_lock_live {
+            if let Some(last) = groups.last_mut()
+                && last.1 == stem
+            {
+                last.0 = last.0.min(mt);
+                last.2.push((p, sz));
+            } else {
+                groups.push((mt, stem, vec![(p, sz)]));
+            }
+        }
+        groups.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, _, items) in groups {
             if summary.total_bytes <= MAX_CACHE_TOTAL_BYTES {
                 break;
             }
-            let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue };
-            if remove_managed_cache_file(cache_dir, name, &p, mode) {
-                summary.total_bytes = summary.total_bytes.saturating_sub(sz);
-                summary.files = summary.files.saturating_sub(1);
-                summary.removed_files += 1;
-                summary.removed_bytes += sz;
+            for (p, sz) in items {
+                let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue };
+                if remove_managed_cache_file(cache_dir, name, &p, mode) {
+                    summary.total_bytes = summary.total_bytes.saturating_sub(sz);
+                    summary.files = summary.files.saturating_sub(1);
+                    summary.removed_files += 1;
+                    summary.removed_bytes += sz;
+                } else {
+                    break;
+                }
             }
         }
     }

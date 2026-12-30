@@ -5,20 +5,22 @@
 use std::{
     fmt::Write as _,
     fs, io,
+    io::Write as _,
     path::{Path, PathBuf},
     time::Instant,
 };
 
 use crate::{
     companions::detect_companions,
-    index::{cache_paths_for, open_or_build_index, prune_cache_dir},
+    index::{cache_paths_for_in, open_or_build_index, prune_cache_dir},
     query::{OutlineOpts, run_def, run_outline},
+    self_update::doctor_autoupdate_summary,
     simd::active_simd_label,
     stats::load_ledger,
-    sys::{self, json_escape},
+    sys::{self, json_escape_into},
 };
 
-pub const EMBEDDED_SKILL_MD: &str = include_str!("../skills/zenmap/SKILL.md");
+pub(crate) const EMBEDDED_SKILL_MD: &str = include_str!("../skills/zenmap/SKILL.md");
 
 const FENCE_BEGIN: &str = "<!-- zenmap:begin";
 const FENCE_BEGIN_APPENDED: &str = "<!-- zenmap:begin -->";
@@ -48,7 +50,7 @@ Before running broad text searches for symbol definitions/callers or reading lar
 ";
 
 #[derive(Clone, Debug)]
-pub struct HarnessAudit {
+pub(crate) struct HarnessAudit {
     pub harness: &'static str,
     pub detected: bool,
     pub wired: bool,
@@ -103,28 +105,25 @@ fn find_fence_bounds(s: &str) -> Option<(usize, usize, bool)> {
     while let Some(rel_b) = s[search_from..].find(FENCE_BEGIN) {
         let b = search_from + rel_b;
         let at_line_start = b == 0 || bytes[b - 1] == b'\n';
-        let rest = &s[b..];
         let Some((hdr_len, created)) =
-            (if at_line_start { is_fence_header_line(rest) } else { None })
+            (if at_line_start { is_fence_header_line(&s[b..]) } else { None })
         else {
             search_from = b + FENCE_BEGIN.len();
             continue;
         };
-        // Find the first line-anchored `FENCE_END` after `b + hdr_len`
         let mut end_search = b + hdr_len;
         let mut matched_end = None;
         while let Some(rel_e) = s[end_search..].find(FENCE_END) {
             let e = end_search + rel_e;
-            let end_line_start = e == 0 || bytes[e - 1] == b'\n';
-            if end_line_start && end_fence_line_advance(&s[e + FENCE_END.len()..]).is_some() {
+            if (e == 0 || bytes[e - 1] == b'\n')
+                && end_fence_line_advance(&s[e + FENCE_END.len()..]).is_some()
+            {
                 matched_end = Some(e);
                 break;
             }
             end_search = e + FENCE_END.len();
         }
         let e = matched_end?;
-        // Guard against an unclosed orphan `<!-- zenmap:begin -->` swallowing user text
-        // down to a subsequent ZenMap block's `<!-- zenmap:end -->`!
         let inner = &s[b + hdr_len..e];
         let mut nested_pos = 0usize;
         let mut has_nested_begin = false;
@@ -148,13 +147,10 @@ fn find_fence_bounds(s: &str) -> Option<(usize, usize, bool)> {
 }
 
 fn has_fenced_block(path: &Path) -> bool {
-    fs::read_to_string(path).map(|s| find_fence_bounds(&s).is_some()).unwrap_or(false)
+    fs::read_to_string(path).is_ok_and(|s| find_fence_bounds(&s).is_some())
 }
 
-/// Writes `contents` to `path` while supporting symlinked dotfile directories (GNU Stow, chezmoi,
-/// Nix Home Manager), preserving existing target inodes/hardlinks (`AGENTS.md`/`CLAUDE.md`), and
-/// keeping `.zmap-bak` intact on disk if both the write and rollback fail (`ENOSPC` / `EIO`).
-fn write_preserving_hardlinks(
+pub(crate) fn write_preserving_hardlinks(
     path: &Path,
     existing: Option<&str>,
     contents: &str,
@@ -164,38 +160,23 @@ fn write_preserving_hardlinks(
     }
     let resolved = if path.exists() {
         fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-    } else if let Some(parent) = path.parent() {
-        let canon_p = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
-        match path.file_name() {
-            Some(name) => canon_p.join(name),
-            None => path.to_path_buf(),
-        }
+    } else if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()).join(name)
     } else {
         path.to_path_buf()
     };
 
     if let Some(orig) = existing {
-        let bak = resolved.with_extension(format!("zmap-bak.{}", std::process::id()));
-        {
-            use std::io::Write as _;
-            let mut opts = fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-            }
-            let mut bf = opts.open(&bak)?;
-            bf.write_all(orig.as_bytes())?;
-            bf.flush()?;
-        }
+        let (mut bf, bak) = sys::open_private_temp(&resolved, "bak")?;
+        bf.write_all(orig.as_bytes())?;
+        bf.flush()?;
+        drop(bf);
         match fs::write(&resolved, contents) {
             Ok(()) => {
                 let _ = fs::remove_file(&bak);
                 Ok(())
             }
             Err(e) => {
-                // Only remove `.zmap-bak` if restoring `orig` actually succeeded!
                 if fs::write(&resolved, orig).is_ok() {
                     let _ = fs::remove_file(&bak);
                 }
@@ -203,13 +184,18 @@ fn write_preserving_hardlinks(
             }
         }
     } else {
-        let tmp = resolved.with_extension(format!("zmap-new.{}", std::process::id()));
-        fs::write(&tmp, contents)?;
-        if let Err(e) = crate::sys::atomic_replace_file(&tmp, &resolved) {
+        let (mut tf, tmp) = sys::open_private_temp(&resolved, "new")?;
+        #[cfg(unix)]
+        let _ = fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o644));
+        if let Err(e) = tf.write_all(contents.as_bytes()).and_then(|()| tf.flush()) {
+            drop(tf);
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }
-        Ok(())
+        drop(tf);
+        sys::atomic_replace_file(&tmp, &resolved).inspect_err(|_| {
+            let _ = fs::remove_file(&tmp);
+        })
     }
 }
 
@@ -236,25 +222,18 @@ fn upsert_fenced_block_body(path: &Path, body: &str, create_prefix: &str) -> io:
 }
 
 fn remove_fenced_block_ext(path: &Path, strip_prefix_if_created: &str) -> io::Result<bool> {
-    let Ok(existing) = fs::read_to_string(path) else {
-        return Ok(false);
-    };
-    let Some((b, e, created)) = find_fence_bounds(&existing) else {
-        return Ok(false);
-    };
+    let Ok(existing) = fs::read_to_string(path) else { return Ok(false) };
+    let Some((b, e, created)) = find_fence_bounds(&existing) else { return Ok(false) };
     let before = &existing[..b];
     let after_pos =
         e + FENCE_END.len() + end_fence_line_advance(&existing[e + FENCE_END.len()..]).unwrap_or(0);
     let after = &existing[after_pos..];
     let cleaned = if after.is_empty() {
-        let trimmed = if let Some(stem) = before.strip_suffix("\r\n") {
-            stem
-        } else if let Some(stem) = before.strip_suffix('\n') {
-            stem
-        } else {
-            before
-        };
-        trimmed.to_string()
+        before
+            .strip_suffix("\r\n")
+            .or_else(|| before.strip_suffix('\n'))
+            .unwrap_or(before)
+            .to_string()
     } else if before.is_empty() {
         after.to_string()
     } else {
@@ -272,9 +251,6 @@ fn remove_fenced_block_ext(path: &Path, strip_prefix_if_created: &str) -> io::Re
     Ok(true)
 }
 
-/// Detects when `~/.codex/AGENTS.md` or `~/.claude/CLAUDE.md` is hardlinked/symlinked to canonical
-/// `~/.grok/AGENTS.md` or is a single-line `@.../.grok/AGENTS.md` import, so ZenMap wires `SKILL.md`
-/// cleanly without mutating the user's shared canonical `~/.grok/AGENTS.md`.
 fn delegates_to_canonical_grok_agents(home: &Path, doc_path: &Path) -> bool {
     let grok_agents = home.join(".grok/AGENTS.md");
     if !grok_agents.is_file() || !doc_path.is_file() {
@@ -290,24 +266,17 @@ fn delegates_to_canonical_grok_agents(home: &Path, doc_path: &Path) -> bool {
             return true;
         }
     }
-    if let Ok(s) = fs::read_to_string(doc_path) {
-        let trimmed = s.trim();
-        if trimmed.starts_with('@')
-            && !trimmed.contains('\n')
-            && trimmed.ends_with("/.grok/AGENTS.md")
-        {
-            return true;
-        }
-    }
-    false
+    fs::read_to_string(doc_path).is_ok_and(|s| {
+        let t = s.trim();
+        t.starts_with('@') && !t.contains('\n') && t.ends_with("/.grok/AGENTS.md")
+    })
 }
 
-pub fn collect_harness_audits(home: &Path) -> Vec<HarnessAudit> {
+pub(crate) fn collect_harness_audits(home: &Path) -> Vec<HarnessAudit> {
     let specs: &[(&str, &str, &str, Option<&str>)] = &[
         ("Claude Code", ".claude", ".claude/skills/zenmap/SKILL.md", Some(".claude/CLAUDE.md")),
         ("Codex", ".codex", ".codex/skills/zenmap/SKILL.md", Some(".codex/AGENTS.md")),
         ("Cursor", ".cursor", ".cursor/skills/zenmap/SKILL.md", Some(".cursor/rules/zenmap.mdc")),
-        // Grok Build reads `~/.grok/skills/*/SKILL.md` natively without mutating canonical `~/.grok/AGENTS.md`
         ("Grok Build", ".grok", ".grok/skills/zenmap/SKILL.md", None),
         ("Antigravity", ".gemini", ".gemini/antigravity/skills/zenmap/SKILL.md", None),
         ("OpenCode", ".config/opencode", ".config/opencode/skills/zenmap/SKILL.md", None),
@@ -315,28 +284,28 @@ pub fn collect_harness_audits(home: &Path) -> Vec<HarnessAudit> {
         ("Raptor", ".raptor", ".raptor/skills/zenmap/SKILL.md", None),
     ];
 
-    let mut out = Vec::with_capacity(specs.len());
-    for &(name, detect_rel, skill_rel, doc_rel) in specs {
-        let detected = home.join(detect_rel).exists()
-            || (name == "Aider" && home.join(".aider.conf.yml").exists());
-        let skill_path = home.join(skill_rel);
-        let doc_path = doc_rel
-            .map(|r| home.join(r))
-            .filter(|dp| !delegates_to_canonical_grok_agents(home, dp));
-        let skill_ok = skill_path.is_file();
-        let doc_ok = doc_path.as_deref().is_none_or(has_fenced_block);
-        out.push(HarnessAudit {
-            harness: name,
-            detected,
-            wired: detected && skill_ok && doc_ok,
-            skill_path,
-            doc_path,
-        });
-    }
-    out
+    specs
+        .iter()
+        .map(|&(harness, detect_rel, skill_rel, doc_rel)| {
+            let detected = home.join(detect_rel).exists()
+                || (harness == "Aider" && home.join(".aider.conf.yml").exists());
+            let skill_path = home.join(skill_rel);
+            let doc_path = doc_rel
+                .map(|r| home.join(r))
+                .filter(|dp| !delegates_to_canonical_grok_agents(home, dp));
+            let wired = detected
+                && skill_path.is_file()
+                && doc_path.as_deref().is_none_or(has_fenced_block);
+            HarnessAudit { harness, detected, wired, skill_path, doc_path }
+        })
+        .collect()
 }
 
-pub fn run_audit_agents(explicit_home: Option<&Path>, fix: bool, json: bool) -> io::Result<String> {
+pub(crate) fn run_audit_agents(
+    explicit_home: Option<&Path>,
+    fix: bool,
+    json: bool,
+) -> io::Result<String> {
     let home = resolve_target_home(explicit_home)?;
     let mut audits = collect_harness_audits(&home);
 
@@ -366,20 +335,18 @@ pub fn run_audit_agents(explicit_home: Option<&Path>, fix: bool, json: bool) -> 
             if i > 0 {
                 s.push(',');
             }
-            let _ = write!(
-                s,
-                "{{\"name\":\"{}\",\"detected\":{},\"wired\":{},\"skill_path\":\"{}\"}}",
-                json_escape(a.harness),
-                a.detected,
-                a.wired,
-                json_escape(&a.skill_path.to_string_lossy())
-            );
+            s.push_str("{\"name\":\"");
+            json_escape_into(a.harness, &mut s);
+            let _ =
+                write!(s, "\",\"detected\":{},\"wired\":{},\"skill_path\":\"", a.detected, a.wired);
+            json_escape_into(&a.skill_path.to_string_lossy(), &mut s);
+            s.push_str("\"}");
         }
         s.push_str("]}\n");
         return Ok(s);
     }
 
-    let tty = std::io::IsTerminal::is_terminal(&std::io::stdout());
+    let tty = io::IsTerminal::is_terminal(&io::stdout());
     let mut out = String::with_capacity(512);
     let _ = writeln!(
         out,
@@ -405,7 +372,7 @@ pub fn run_audit_agents(explicit_home: Option<&Path>, fix: bool, json: bool) -> 
     Ok(out)
 }
 
-pub fn run_unwire_agents(explicit_home: Option<&Path>) -> io::Result<String> {
+pub(crate) fn run_unwire_agents(explicit_home: Option<&Path>) -> io::Result<String> {
     let home = resolve_target_home(explicit_home)?;
     let audits = collect_harness_audits(&home);
     let mut removed = 0usize;
@@ -419,24 +386,22 @@ pub fn run_unwire_agents(explicit_home: Option<&Path>) -> io::Result<String> {
             removed += 1;
         }
         if let Some(dp) = &a.doc_path {
-            let prefix = if dp.extension().and_then(|e| e.to_str()) == Some("mdc") {
+            let pfx = if dp.extension().and_then(|e| e.to_str()) == Some("mdc") {
                 CURSOR_MDC_FRONTMATTER
             } else {
                 ""
             };
-            if remove_fenced_block_ext(dp, prefix)? {
+            if remove_fenced_block_ext(dp, pfx)? {
                 removed += 1;
             }
         }
     }
-    // Also clean any ZenMap fence from `.claude/CLAUDE.md` or `.codex/AGENTS.md` even if later
-    // linked to canonical `~/.grok/AGENTS.md` (no-op when no ZenMap block is present).
     for rel in [".claude/CLAUDE.md", ".codex/AGENTS.md"] {
         if remove_fenced_block_ext(&home.join(rel), "")? {
             removed += 1;
         }
     }
-    let tty = std::io::IsTerminal::is_terminal(&std::io::stdout());
+    let tty = io::IsTerminal::is_terminal(&io::stdout());
     Ok(format!(
         "Unwired ZenMap from {removed} agent artifact(s) under {}.\n",
         sys::sanitize_tty_str(&home.to_string_lossy(), tty)
@@ -445,42 +410,49 @@ pub fn run_unwire_agents(explicit_home: Option<&Path>) -> io::Result<String> {
 
 // ==================== DOCTOR & VERIFY & BENCH ====================
 
-pub fn run_doctor(cwd: &Path, json: bool) -> io::Result<String> {
+pub(crate) fn run_doctor(cwd: &Path, json: bool) -> io::Result<String> {
     let cache_dir = sys::ensure_cache_root()?;
     let cache_sum = prune_cache_dir(&cache_dir, crate::index::CachePruneMode::StatusOnly)?;
     let simd = active_simd_label();
     let ledger = load_ledger();
     let companions = detect_companions();
-    let home_opt = sys::user_home_dir();
-    let harnesses = home_opt.as_deref().map(collect_harness_audits).unwrap_or_default();
+    let harnesses = sys::user_home_dir().as_deref().map(collect_harness_audits).unwrap_or_default();
     let wired_cnt = harnesses.iter().filter(|h| h.wired).count();
     let det_cnt = harnesses.iter().filter(|h| h.detected).count();
+    let self_exe = std::env::current_exe().unwrap_or_default();
+    let self_exe = fs::canonicalize(&self_exe).unwrap_or(self_exe);
+    let (auto_on, auto_desc) = doctor_autoupdate_summary(&self_exe);
 
     if json {
-        let mut out = String::with_capacity(512);
+        let mut out = String::with_capacity(640);
         let _ = write!(
             out,
-            "{{\"version\":\"{}\",\"simd\":\"{}\",\"cache_dir\":\"{}\",\"cache_files\":{},\"cache_bytes\":{},\"telemetry\":{},\"agents_wired\":{},\"agents_detected\":{},\"companions\":[",
-            env!("CARGO_PKG_VERSION"),
-            simd,
-            json_escape(&cache_dir.to_string_lossy()),
-            cache_sum.files,
-            cache_sum.total_bytes,
-            ledger.telemetry_enabled,
-            wired_cnt,
-            det_cnt
+            "{{\"version\":\"{}\",\"simd\":\"{simd}\",\"cache_dir\":\"",
+            env!("CARGO_PKG_VERSION")
+        );
+        json_escape_into(&cache_dir.to_string_lossy(), &mut out);
+        let _ = write!(
+            out,
+            "\",\"cache_files\":{},\"cache_bytes\":{},\"auto_update\":{auto_on},\"auto_update_status\":\"",
+            cache_sum.files, cache_sum.total_bytes
+        );
+        json_escape_into(&auto_desc, &mut out);
+        let _ = write!(
+            out,
+            "\",\"telemetry\":{},\"agents_wired\":{wired_cnt},\"agents_detected\":{det_cnt},\"companions\":[",
+            ledger.telemetry_enabled
         );
         for (i, c) in companions.iter().enumerate() {
             if i > 0 {
                 out.push(',');
             }
-            let _ = write!(
-                out,
-                "{{\"name\":\"{}\",\"installed\":{},\"path\":\"{}\"}}",
-                json_escape(c.name),
-                c.path.is_some(),
-                json_escape(&c.path.as_ref().map(|p| p.to_string_lossy()).unwrap_or_default())
-            );
+            out.push_str("{\"name\":\"");
+            json_escape_into(c.name, &mut out);
+            let _ = write!(out, "\",\"installed\":{},\"path\":\"", c.path.is_some());
+            if let Some(p) = &c.path {
+                json_escape_into(&p.to_string_lossy(), &mut out);
+            }
+            out.push_str("\"}");
         }
         out.push_str("]}\n");
         return Ok(out);
@@ -497,6 +469,7 @@ pub fn run_doctor(cwd: &Path, json: bool) -> io::Result<String> {
         cache_sum.files,
         (cache_sum.total_bytes as f64) / (1024.0 * 1024.0)
     );
+    let _ = writeln!(out, "  Auto-update    : {}", sys::sanitize_tty_str(&auto_desc, tty));
     let _ = writeln!(
         out,
         "  Local telemetry: {}",
@@ -519,7 +492,7 @@ pub fn run_doctor(cwd: &Path, json: bool) -> io::Result<String> {
     }
     if let Ok(ws) = crate::git::discover_workspace(cwd)
         && !sys::is_umbrella_dir(&ws.root)
-        && let Ok(cp) = cache_paths_for(&ws)
+        && let Ok(cp) = cache_paths_for_in(&ws, None)
     {
         let _ = writeln!(
             out,
@@ -531,54 +504,53 @@ pub fn run_doctor(cwd: &Path, json: bool) -> io::Result<String> {
     Ok(out)
 }
 
-pub fn run_verify(cwd: &Path, json: bool) -> io::Result<(String, bool)> {
+pub(crate) fn run_verify(cwd: &Path, json: bool) -> io::Result<(String, bool)> {
     let t0 = Instant::now();
     let opened = open_or_build_index(cwd, false)?;
     let pages = match opened.index.verify_all_pages() {
         Ok(p) => p,
         Err(e) => {
             if json {
-                let msg =
-                    format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&format!("{e:?}")));
+                let mut msg = String::from("{\"ok\":false,\"error\":\"");
+                json_escape_into(&format!("{e:?}"), &mut msg);
+                msg.push_str("\"}\n");
                 return Ok((msg, false));
             }
-            let msg = format!("FAIL: ZMAPIDX1 MAC verification error: {e:?}\n");
-            return Ok((msg, false));
+            return Ok((format!("FAIL: ZMAPIDX1 MAC verification error: {e:?}\n"), false));
         }
     };
     let us = t0.elapsed().as_micros() as u64;
     if json {
-        let out = format!(
-            "{{\"ok\":true,\"workspace\":\"{}\",\"files\":{},\"symbols\":{},\"refs\":{},\"verified_pages\":{},\"elapsed_us\":{}}}\n",
-            json_escape(&opened.ws.root.to_string_lossy()),
+        let mut out = String::from("{\"ok\":true,\"workspace\":\"");
+        json_escape_into(&opened.ws.root.to_string_lossy(), &mut out);
+        let _ = writeln!(
+            out,
+            "\",\"files\":{},\"symbols\":{},\"refs\":{},\"verified_pages\":{pages},\"elapsed_us\":{us}}}",
             opened.index.file_count(),
             opened.index.sym_count(),
-            opened.index.ref_count(),
-            pages,
-            us
+            opened.index.ref_count()
         );
         return Ok((out, true));
     }
     let tty = io::IsTerminal::is_terminal(&io::stdout());
-    let out = format!(
-        "OK: verified {} 4-KiB NH-SipHash MAC pages ({} files, {} symbols, {} refs) in {:.2} ms [{}]\n",
-        pages,
-        opened.index.file_count(),
-        opened.index.sym_count(),
-        opened.index.ref_count(),
-        (us as f64) / 1000.0,
-        sys::sanitize_tty_str(&opened.index_path.to_string_lossy(), tty)
-    );
-    Ok((out, true))
+    Ok((
+        format!(
+            "OK: verified {pages} 4-KiB NH-SipHash MAC pages ({} files, {} symbols, {} refs) in {:.2} ms [{}]\n",
+            opened.index.file_count(),
+            opened.index.sym_count(),
+            opened.index.ref_count(),
+            (us as f64) / 1000.0,
+            sys::sanitize_tty_str(&opened.index_path.to_string_lossy(), tty)
+        ),
+        true,
+    ))
 }
 
-/// Runs an interleaved self-benchmark on `cwd`: cold index build + warm `outline --budget 1500` + warm `def`.
-pub fn run_bench(cwd: &Path, json: bool) -> io::Result<String> {
+pub(crate) fn run_bench(cwd: &Path, json: bool) -> io::Result<String> {
     let t_cold = Instant::now();
     let cold = open_or_build_index(cwd, true)?;
     let cold_us = t_cold.elapsed().as_micros() as u64;
 
-    // Pick a real symbol from the workspace for warm `def` timing
     let sample_sym = cold
         .index
         .sym(0)
@@ -587,9 +559,8 @@ pub fn run_bench(cwd: &Path, json: bool) -> io::Result<String> {
         .unwrap_or("main")
         .to_string();
 
-    // Interleaved 5-run warm timing (median)
-    let mut outline_samples = Vec::with_capacity(5);
-    let mut def_samples = Vec::with_capacity(5);
+    let mut outline_samples = [0u64; 5];
+    let mut def_samples = [0u64; 5];
     let o_opts = OutlineOpts {
         scope_rel: String::new(),
         max_depth: None,
@@ -597,35 +568,34 @@ pub fn run_bench(cwd: &Path, json: bool) -> io::Result<String> {
         token_budget: Some(1500),
         json: false,
     };
-    for _ in 0..5 {
+    for idx in 0..5 {
         let t1 = Instant::now();
         let warm1 = open_or_build_index(cwd, false)?;
-        let _ = run_outline(&warm1.ws, &warm1.index, &o_opts, false);
-        outline_samples.push(t1.elapsed().as_micros() as u64);
+        let _ = std::hint::black_box(run_outline(&warm1.ws, &warm1.index, &o_opts, false));
+        outline_samples[idx] = t1.elapsed().as_micros() as u64;
 
         let t2 = Instant::now();
         let warm2 = open_or_build_index(cwd, false)?;
-        let _ = run_def(&warm2.index, &sample_sym, false, false);
-        def_samples.push(t2.elapsed().as_micros() as u64);
+        let _ = std::hint::black_box(run_def(&warm2.index, &sample_sym, false, false));
+        def_samples[idx] = t2.elapsed().as_micros() as u64;
     }
     outline_samples.sort_unstable();
     def_samples.sort_unstable();
-    let med_outline_us = outline_samples[outline_samples.len() / 2];
-    let med_def_us = def_samples[def_samples.len() / 2];
+    let med_outline_us = outline_samples[2];
+    let med_def_us = def_samples[2];
     let rss_kib = sys::current_peak_rss_kib();
 
     if json {
-        return Ok(format!(
-            "{{\"workspace\":\"{}\",\"files\":{},\"symbols\":{},\"refs\":{},\"cold_build_us\":{},\"warm_outline_median_us\":{},\"warm_def_median_us\":{},\"peak_rss_kib\":{}}}\n",
-            json_escape(&cold.ws.root.to_string_lossy()),
+        let mut out = String::from("{\"workspace\":\"");
+        json_escape_into(&cold.ws.root.to_string_lossy(), &mut out);
+        let _ = writeln!(
+            out,
+            "\",\"files\":{},\"symbols\":{},\"refs\":{},\"cold_build_us\":{cold_us},\"warm_outline_median_us\":{med_outline_us},\"warm_def_median_us\":{med_def_us},\"peak_rss_kib\":{rss_kib}}}",
             cold.index.file_count(),
             cold.index.sym_count(),
-            cold.index.ref_count(),
-            cold_us,
-            med_outline_us,
-            med_def_us,
-            rss_kib
-        ));
+            cold.index.ref_count()
+        );
+        return Ok(out);
     }
 
     let tty = io::IsTerminal::is_terminal(&io::stdout());

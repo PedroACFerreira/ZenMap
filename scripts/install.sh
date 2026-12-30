@@ -7,6 +7,7 @@ set -eu
 REPO_SLUG="${ZMAP_GITHUB_REPO:-PedroACFerreira/ZenMap}"
 INSTALL_DIR="${ZMAP_INSTALL_DIR:-${HOME}/.local/bin}"
 WIRE_AGENTS=1
+AUTO_UPDATE=1
 INSTALL_CTAGS_SHIM=0
 UNINSTALL=0
 DRY_RUN=0
@@ -16,6 +17,10 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --no-wire-agents)
       WIRE_AGENTS=0
+      shift
+      ;;
+    --no-auto-update)
+      AUTO_UPDATE=0
       shift
       ;;
     --with-ctags-shim)
@@ -47,7 +52,7 @@ while [ "$#" -gt 0 ]; do
       shift 2
       ;;
     -h|--help)
-      echo "Usage: install.sh [--bin-dir DIR] [--version TAG] [--no-wire-agents] [--with-ctags-shim] [--uninstall] [--dry-run]"
+      echo "Usage: install.sh [--bin-dir DIR] [--version TAG] [--no-wire-agents] [--no-auto-update] [--with-ctags-shim] [--uninstall] [--dry-run]"
       exit 0
       ;;
     *)
@@ -80,6 +85,9 @@ if [ "${UNINSTALL}" -eq 1 ]; then
     fi
   done
   rm -f "${INSTALL_DIR}/zmap"
+  CFG_DIR="${ZMAP_CONFIG_DIR:-${XDG_CONFIG_HOME:-${HOME}/.config}/zmap}"
+  rm -f "${CFG_DIR}/autoupdate"
+  rmdir "${CFG_DIR}" 2>/dev/null || true
   echo "Uninstalled zmap from ${INSTALL_DIR}"
   exit 0
 fi
@@ -105,23 +113,33 @@ link_ctags_shims() {
   echo "Linked ctags, etags, and readtags shims in ${INSTALL_DIR}"
 }
 
-SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-if [ -x "${SCRIPT_DIR}/zmap" ] && [ "${VERSION}" = "latest" ] && [ -z "${ZMAP_FORCE_DOWNLOAD:-}" ]; then
-  if [ "${DRY_RUN}" -eq 1 ]; then
-    echo "[dry-run] Would install local ${SCRIPT_DIR}/zmap into ${INSTALL_DIR}/zmap"
-    exit 0
-  fi
+finish_install() {
+  src_bin="$1"
   mkdir -p "${INSTALL_DIR}"
-  cp "${SCRIPT_DIR}/zmap" "${INSTALL_DIR}/zmap.tmp.$$"
+  cp "${src_bin}" "${INSTALL_DIR}/zmap.tmp.$$"
   chmod 0755 "${INSTALL_DIR}/zmap.tmp.$$"
   mv -f "${INSTALL_DIR}/zmap.tmp.$$" "${INSTALL_DIR}/zmap"
   echo "Installed zmap to ${INSTALL_DIR}/zmap"
+  if [ "${AUTO_UPDATE}" -eq 1 ]; then
+    "${INSTALL_DIR}/zmap" --auto-update on >/dev/null 2>&1 || true
+  else
+    "${INSTALL_DIR}/zmap" --auto-update off >/dev/null 2>&1 || true
+  fi
   if [ "${INSTALL_CTAGS_SHIM}" -eq 1 ]; then
     link_ctags_shims
   fi
   if [ "${WIRE_AGENTS}" -eq 1 ]; then
     "${INSTALL_DIR}/zmap" --audit-agents --fix || true
   fi
+}
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+if [ -x "${SCRIPT_DIR}/zmap" ] && [ "${VERSION}" = "latest" ] && [ -z "${ZMAP_FORCE_DOWNLOAD:-}" ]; then
+  if [ "${DRY_RUN}" -eq 1 ]; then
+    echo "[dry-run] Would install local ${SCRIPT_DIR}/zmap into ${INSTALL_DIR}/zmap"
+    exit 0
+  fi
+  finish_install "${SCRIPT_DIR}/zmap"
   exit 0
 fi
 
@@ -133,12 +151,12 @@ case "${OS}" in
     case "${ARCH}" in
       x86_64|amd64)              TARGET="x86_64-unknown-linux-musl" ;;
       aarch64|arm64)             TARGET="aarch64-unknown-linux-musl" ;;
-      i686|i586|i386|x86)        TARGET="i686-unknown-linux-musl" ;;
-      armv7l|armv7hf|armhf)      TARGET="armv7-unknown-linux-musleabihf" ;;
-      riscv64)                   TARGET="riscv64gc-unknown-linux-musl" ;;
     esac
     ;;
   Darwin)
+    if [ "${ARCH}" = "x86_64" ] && [ "$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = "1" ]; then
+      ARCH="arm64"
+    fi
     case "${ARCH}" in
       arm64|aarch64) TARGET="aarch64-apple-darwin" ;;
       x86_64|amd64)  TARGET="x86_64-apple-darwin" ;;
@@ -168,16 +186,7 @@ if [ -z "${TARGET}" ]; then
     else
       cargo install --git "https://github.com/${REPO_SLUG}.git" --tag "${VERSION}" --locked --root "${CARGO_ROOT}"
     fi
-    cp "${CARGO_ROOT}/bin/zmap" "${INSTALL_DIR}/zmap.tmp.$$"
-    chmod 0755 "${INSTALL_DIR}/zmap.tmp.$$"
-    mv -f "${INSTALL_DIR}/zmap.tmp.$$" "${INSTALL_DIR}/zmap"
-    echo "Installed zmap to ${INSTALL_DIR}/zmap"
-    if [ "${INSTALL_CTAGS_SHIM}" -eq 1 ]; then
-      link_ctags_shims
-    fi
-    if [ "${WIRE_AGENTS}" -eq 1 ] && [ -x "${INSTALL_DIR}/zmap" ]; then
-      "${INSTALL_DIR}/zmap" --audit-agents --fix || true
-    fi
+    finish_install "${CARGO_ROOT}/bin/zmap"
     exit 0
   fi
   echo "Unsupported platform ${OS}-${ARCH} (install Rust/cargo to build from source)." >&2
@@ -246,15 +255,4 @@ if [ -z "${EXTRACTED_BIN}" ]; then
   exit 1
 fi
 
-cp "${EXTRACTED_BIN}" "${INSTALL_DIR}/zmap.tmp.$$"
-chmod 0755 "${INSTALL_DIR}/zmap.tmp.$$"
-mv -f "${INSTALL_DIR}/zmap.tmp.$$" "${INSTALL_DIR}/zmap"
-echo "Installed zmap to ${INSTALL_DIR}/zmap"
-
-if [ "${INSTALL_CTAGS_SHIM}" -eq 1 ]; then
-  link_ctags_shims
-fi
-
-if [ "${WIRE_AGENTS}" -eq 1 ]; then
-  "${INSTALL_DIR}/zmap" --audit-agents --fix || true
-fi
+finish_install "${EXTRACTED_BIN}"

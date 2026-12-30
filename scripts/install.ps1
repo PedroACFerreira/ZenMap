@@ -1,6 +1,7 @@
 # ZenMap (zmap) Windows PowerShell installer (x86_64 & ARM64, including 32-bit WOW64 PowerShell)
 param(
     [switch]$NoWireAgents = $false,
+    [switch]$NoAutoUpdate = $false,
     [switch]$Uninstall = $false,
     [string]$InstallDir = "$env:USERPROFILE\.local\bin",
     [string]$Version = "latest"
@@ -17,6 +18,8 @@ if ($Uninstall) {
     Get-ChildItem -Path $InstallDir -Filter "zmap.exe.old*" -ErrorAction SilentlyContinue | ForEach-Object {
         Remove-Item -Force -ErrorAction SilentlyContinue $_.FullName
     }
+    $CfgFile = if ($env:ZMAP_CONFIG_DIR) { Join-Path $env:ZMAP_CONFIG_DIR "autoupdate" } else { Join-Path $env:APPDATA "zmap\autoupdate" }
+    Remove-Item -Force -ErrorAction SilentlyContinue $CfgFile
     Write-Host "Uninstalled zmap.exe from $InstallDir"
     exit 0
 }
@@ -96,6 +99,8 @@ try {
     }
 
     Write-Host "Installed zmap.exe to $DestExe"
+    $AutoMode = if ($NoAutoUpdate) { "off" } else { "on" }
+    try { & $DestExe --auto-update $AutoMode | Out-Null } catch {}
     if (-not $NoWireAgents) {
         & $DestExe --audit-agents --fix
     }

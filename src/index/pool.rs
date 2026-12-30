@@ -1,4 +1,4 @@
-//! Cross-worktree content-addressed `ParsedUnit` pool (`ZMAPWTP7`) keyed by Git blob OID (`kind=1`)
+//! Cross-worktree content-addressed `ParsedUnit` pool (`ZMAPWTP9`) keyed by Git blob OID (`kind=1`)
 //! and `content_fp20` (`kind=2`), with streaming disk writes and lazy per-entry 64-bit keyed
 //! NH-SipHash MAC verification so sibling `git worktree` checkouts reuse 99%+ of parsed symbols,
 //! references, and imports with zero source reads and minimal RSS.
@@ -19,9 +19,9 @@ use crate::{
     sys,
 };
 
-pub const POOL_MAGIC: &[u8; 8] = b"ZMAPWTP8";
-pub const POOL_DOMAIN_TAG: u64 = 0x5754_504F_4F4C_3038;
-pub const POOL_DIR_DOMAIN_TAG: u64 = 0x5754_5044_4952_3038;
+pub const POOL_MAGIC: &[u8; 8] = b"ZMAPWTP9";
+pub const POOL_DOMAIN_TAG: u64 = 0x5754_504F_4F4C_3039;
+pub const POOL_DIR_DOMAIN_TAG: u64 = 0x5754_5044_4952_3039;
 pub const KEY_GIT_OID: u8 = 1;
 pub const KEY_CONTENT_FP: u8 = 2;
 const DIR_ENTRY_BYTES: usize = 43;
@@ -58,7 +58,7 @@ impl PoolKey {
 
     #[inline]
     fn from_key27(b: &[u8]) -> Self {
-        let source_size = u32::from_le_bytes(b[3..7].try_into().unwrap());
+        let source_size = sys::le_u32(b, 3);
         let mut kb = [0u8; 20];
         kb.copy_from_slice(&b[7..27]);
         Self { kind: b[0], lang: b[1], path_flags: b[2], source_size, bytes: kb }
@@ -72,7 +72,7 @@ struct PoolEntryMeta {
     mac: u64,
 }
 
-/// Zero-heap `mmap` segment over `ZMAPWTP6`: performs `O(log N)` binary search directly on the
+/// Zero-heap `mmap` segment over `ZMAPWTP9`: performs `O(log N)` binary search directly on the
 /// authenticated sorted 43-byte directory slice at the tail of the mapped file (`0` heap bytes!).
 struct PoolSegment {
     mmap: Mmap,
@@ -82,7 +82,7 @@ struct PoolSegment {
 }
 
 #[inline]
-fn delta_pool_path(pool_path: &Path) -> std::path::PathBuf {
+fn delta_path_for(pool_path: &Path) -> std::path::PathBuf {
     pool_path.with_extension("d.zmp")
 }
 
@@ -97,13 +97,10 @@ impl PoolSegment {
             return None;
         }
         let tr_off = mmap.len() - 32;
-        let count =
-            usize::try_from(u32::from_le_bytes(mmap[tr_off..tr_off + 4].try_into().ok()?)).ok()?;
-        let dir_off =
-            usize::try_from(u64::from_le_bytes(mmap[tr_off + 8..tr_off + 16].try_into().ok()?))
-                .ok()?;
-        let dir_mac = u64::from_le_bytes(mmap[tr_off + 16..tr_off + 24].try_into().ok()?);
-        let tr_mac = u64::from_le_bytes(mmap[tr_off + 24..tr_off + 32].try_into().ok()?);
+        let count = sys::le_u32(&mmap, tr_off) as usize;
+        let dir_off = usize::try_from(sys::le_u64(&mmap, tr_off + 8)).ok()?;
+        let dir_mac = sys::le_u64(&mmap, tr_off + 16);
+        let tr_mac = sys::le_u64(&mmap, tr_off + 24);
         if (siphash24_keyed(auth_key, &mmap[tr_off..tr_off + 24]) ^ tr_mac) != 0 {
             return None;
         }
@@ -132,9 +129,9 @@ impl PoolSegment {
                 std::cmp::Ordering::Less => lo = mid + 1,
                 std::cmp::Ordering::Greater => hi = mid,
                 std::cmp::Ordering::Equal => {
-                    let off = u32::from_le_bytes(self.mmap[p + 27..p + 31].try_into().ok()?);
-                    let len = u32::from_le_bytes(self.mmap[p + 31..p + 35].try_into().ok()?);
-                    let mac = u64::from_le_bytes(self.mmap[p + 35..p + 43].try_into().ok()?);
+                    let off = sys::le_u32(&self.mmap, p + 27);
+                    let len = sys::le_u32(&self.mmap, p + 31);
+                    let mac = sys::le_u64(&self.mmap, p + 35);
                     if (off as usize).checked_add(len as usize)? <= self.dir_off {
                         return Some(PoolEntryMeta { off, len, mac });
                     }
@@ -166,16 +163,28 @@ impl PoolSegment {
         (0..self.count).filter_map(move |idx| {
             let p = self.dir_off + idx * DIR_ENTRY_BYTES;
             let k = PoolKey::from_key27(&self.mmap[p..p + 27]);
-            let off = u32::from_le_bytes(self.mmap[p + 27..p + 31].try_into().ok()?) as usize;
-            let len = u32::from_le_bytes(self.mmap[p + 31..p + 35].try_into().ok()?) as usize;
-            let mac = u64::from_le_bytes(self.mmap[p + 35..p + 43].try_into().ok()?);
+            let off = sys::le_u32(&self.mmap, p + 27) as usize;
+            let len = sys::le_u32(&self.mmap, p + 31) as usize;
+            let mac = sys::le_u64(&self.mmap, p + 35);
             let end = off.checked_add(len)?;
             (end <= self.dir_off).then_some((k, &self.mmap[off..end], mac))
         })
     }
+
+    #[inline]
+    fn advise_dontneed(&self) {
+        #[cfg(unix)]
+        unsafe {
+            let _ = libc::madvise(
+                self.mmap.as_ptr() as *mut libc::c_void,
+                self.mmap.len(),
+                libc::MADV_DONTNEED,
+            );
+        }
+    }
 }
 
-/// Two-level (`delta` + `base`) zero-heap `mmap` reader over `ZMAPWTP6` (`wtpool_<hash>.d.zmp` +
+/// Two-level (`delta` + `base`) zero-heap `mmap` reader over `ZMAPWTP9` (`wtpool_<hash>.d.zmp` +
 /// `wtpool_<hash>.zmp`): single-file edits write a ~2 KiB `delta` instead of rewriting 60–256 MiB,
 /// compacting automatically once `delta` reaches `256` entries or `1 MiB`.
 pub struct MappedWorktreePool {
@@ -185,8 +194,8 @@ pub struct MappedWorktreePool {
 
 impl MappedWorktreePool {
     pub fn open(path: &Path, auth_key: &AuthKey) -> Option<Self> {
+        let delta = PoolSegment::open(&delta_path_for(path), auth_key);
         let base = PoolSegment::open(path, auth_key);
-        let delta = PoolSegment::open(&delta_pool_path(path), auth_key);
         (base.is_some() || delta.is_some()).then_some(Self { base, delta })
     }
 
@@ -208,33 +217,18 @@ impl MappedWorktreePool {
     /// Releases faulted OS page-table mappings immediately after worker decoding so `wtpool.zmp`
     /// pages do not overlap peak heap usage during `ZMAPIDX1` construction.
     pub fn advise_dontneed(&self) {
-        #[cfg(unix)]
-        {
-            if let Some(b) = &self.base {
-                unsafe {
-                    let _ = libc::madvise(
-                        b.mmap.as_ptr() as *mut libc::c_void,
-                        b.mmap.len(),
-                        libc::MADV_DONTNEED,
-                    );
-                }
-            }
-            if let Some(d) = &self.delta {
-                unsafe {
-                    let _ = libc::madvise(
-                        d.mmap.as_ptr() as *mut libc::c_void,
-                        d.mmap.len(),
-                        libc::MADV_DONTNEED,
-                    );
-                }
-            }
+        if let Some(d) = &self.delta {
+            d.advise_dontneed();
+        }
+        if let Some(b) = &self.base {
+            b.advise_dontneed();
         }
     }
 }
 
 const SYM_WIRE_BYTES: usize = 44;
 const REF_WIRE_BYTES: usize = 22;
-const IMP_WIRE_BYTES: usize = 24;
+const IMP_WIRE_BYTES: usize = 12;
 
 #[inline]
 fn put_span_gather(sp: Span32, wb_arena: &[u8], buf: &mut Vec<u8>, local_arena: &mut Vec<u8>) {
@@ -252,10 +246,7 @@ fn put_span_gather(sp: Span32, wb_arena: &[u8], buf: &mut Vec<u8>, local_arena: 
 
 #[inline]
 fn get_span(b: &[u8]) -> Span32 {
-    Span32::new(
-        u32::from_le_bytes(b[0..4].try_into().unwrap()),
-        u16::from_le_bytes(b[4..6].try_into().unwrap()),
-    )
+    Span32::new(sys::le_u32(b, 0), sys::le_u16(b, 4))
 }
 
 #[inline]
@@ -320,10 +311,6 @@ pub fn encode_batch_slice(
     for im in imports {
         put_span_gather(im.module_spec, wb_arena, buf, local_arena);
         put_span_gather(im.imported_sym, wb_arena, buf, local_arena);
-        put_span_gather(im.local_alias, wb_arena, buf, local_arena);
-        buf.extend_from_slice(&im.line.to_le_bytes());
-        buf.push(im.flags);
-        buf.push(0);
     }
     let na = local_arena.len() as u32;
     buf[16..20].copy_from_slice(&na.to_le_bytes());
@@ -334,11 +321,11 @@ pub fn decode_parsed_unit(blob: &[u8], _lang: Lang, rel_slash: &str, out: &mut P
     if blob.len() < 20 {
         return false;
     }
-    let line_count = u32::from_le_bytes(blob[0..4].try_into().unwrap());
-    let ns = u32::from_le_bytes(blob[4..8].try_into().unwrap()) as usize;
-    let nr = u32::from_le_bytes(blob[8..12].try_into().unwrap()) as usize;
-    let ni = u32::from_le_bytes(blob[12..16].try_into().unwrap()) as usize;
-    let na = u32::from_le_bytes(blob[16..20].try_into().unwrap()) as usize;
+    let line_count = sys::le_u32(blob, 0);
+    let ns = sys::le_u32(blob, 4) as usize;
+    let nr = sys::le_u32(blob, 8) as usize;
+    let ni = sys::le_u32(blob, 12) as usize;
+    let na = sys::le_u32(blob, 16) as usize;
 
     let bs = ns.checked_mul(SYM_WIRE_BYTES);
     let br = nr.checked_mul(REF_WIRE_BYTES);
@@ -392,9 +379,9 @@ pub fn decode_parsed_unit(blob: &[u8], _lang: Lang, rel_slash: &str, out: &mut P
             route,
             kind,
             flags,
-            attr_start_line: u32::from_le_bytes(s[32..36].try_into().unwrap()),
-            decl_line: u32::from_le_bytes(s[36..40].try_into().unwrap()),
-            end_line: u32::from_le_bytes(s[40..44].try_into().unwrap()),
+            attr_start_line: sys::le_u32(s, 32),
+            decl_line: sys::le_u32(s, 36),
+            end_line: sys::le_u32(s, 40),
         });
         pos += SYM_WIRE_BYTES;
     }
@@ -407,7 +394,7 @@ pub fn decode_parsed_unit(blob: &[u8], _lang: Lang, rel_slash: &str, out: &mut P
         };
         let name = get_span(&r[0..6]);
         let qualifier = get_span(&r[6..12]);
-        let enclosing_sym = u32::from_le_bytes(r[12..16].try_into().unwrap());
+        let enclosing_sym = sys::le_u32(r, 12);
         if !valid_span(name, arena_bytes)
             || !valid_span(qualifier, arena_bytes)
             || (enclosing_sym != u32::MAX && (enclosing_sym as usize) >= ns)
@@ -423,7 +410,7 @@ pub fn decode_parsed_unit(blob: &[u8], _lang: Lang, rel_slash: &str, out: &mut P
             name,
             qualifier,
             enclosing_sym,
-            line: u32::from_le_bytes(r[16..20].try_into().unwrap()),
+            line: sys::le_u32(r, 16),
             kind,
             flags,
         });
@@ -434,21 +421,11 @@ pub fn decode_parsed_unit(blob: &[u8], _lang: Lang, rel_slash: &str, out: &mut P
         let im = &blob[pos..pos + IMP_WIRE_BYTES];
         let module_spec = get_span(&im[0..6]);
         let imported_sym = get_span(&im[6..12]);
-        let local_alias = get_span(&im[12..18]);
-        if !valid_span(module_spec, arena_bytes)
-            || !valid_span(imported_sym, arena_bytes)
-            || !valid_span(local_alias, arena_bytes)
-        {
+        if !valid_span(module_spec, arena_bytes) || !valid_span(imported_sym, arena_bytes) {
             out.clear();
             return false;
         }
-        out.imports.push(ExtractedImport {
-            module_spec,
-            imported_sym,
-            local_alias,
-            line: u32::from_le_bytes(im[18..22].try_into().unwrap()),
-            flags: im[22],
-        });
+        out.imports.push(ExtractedImport::new(module_spec, imported_sym));
         pos += IMP_WIRE_BYTES;
     }
     out.arena.extend_from_slice(arena_bytes);
@@ -488,8 +465,8 @@ impl PoolSeenIndex {
 
     #[inline]
     fn key27_hash(k27: &[u8]) -> usize {
-        let d = u64::from_le_bytes(k27[7..15].try_into().unwrap());
-        let sz = u32::from_le_bytes(k27[3..7].try_into().unwrap()) as u64;
+        let d = sys::le_u64(k27, 7);
+        let sz = sys::le_u32(k27, 3) as u64;
         let mix = d
             ^ sz.wrapping_mul(0x9E37_79B9_7F4A_7C15)
             ^ ((k27[0] as u64) << 16)
@@ -574,9 +551,9 @@ where
             return Ok(());
         }
     }
-    let d_path = delta_pool_path(pool_path);
-    let mut latest_base = PoolSegment::open(pool_path, auth_key);
+    let d_path = delta_path_for(pool_path);
     let mut latest_delta = PoolSegment::open(&d_path, auth_key);
+    let mut latest_base = PoolSegment::open(pool_path, auth_key);
 
     let mut tmp_writer: Option<(BufWriter<std::fs::File>, std::path::PathBuf)> = None;
     let mut enc_buf: Vec<u8> = Vec::with_capacity(2048);
@@ -675,8 +652,11 @@ where
         && (file_pos + delta_bytes) < (1 << 20);
 
     let write_res = (|| -> io::Result<()> {
-        if let Some(dl) = latest_delta.as_ref() {
-            for (k, blob, mac) in dl.raw_entries() {
+        let mut merge_segment = |seg: &PoolSegment,
+                                 verify_mac: bool,
+                                 w: &mut BufWriter<std::fs::File>|
+         -> io::Result<()> {
+            for (k, blob, mac) in seg.raw_entries() {
                 if dir.len() >= MAX_POOL_ENTRIES || file_pos + blob.len() > MAX_POOL_BYTES {
                     break;
                 }
@@ -686,7 +666,7 @@ where
                 }
                 // Verify delta entry MAC during full compaction so a bit-rotted delta blob can NEVER
                 // shadow an intact base-pool entry for the same `PoolKey`!
-                if !write_delta_only && keyed_fast_hash64(auth_key, POOL_DOMAIN_TAG, blob) != mac {
+                if verify_mac && keyed_fast_hash64(auth_key, POOL_DOMAIN_TAG, blob) != mac {
                     continue;
                 }
                 w.write_all(blob)?;
@@ -697,49 +677,23 @@ where
                 dir.push(pack_dir_entry(k, off, len, mac));
                 seen.insert_key27(&k27, didx, &dir);
             }
+            Ok(())
+        };
+        if let Some(dl) = latest_delta.as_ref() {
+            merge_segment(dl, !write_delta_only, &mut w)?;
         }
         if !write_delta_only && let Some(ex) = latest_base.as_ref() {
-            for (k, blob, mac) in ex.raw_entries() {
-                if dir.len() >= MAX_POOL_ENTRIES || file_pos + blob.len() > MAX_POOL_BYTES {
-                    break;
-                }
-                let k27 = k.to_key27();
-                if seen.contains_key27(&k27, &dir) {
-                    continue;
-                }
-                w.write_all(blob)?;
-                let off = file_pos as u32;
-                let len = blob.len() as u32;
-                file_pos += blob.len();
-                let didx = dir.len() as u32;
-                dir.push(pack_dir_entry(k, off, len, mac));
-                seen.insert_key27(&k27, didx, &dir);
-            }
+            merge_segment(ex, false, &mut w)?;
         }
+        drop(merge_segment);
         drop(seen);
         // Unmap segments BEFORE `atomic_replace_file` so Windows never hits sharing violation!
-        #[cfg(unix)]
-        if let Some(d) = &latest_delta {
-            unsafe {
-                let _ = libc::madvise(
-                    d.mmap.as_ptr() as *mut libc::c_void,
-                    d.mmap.len(),
-                    libc::MADV_DONTNEED,
-                );
-            }
+        if let Some(d) = latest_delta.take() {
+            d.advise_dontneed();
         }
-        #[cfg(unix)]
-        if let Some(b) = &latest_base {
-            unsafe {
-                let _ = libc::madvise(
-                    b.mmap.as_ptr() as *mut libc::c_void,
-                    b.mmap.len(),
-                    libc::MADV_DONTNEED,
-                );
-            }
+        if let Some(b) = latest_base.take() {
+            b.advise_dontneed();
         }
-        latest_delta = None;
-        latest_base = None;
 
         // Sort directory in-place by 27-byte `PoolKey` and hash/write directly with ZERO `dir_buf` copy!
         dir.sort_unstable_by(|a, b| a[0..27].cmp(&b[0..27]));

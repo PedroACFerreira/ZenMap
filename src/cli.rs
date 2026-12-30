@@ -15,6 +15,7 @@ use crate::{
         ImpactOpts, OutlineOpts, RefsOpts, run_def, run_impact_in_dir, run_outline, run_refs,
         run_slice_in_dir,
     },
+    self_update::{maybe_spawn_background_autoupdate, run_autoupdate_cli, run_update_cli},
     shim::run_shim,
     stats::{clear_stats, load_ledger, maybe_record_query, set_telemetry},
     sys,
@@ -33,7 +34,9 @@ USAGE:
   zmap slice <file:symbol_or_line> [--json]
 
 MANAGEMENT & DIAGNOSTICS:
-  zmap --doctor [--json]                 Verify SIMD tier, private cache, companions & agent wiring
+  zmap --update [--check] [--force]      Self-update from GitHub Releases (SHA-256 verified)
+  zmap --auto-update [on|off|status]     Configure 24h non-blocking background auto-update (default: on)
+  zmap --doctor [--json]                 Verify SIMD tier, private cache, auto-update & agent wiring
   zmap --verify [-C <dir>] [--json]      Verify every 4-KiB NH-SipHash MAC page of workspace index
   zmap --bench  [-C <dir>] [--json]      Run interleaved cold-build + warm-query self-benchmark
   zmap --audit-agents [--fix]            Inspect or install reversible coding-agent skills & rules
@@ -62,7 +65,7 @@ fn write_stdout(s: &str) -> i32 {
 
 fn map_io_err(e: &io::Error) -> i32 {
     let raw = e.to_string();
-    let msg = crate::sys::sanitize_tty_str(&raw, io::stderr().is_terminal());
+    let msg = sys::sanitize_tty_str(&raw, io::stderr().is_terminal());
     eprintln!("zmap: {msg}");
     if e.kind() == io::ErrorKind::PermissionDenied { 2 } else { 1 }
 }
@@ -82,7 +85,6 @@ where
     match op(&opened.ws, &opened.index) {
         Ok((out, ok)) => Ok((opened, out, ok)),
         Err(_corrupt) => {
-            // Unmap corrupted `.zmi` BEFORE `rebuild_after_corruption` so Windows never hits `DELETE_PENDING`!
             let (ws, bad_tag) = (opened.ws, opened.index.trailer.file_id_tag);
             drop(opened.index);
             let fresh = rebuild_after_corruption(&ws, bad_tag)?;
@@ -97,6 +99,54 @@ where
     }
 }
 
+fn finish_query(
+    res: io::Result<(OpenIndexResult, String, bool)>,
+    est_raw_bytes: usize,
+    always_zero_exit: bool,
+    t0: Instant,
+) -> i32 {
+    match res {
+        Ok((opened, out, found)) => {
+            let pool_h = opened.build_stats.as_ref().map_or(0, |b| b.pool_hits);
+            maybe_record_query(
+                &opened.cache_dir,
+                opened.rebuilt,
+                pool_h,
+                out.len(),
+                est_raw_bytes,
+                t0.elapsed().as_micros() as u64,
+            );
+            let rc = if !out.is_empty() { write_stdout(&out) } else { 0 };
+            if rc != 0 {
+                rc
+            } else if always_zero_exit || found {
+                0
+            } else {
+                1
+            }
+        }
+        Err(e) => map_io_err(&e),
+    }
+}
+
+fn parse_depth_opt(sub_args: &[String], k: &mut usize, cmd: &str) -> Result<usize, i32> {
+    let cur = sub_args[*k].as_str();
+    let val_s = if let Some(eq) = cur.strip_prefix("--depth=") {
+        eq
+    } else {
+        *k += 1;
+        let Some(v) = sub_args.get(*k) else {
+            eprintln!("zmap {cmd}: --depth requires an integer");
+            return Err(2);
+        };
+        v.as_str()
+    };
+    val_s.parse::<usize>().map(|n| n.max(1)).map_err(|_| {
+        eprintln!("zmap {cmd}: --depth requires a non-negative integer");
+        2
+    })
+}
+
 pub fn run_from_args(args: Vec<String>) -> i32 {
     let arg0 = args.first().map(|s| s.as_str()).unwrap_or("zmap");
     let raw = args.get(1..).unwrap_or(&[]);
@@ -105,11 +155,9 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
     }
 
     if raw.is_empty() {
-        let _ = write_stdout(HELP_TEXT);
-        return 0;
+        return write_stdout(HELP_TEXT);
     }
 
-    // Explicit `--shim <ctags|etags|readtags> [--] <args...>` entry point for tests & scripts
     if raw[0] == "--shim" {
         if raw.len() < 2 {
             eprintln!("zmap: --shim requires ctags, etags, or readtags");
@@ -135,6 +183,11 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
     let mut audit_agents = false;
     let mut unwire_agents = false;
     let mut stats_cmd = false;
+    let mut update_cmd = false;
+    let mut update_check = false;
+    let mut update_force = false;
+    let mut update_quiet = false;
+    let mut autoupdate_arg: Option<String> = None;
     let mut telemetry_arg: Option<String> = None;
     let mut cache_arg: Option<String> = None;
     let mut rem: Vec<String> = Vec::with_capacity(raw.len());
@@ -143,10 +196,10 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
     while i < raw.len() {
         let a = raw[i].as_str();
         match a {
-            "-h" | "--help" | "help" if rem.is_empty() => {
+            "-h" | "--help" | "help" if rem.is_empty() && !update_cmd => {
                 return write_stdout(HELP_TEXT);
             }
-            "-V" | "--version" if rem.is_empty() => {
+            "-V" | "--version" if rem.is_empty() && !update_cmd => {
                 return write_stdout(&format!("zmap {}\n", env!("CARGO_PKG_VERSION")));
             }
             "-C" | "--cwd" => {
@@ -175,6 +228,24 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
             "--unwire-agents" => unwire_agents = true,
             "--stats" => stats_cmd = true,
             "--clear-stats" => clear_st = true,
+            "--update" | "--self-update" => update_cmd = true,
+            "--check" => update_check = true,
+            "--force" => update_force = true,
+            "--quiet-auto" => update_quiet = true,
+            "--auto-update" => {
+                let mode = match raw.get(i + 1).map(String::as_str) {
+                    Some("on" | "off" | "status") => {
+                        i += 1;
+                        raw[i].clone()
+                    }
+                    Some(bad) if !bad.starts_with('-') => {
+                        eprintln!("zmap: --auto-update expects on, off, or status");
+                        return 2;
+                    }
+                    _ => "status".to_string(),
+                };
+                autoupdate_arg = Some(mode);
+            }
             "--telemetry" => {
                 i += 1;
                 let Some(v) = raw.get(i) else {
@@ -196,6 +267,38 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
         i += 1;
     }
 
+    if rem.first().is_some_and(|s| matches!(s.as_str(), "self-update" | "update")) {
+        update_cmd = true;
+        rem.remove(0);
+    }
+
+    if update_cmd {
+        if !rem.is_empty() {
+            eprintln!("usage: zmap --update [--check] [--force]");
+            return 2;
+        }
+        return match run_update_cli(update_check, update_force, update_quiet, json) {
+            Ok(s) if s.is_empty() => 0,
+            Ok(s) => write_stdout(&s),
+            Err((code, msg)) => {
+                eprintln!("{msg}");
+                code
+            }
+        };
+    }
+
+    if let Some(amode) = autoupdate_arg {
+        return match run_autoupdate_cli(&amode, json) {
+            Ok(s) => write_stdout(&s),
+            Err((code, msg)) => {
+                eprintln!("{msg}");
+                code
+            }
+        };
+    }
+
+    maybe_spawn_background_autoupdate();
+
     let work_dir = match cwd {
         Some(d) => d,
         None => match std::env::current_dir() {
@@ -206,14 +309,14 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
 
     if let Some(tmode) = telemetry_arg {
         return match tmode.as_str() {
-            "on" => match set_telemetry(true) {
-                Ok(_) if json => write_stdout("{\"telemetry_enabled\":true}\n"),
-                Ok(_) => write_stdout("zmap local redacted telemetry: enabled\n"),
-                Err(e) => map_io_err(&e),
-            },
-            "off" => match set_telemetry(false) {
-                Ok(_) if json => write_stdout("{\"telemetry_enabled\":false}\n"),
-                Ok(_) => write_stdout("zmap local redacted telemetry: disabled\n"),
+            "on" | "off" => match set_telemetry(tmode == "on") {
+                Ok(l) if json => {
+                    write_stdout(&format!("{{\"telemetry_enabled\":{}}}\n", l.telemetry_enabled))
+                }
+                Ok(l) => write_stdout(&format!(
+                    "zmap local redacted telemetry: {}\n",
+                    if l.telemetry_enabled { "enabled" } else { "disabled" }
+                )),
                 Err(e) => map_io_err(&e),
             },
             "status" => {
@@ -239,11 +342,11 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
             return map_io_err(&e);
         }
         if !stats_cmd {
-            return if json {
-                write_stdout("{\"cleared\":true}\n")
+            return write_stdout(if json {
+                "{\"cleared\":true}\n"
             } else {
-                write_stdout("zmap stats cleared\n")
-            };
+                "zmap stats cleared\n"
+            });
         }
     }
 
@@ -311,23 +414,16 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
     }
 
     if audit_agents {
-        return match run_audit_agents(agent_home.as_deref(), fix, json) {
-            Ok(s) => write_stdout(&s),
-            Err(e) => map_io_err(&e),
-        };
+        return run_audit_agents(agent_home.as_deref(), fix, json)
+            .map_or_else(|e| map_io_err(&e), |s| write_stdout(&s));
     }
     if unwire_agents {
-        return match run_unwire_agents(agent_home.as_deref()) {
-            Ok(s) => write_stdout(&s),
-            Err(e) => map_io_err(&e),
-        };
+        return run_unwire_agents(agent_home.as_deref())
+            .map_or_else(|e| map_io_err(&e), |s| write_stdout(&s));
     }
     if doctor {
         let target = rem.first().map(PathBuf::from).unwrap_or(work_dir);
-        return match run_doctor(&target, json) {
-            Ok(s) => write_stdout(&s),
-            Err(e) => map_io_err(&e),
-        };
+        return run_doctor(&target, json).map_or_else(|e| map_io_err(&e), |s| write_stdout(&s));
     }
     if verify {
         let target = rem.first().map(PathBuf::from).unwrap_or(work_dir);
@@ -341,10 +437,7 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
     }
     if bench {
         let target = rem.first().map(PathBuf::from).unwrap_or(work_dir);
-        return match run_bench(&target, json) {
-            Ok(s) => write_stdout(&s),
-            Err(e) => map_io_err(&e),
-        };
+        return run_bench(&target, json).map_or_else(|e| map_io_err(&e), |s| write_stdout(&s));
     }
 
     if rem.is_empty() {
@@ -369,20 +462,15 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
             while k < sub_args.len() {
                 match sub_args[k].as_str() {
                     "--exported" | "-e" => exported_only = true,
-                    "--depth" | "-d" => {
-                        k += 1;
-                        let Some(Ok(n)) = sub_args.get(k).map(|v| v.parse::<usize>()) else {
-                            eprintln!("zmap outline: --depth requires a non-negative integer");
-                            return 2;
-                        };
-                        max_depth = Some(n.max(1));
-                    }
+                    "--depth" | "-d" => match parse_depth_opt(sub_args, &mut k, "outline") {
+                        Ok(n) => max_depth = Some(n),
+                        Err(c) => return c,
+                    },
                     s if s.starts_with("--depth=") => {
-                        let Ok(n) = s["--depth=".len()..].parse::<usize>() else {
-                            eprintln!("zmap outline: --depth requires a non-negative integer");
-                            return 2;
-                        };
-                        max_depth = Some(n.max(1));
+                        match parse_depth_opt(sub_args, &mut k, "outline") {
+                            Ok(n) => max_depth = Some(n),
+                            Err(c) => return c,
+                        }
                     }
                     "--budget" | "-b" => {
                         k += 1;
@@ -408,37 +496,22 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                 k += 1;
             }
 
-            let target = match &scope_arg {
-                Some(p) => work_dir.join(p),
-                None => work_dir.clone(),
-            };
+            let target = scope_arg.as_ref().map_or_else(|| work_dir.clone(), |p| work_dir.join(p));
+            let mut est_raw = 32_768usize;
             let res = execute_with_recovery(&target, force_rebuild, |ws, idx| {
-                let scope_rel = if let Ok(canon_t) = std::fs::canonicalize(&target)
-                    && let Ok(rel) = canon_t.strip_prefix(&ws.root)
-                {
-                    rel.to_string_lossy().replace('\\', "/")
-                } else {
-                    String::new()
-                };
+                est_raw = (idx.file_count() as usize) * 3200;
+                let scope_rel = std::fs::canonicalize(&target)
+                    .ok()
+                    .and_then(|c| {
+                        c.strip_prefix(&ws.root)
+                            .ok()
+                            .map(|r| r.to_string_lossy().replace('\\', "/"))
+                    })
+                    .unwrap_or_default();
                 let opts = OutlineOpts { scope_rel, max_depth, exported_only, token_budget, json };
                 run_outline(ws, idx, &opts, tty).map(|s| (s, true))
             });
-
-            match res {
-                Ok((opened, out, _)) => {
-                    let est_raw = (opened.index.file_count() as usize) * 3200;
-                    let pool_h = opened.build_stats.as_ref().map(|b| b.pool_hits).unwrap_or(0);
-                    maybe_record_query(
-                        opened.rebuilt,
-                        pool_h,
-                        out.len(),
-                        est_raw,
-                        t0.elapsed().as_micros() as u64,
-                    );
-                    write_stdout(&out)
-                }
-                Err(e) => map_io_err(&e),
-            }
+            finish_query(res, est_raw, true, t0)
         }
         "def" => {
             let mut sym_opt: Option<&str> = None;
@@ -458,33 +531,16 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                 eprintln!("zmap def: missing <symbol> argument");
                 return 2;
             };
-            let target_dir = extra_dir.unwrap_or_else(|| work_dir.clone());
-            match execute_with_recovery(&target_dir, force_rebuild, |_ws, idx| {
+            let target_dir = extra_dir.unwrap_or(work_dir);
+            let res = execute_with_recovery(&target_dir, force_rebuild, |_ws, idx| {
                 run_def(idx, sym, json, tty)
-            }) {
-                Ok((opened, out, found)) => {
-                    let pool_h = opened.build_stats.as_ref().map(|b| b.pool_hits).unwrap_or(0);
-                    maybe_record_query(
-                        opened.rebuilt,
-                        pool_h,
-                        out.len(),
-                        16_384,
-                        t0.elapsed().as_micros() as u64,
-                    );
-                    if !out.is_empty() {
-                        let _ = write_stdout(&out);
-                    }
-                    if found { 0 } else { 1 }
-                }
-                Err(e) => map_io_err(&e),
-            }
+            });
+            finish_query(res, 16_384, false, t0)
         }
         "refs" => {
             let mut symbol: Option<String> = None;
             let mut extra_path: Option<PathBuf> = None;
-            let mut callers_only = false;
-            let mut impls_only = false;
-            let mut no_tests = false;
+            let (mut callers_only, mut impls_only, mut no_tests) = (false, false, false);
             for a in sub_args {
                 match a.as_str() {
                     "--callers" | "-c" => callers_only = true,
@@ -494,40 +550,21 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                         eprintln!("zmap refs: unknown option '{other}'");
                         return 2;
                     }
-                    s => {
-                        if symbol.is_none() {
-                            symbol = Some(s.to_string());
-                        } else if extra_path.is_none() {
-                            extra_path = Some(work_dir.join(s));
-                        }
-                    }
+                    s if symbol.is_none() => symbol = Some(s.to_string()),
+                    s if extra_path.is_none() => extra_path = Some(work_dir.join(s)),
+                    _ => {}
                 }
             }
             let Some(symbol) = symbol else {
                 eprintln!("zmap refs: missing <symbol> argument");
                 return 2;
             };
-            let target_dir = extra_path.unwrap_or_else(|| work_dir.clone());
+            let target_dir = extra_path.unwrap_or(work_dir);
             let opts = RefsOpts { symbol, callers_only, impls_only, no_tests, json };
-            match execute_with_recovery(&target_dir, force_rebuild, |_ws, idx| {
+            let res = execute_with_recovery(&target_dir, force_rebuild, |_ws, idx| {
                 run_refs(idx, &opts, tty)
-            }) {
-                Ok((opened, out, found)) => {
-                    let pool_h = opened.build_stats.as_ref().map(|b| b.pool_hits).unwrap_or(0);
-                    maybe_record_query(
-                        opened.rebuilt,
-                        pool_h,
-                        out.len(),
-                        32_768,
-                        t0.elapsed().as_micros() as u64,
-                    );
-                    if !out.is_empty() {
-                        let _ = write_stdout(&out);
-                    }
-                    if found { 0 } else { 1 }
-                }
-                Err(e) => map_io_err(&e),
-            }
+            });
+            finish_query(res, 32_768, false, t0)
         }
         "impact" => {
             let mut target: Option<String> = None;
@@ -538,20 +575,15 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
             while k < sub_args.len() {
                 match sub_args[k].as_str() {
                     "--git-diff" => git_diff = true,
-                    "--depth" | "-d" => {
-                        k += 1;
-                        let Some(Ok(n)) = sub_args.get(k).map(|v| v.parse::<usize>()) else {
-                            eprintln!("zmap impact: --depth requires a positive integer");
-                            return 2;
-                        };
-                        max_depth = n.max(1);
-                    }
+                    "--depth" | "-d" => match parse_depth_opt(sub_args, &mut k, "impact") {
+                        Ok(n) => max_depth = n,
+                        Err(c) => return c,
+                    },
                     s if s.starts_with("--depth=") => {
-                        let Ok(n) = s["--depth=".len()..].parse::<usize>() else {
-                            eprintln!("zmap impact: --depth requires a positive integer");
-                            return 2;
-                        };
-                        max_depth = n.max(1);
+                        match parse_depth_opt(sub_args, &mut k, "impact") {
+                            Ok(n) => max_depth = n,
+                            Err(c) => return c,
+                        }
                     }
                     other if other.starts_with('-') => {
                         eprintln!("zmap impact: unknown option '{other}'");
@@ -584,25 +616,10 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                 work_dir.clone()
             };
             let opts = ImpactOpts { target, git_diff, max_depth, json };
-            match execute_with_recovery(&target_dir, force_rebuild, |ws, idx| {
+            let res = execute_with_recovery(&target_dir, force_rebuild, |ws, idx| {
                 run_impact_in_dir(ws, idx, &opts, Some(&work_dir), tty)
-            }) {
-                Ok((opened, out, found)) => {
-                    let pool_h = opened.build_stats.as_ref().map(|b| b.pool_hits).unwrap_or(0);
-                    maybe_record_query(
-                        opened.rebuilt,
-                        pool_h,
-                        out.len(),
-                        49_152,
-                        t0.elapsed().as_micros() as u64,
-                    );
-                    if !out.is_empty() {
-                        let _ = write_stdout(&out);
-                    }
-                    if found { 0 } else { 1 }
-                }
-                Err(e) => map_io_err(&e),
-            }
+            });
+            finish_query(res, 49_152, false, t0)
         }
         "slice" => {
             let mut spec_opt: Option<String> = None;
@@ -632,28 +649,12 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
             } else {
                 work_dir.clone()
             };
-            match execute_with_recovery(&target_dir, force_rebuild, |ws, idx| {
+            let res = execute_with_recovery(&target_dir, force_rebuild, |ws, idx| {
                 run_slice_in_dir(ws, idx, &spec, Some(&work_dir), json, tty)
-            }) {
-                Ok((opened, out, found)) => {
-                    let pool_h = opened.build_stats.as_ref().map(|b| b.pool_hits).unwrap_or(0);
-                    maybe_record_query(
-                        opened.rebuilt,
-                        pool_h,
-                        out.len(),
-                        24_576,
-                        t0.elapsed().as_micros() as u64,
-                    );
-                    if !out.is_empty() {
-                        let _ = write_stdout(&out);
-                    }
-                    if found { 0 } else { 1 }
-                }
-                Err(e) => map_io_err(&e),
-            }
+            });
+            finish_query(res, 24_576, false, t0)
         }
         unknown => {
-            // Shorthand `zmap <existing_path> [--budget N] [--exported]` -> `zmap outline <existing_path> ...`
             if work_dir.join(unknown).exists()
                 || unknown == "."
                 || unknown.starts_with("--budget")

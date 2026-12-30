@@ -3,10 +3,11 @@ name: Release
 on:
   push:
     tags:
-      - "v*.*.*"
+      - "v[0-9]*.[0-9]*.[0-9]*"
+  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -14,57 +15,90 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
 jobs:
+  release-gate:
+    name: Release Readiness Gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify git tag matches Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          CARGO_VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [ "$TAG_VER" != "$CARGO_VER" ]; then
+            echo "error: tag version ($TAG_VER) != Cargo.toml version ($CARGO_VER)" >&2
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify slug, shell scripts, formatting, Clippy, docs, & tests
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          ./scripts/set-repo-url.sh --check
+          sh -n scripts/install.sh && bash -n scripts/set-repo-url.sh
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck scripts/install.sh scripts/set-repo-url.sh
+          fi
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo doc --locked --no-deps --document-private-items
+          cargo test --locked --release
+
   build-archive:
     name: Build (${{ matrix.target }})
+    needs: release-gate
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-musl
-            os: ubuntu-latest
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
             archive: tar.gz
-            linker: rust-lld
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
+            musl: true
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
             archive: tar.gz
-          - target: aarch64-unknown-linux-musl
-            os: ubuntu-latest
+            musl: true
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
             archive: tar.gz
-            linker: rust-lld
-          - target: i686-unknown-linux-musl
-            os: ubuntu-latest
+            musl: false
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
             archive: tar.gz
-            linker: rust-lld
-          - target: i686-unknown-linux-gnu
-            os: ubuntu-latest
+            musl: false
+          - os: macos-15
+            target: aarch64-apple-darwin
             archive: tar.gz
-            cross: i686
-          - target: armv7-unknown-linux-musleabihf
-            os: ubuntu-latest
+            musl: false
+          - os: macos-15
+            target: x86_64-apple-darwin
             archive: tar.gz
-            linker: rust-lld
-          - target: riscv64gc-unknown-linux-musl
-            os: ubuntu-latest
-            archive: tar.gz
-            linker: rust-lld
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            archive: tar.gz
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            archive: tar.gz
-          - target: x86_64-pc-windows-msvc
-            os: windows-latest
+            musl: false
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
             archive: zip
-          - target: aarch64-pc-windows-msvc
-            os: windows-latest
+            musl: false
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
             archive: zip
+            musl: false
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -72,74 +106,144 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      - name: Install Linux cross/musl toolchain
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends musl-tools binutils
-          if [ "${{ matrix.cross }}" = "i686" ]; then
-            sudo apt-get install -y --no-install-recommends gcc-multilib libc6-dev-i386
-          fi
+      - name: Install musl toolchain
+        if: matrix.musl
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools binutils
 
       - name: Build release binary
         shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: |
-          if [ "${{ matrix.linker }}" = "rust-lld" ]; then
-            export RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+crt-static -C link-self-contained=yes -C linker=rust-lld"
+          if [ "${{ matrix.musl }}" = "true" ]; then
+            export CC_x86_64_unknown_linux_musl=/usr/bin/musl-gcc
+            export CC_aarch64_unknown_linux_musl=/usr/bin/musl-gcc
+          elif [ "${{ runner.os }}" = "Windows" ]; then
+            export RUSTFLAGS="-C target-feature=+crt-static"
           fi
           cargo build --release --locked --target "${{ matrix.target }}"
 
-      - name: Verify static musl binary has zero dynamic dependencies
-        if: contains(matrix.target, 'musl')
+      - name: Verify linkage, sign, & package archive
+        shell: bash
         run: |
-          BIN="target/${{ matrix.target }}/release/zmap"
-          ! readelf -l "$BIN" | grep -q 'INTERP'
-          ! readelf -d "$BIN" 2>/dev/null | grep -q 'NEEDED'
-
-      - name: Package Unix tar.gz
-        if: matrix.archive == 'tar.gz'
-        run: |
+          set -euo pipefail
           STAGE="dist/zmap-${{ matrix.target }}"
           mkdir -p "$STAGE"
-          cp "target/${{ matrix.target }}/release/zmap" "$STAGE/zmap"
-          cp README.md LICENSE-MIT UNLICENSE COPYING "$STAGE/"
-          tar -C "$STAGE" -czf "dist/zmap-${{ matrix.target }}.tar.gz" zmap README.md LICENSE-MIT UNLICENSE COPYING
+          EXT=""
+          [ "${{ runner.os }}" = "Windows" ] && EXT=".exe"
+          cp "target/${{ matrix.target }}/release/zmap${EXT}" "$STAGE/zmap${EXT}"
+          cp README.md CHANGELOG.md LICENSE-MIT UNLICENSE COPYING "$STAGE/"
+          cp skills/zenmap/SKILL.md "$STAGE/SKILL.md"
+          if [ -n "$EXT" ]; then
+            cp scripts/install.ps1 "$STAGE/install.ps1"
+          else
+            chmod 0755 "$STAGE/zmap"
+            cp scripts/install.sh "$STAGE/install.sh"
+            chmod 0755 "$STAGE/install.sh"
+          fi
 
-      - name: Package Windows zip
-        if: matrix.archive == 'zip'
-        shell: pwsh
-        run: |
-          $Stage = "dist/zmap-${{ matrix.target }}"
-          New-Item -ItemType Directory -Force -Path $Stage | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/zmap.exe" "$Stage/zmap.exe" -Force
-          Copy-Item README.md, LICENSE-MIT, UNLICENSE, COPYING "$Stage/" -Force
-          Compress-Archive -Path "$Stage/*" -DestinationPath "dist/zmap-${{ matrix.target }}.zip" -Force
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            codesign --force --sign - "$STAGE/zmap"
+            codesign --verify --verbose "$STAGE/zmap"
+          elif [ "${{ matrix.musl }}" = "true" ]; then
+            ! readelf -l "$STAGE/zmap" | grep -q 'INTERP'
+            ! readelf -d "$STAGE/zmap" 2>/dev/null | grep -q 'NEEDED'
+          fi
+
+          if [ "${{ matrix.target }}" = "x86_64-apple-darwin" ] && [ "$(uname -m)" = "arm64" ]; then
+            file "$STAGE/zmap" | grep -Eq 'Mach-O 64-bit executable x86_64'
+          else
+            "$STAGE/zmap${EXT}" --version
+          fi
+
+          ARCHIVE="dist/zmap-${{ matrix.target }}.${{ matrix.archive }}"
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            powershell.exe -NoProfile -Command "Compress-Archive -Path '${STAGE}/*' -DestinationPath '${ARCHIVE}' -Force"
+          else
+            tar -C "$STAGE" -czf "$ARCHIVE" zmap SKILL.md README.md CHANGELOG.md LICENSE-MIT UNLICENSE COPYING install.sh
+          fi
+          (cd dist && (sha256sum "zmap-${{ matrix.target }}.${{ matrix.archive }}" 2>/dev/null || shasum -a 256 "zmap-${{ matrix.target }}.${{ matrix.archive }}") | tr -d '\r' | sed 's/ \*/  /' > "zmap-${{ matrix.target }}.${{ matrix.archive }}.sha256")
 
       - uses: actions/upload-artifact@v4
         with:
           name: archive-${{ matrix.target }}
-          path: dist/zmap-${{ matrix.target }}.${{ matrix.archive }}
+          path: |
+            dist/zmap-${{ matrix.target }}.${{ matrix.archive }}
+            dist/zmap-${{ matrix.target }}.${{ matrix.archive }}.sha256
+          if-no-files-found: error
 
   publish:
-    name: Publish Release & SHA256SUMS
-    needs: build-archive
-    runs-on: ubuntu-latest
+    name: Publish GitHub Release & SHA256SUMS
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [release-gate, build-archive]
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
-      - name: Generate SHA256SUMS
+      - name: Generate & verify SHA256SUMS + CHANGELOG notes
+        shell: bash
         run: |
-          cd artifacts
-          sha256sum zmap-* > SHA256SUMS
-          cat SHA256SUMS
+          set -euo pipefail
+          (
+            cd artifacts
+            shopt -s nullglob
+            files=(zmap-*.tar.gz zmap-*.zip)
+            shas=(zmap-*.sha256)
+            if [ "${#files[@]}" -ne 8 ] || [ "${#shas[@]}" -ne 8 ]; then
+              echo "error: expected 8 release archives and 8 .sha256 sidecars, got ${#files[@]} / ${#shas[@]}" >&2
+              exit 1
+            fi
+            cat "${shas[@]}" | tr -d '\r' | sed 's/ \*/  /' | LC_ALL=C sort -k2 > SHA256SUMS
+            rm -f "${shas[@]}"
+            sha256sum -c SHA256SUMS
+            cat SHA256SUMS
+          )
+          VER="${GITHUB_REF_NAME#v}"
+          awk -v ver="$VER" '
+            $0 ~ "^## \\[" ver "\\]" { found=1; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md > release-notes.md
+          if [ ! -s release-notes.md ]; then
+            echo "Release ${GITHUB_REF_NAME} of ZenMap (\`zmap\`)." > release-notes.md
+          fi
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          generate_release_notes: true
-          files: |
-            artifacts/zmap-*
-            artifacts/SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          PRERELEASE_ARGS=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            PRERELEASE_ARGS=(--prerelease)
+          fi
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$GITHUB_REF_NAME" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "ZenMap $GITHUB_REF_NAME" \
+              --notes-file release-notes.md
+            gh release upload "$GITHUB_REF_NAME" \
+              --repo "$GITHUB_REPOSITORY" \
+              --clobber \
+              artifacts/zmap-*.tar.gz \
+              artifacts/zmap-*.zip \
+              artifacts/SHA256SUMS
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "ZenMap $GITHUB_REF_NAME" \
+              --notes-file release-notes.md \
+              --verify-tag \
+              "${PRERELEASE_ARGS[@]+"${PRERELEASE_ARGS[@]}"}" \
+              artifacts/zmap-*.tar.gz \
+              artifacts/zmap-*.zip \
+              artifacts/SHA256SUMS
+          fi
