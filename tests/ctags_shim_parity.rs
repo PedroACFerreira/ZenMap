@@ -88,50 +88,61 @@ fn ctags_etags_readtags_differential_parity_and_loop_safe_fallback() {
     assert!(z_out.status.success(), "stderr: {}", String::from_utf8_lossy(&z_out.stderr));
     let z_tags = parse_tag_names_and_lines(&String::from_utf8_lossy(&z_out.stdout));
 
-    // Compare against stock `/usr/bin/ctags` if present on workstation
-    if Path::new("/usr/bin/ctags").is_file() {
-        let real_out = Command::new("/usr/bin/ctags")
-            .current_dir(&repo)
-            .args(["-R", "-f", "-"])
-            .output()
-            .unwrap();
-        assert!(real_out.status.success());
-        let real_tags = parse_tag_names_and_lines(&String::from_utf8_lossy(&real_out.stdout));
+    let expected_polyglot = [
+        ("CoreEngine", "engine.rs"),
+        ("start_engine", "engine.rs"),
+        ("JobRunner", "worker.py"),
+        ("execute_job", "worker.py"),
+        ("Router", "handler.go"),
+        ("DispatchRoute", "handler.go"),
+        ("FrameHeader", "codec.c"),
+        ("encode_frame", "codec.c"),
+        ("App", "App.java"),
+        ("bootSystem", "App.java"),
+    ];
+    for expected in expected_polyglot {
+        let tup = (expected.0.to_string(), expected.1.to_string());
+        assert!(z_tags.contains(&tup), "zmap ctags shim missing {tup:?}; got {z_tags:?}");
+    }
 
-        for expected in [
-            ("CoreEngine", "engine.rs"),
-            ("start_engine", "engine.rs"),
-            ("JobRunner", "worker.py"),
-            ("execute_job", "worker.py"),
-            ("Router", "handler.go"),
-            ("DispatchRoute", "handler.go"),
-            ("FrameHeader", "codec.c"),
-            ("encode_frame", "codec.c"),
-            ("App", "App.java"),
-            ("bootSystem", "App.java"),
-        ] {
-            let tup = (expected.0.to_string(), expected.1.to_string());
-            assert!(real_tags.contains(&tup), "stock ctags missing {tup:?}");
-            assert!(z_tags.contains(&tup), "zmap ctags shim missing {tup:?}; got {z_tags:?}");
+    // Compare against stock `ctags` if present on workstation / runner
+    let stock_ctags = ["/opt/homebrew/bin/ctags", "/usr/local/bin/ctags", "/usr/bin/ctags"]
+        .into_iter()
+        .map(Path::new)
+        .find(|p| p.is_file());
+    if let Some(ctags_bin) = stock_ctags {
+        let ver_probe = Command::new(ctags_bin).arg("--version").output().unwrap();
+        let is_universal = ver_probe.status.success()
+            && String::from_utf8_lossy(&ver_probe.stdout).contains("Universal Ctags");
+
+        if is_universal {
+            let real_out = Command::new(ctags_bin)
+                .current_dir(&repo)
+                .args(["-R", "-f", "-"])
+                .output()
+                .unwrap();
+            assert!(real_out.status.success());
+            let real_tags = parse_tag_names_and_lines(&String::from_utf8_lossy(&real_out.stdout));
+            for expected in expected_polyglot {
+                let tup = (expected.0.to_string(), expected.1.to_string());
+                assert!(real_tags.contains(&tup), "stock ctags missing {tup:?}");
+            }
         }
 
         // 2. Fallback on exotic flag (`--list-kinds=Rust`) with symlinked `ctags` + copied `universal-ctags` FIRST in PATH:
-        //    MUST NOT infinite-loop and MUST match `/usr/bin/ctags --list-kinds=Rust` byte-for-byte!
+        //    MUST NOT infinite-loop and MUST match stock `ctags --list-kinds=Rust` byte-for-byte!
         let fb_out = Command::new(shim_bin_dir.join("ctags"))
             .current_dir(&repo)
             .env("PATH", &prepended_path)
             .arg("--list-kinds=Rust")
             .output()
             .unwrap();
-        let stock_fb = Command::new("/usr/bin/ctags")
-            .current_dir(&repo)
-            .arg("--list-kinds=Rust")
-            .output()
-            .unwrap();
+        let stock_fb =
+            Command::new(ctags_bin).current_dir(&repo).arg("--list-kinds=Rust").output().unwrap();
         assert_eq!(fb_out.status.code(), stock_fb.status.code());
         assert_eq!(fb_out.stdout, stock_fb.stdout, "fallback stdout polluted or mismatched!");
 
-        // 3. `ZMAP_BYPASS=1` delegates straight to stock `/usr/bin/ctags`
+        // 3. `ZMAP_BYPASS=1` delegates straight to stock `ctags`
         let byp = Command::new(shim_bin_dir.join("ctags"))
             .current_dir(&repo)
             .env("PATH", &prepended_path)
@@ -139,8 +150,11 @@ fn ctags_etags_readtags_differential_parity_and_loop_safe_fallback() {
             .arg("--version")
             .output()
             .unwrap();
-        assert!(byp.status.success());
-        assert!(String::from_utf8_lossy(&byp.stdout).contains("Universal Ctags"));
+        assert_eq!(byp.status.code(), ver_probe.status.code());
+        assert_eq!(byp.stdout, ver_probe.stdout);
+        if is_universal {
+            assert!(String::from_utf8_lossy(&byp.stdout).contains("Universal Ctags"));
+        }
     }
 
     // 4. Write sorted `tags` file and verify `readtags` binary-search lookup + `-p` prefix match!

@@ -2004,11 +2004,13 @@ pub fn is_umbrella_dir(canon: &Path) -> bool {
     }
     let s = canon.to_string_lossy();
     let no_verbatim = s.strip_prefix(r"\\?\").unwrap_or(&s);
-    let trimmed = no_verbatim.trim_end_matches(['/', '\\']);
+    let raw_trimmed = no_verbatim.trim_end_matches(['/', '\\']);
+    let trimmed = raw_trimmed.strip_prefix("/System/Volumes/Data").unwrap_or(raw_trimmed);
     if matches!(
         trimmed,
         "" | "/home"
             | "/Users"
+            | "/System"
             | "/Volumes"
             | "/mnt"
             | "/media"
@@ -2022,6 +2024,7 @@ pub fn is_umbrella_dir(canon: &Path) -> bool {
             | "/tmp"
             | "/private"
             | "/private/tmp"
+            | "/private/var"
             | "/root"
             | "C:"
             | "c:"

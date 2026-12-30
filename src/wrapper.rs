@@ -182,9 +182,21 @@ pub(crate) fn find_real_tool(kind: ShimKind) -> Option<PathBuf> {
             return Some(p);
         }
     }
-    find_in_search_paths(kind.bin_names(), false, |c| {
+    let found = find_in_search_paths(kind.bin_names(), false, |c| {
         is_usable_real_candidate(c, self_exe.as_deref())
-    })
+    });
+    #[cfg(target_os = "macos")]
+    if matches!(kind, ShimKind::Ctags | ShimKind::Etags)
+        && found.as_deref() == Some(Path::new("/usr/bin/ctags"))
+    {
+        for brew in ["/opt/homebrew/bin/ctags", "/usr/local/bin/ctags", "/opt/local/bin/ctags"] {
+            let p = Path::new(brew);
+            if is_usable_real_candidate(p, self_exe.as_deref()) {
+                return Some(p.to_path_buf());
+            }
+        }
+    }
+    found
 }
 
 /// Delegates execution cleanly to the real underlying `ctags`/`etags`/`readtags` binary with

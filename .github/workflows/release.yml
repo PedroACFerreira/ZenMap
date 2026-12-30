@@ -228,16 +228,18 @@ jobs:
             PRERELEASE_ARGS=(--prerelease)
           fi
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release edit "$GITHUB_REF_NAME" \
-              --repo "$GITHUB_REPOSITORY" \
-              --title "ZenMap $GITHUB_REF_NAME" \
-              --notes-file release-notes.md
             gh release upload "$GITHUB_REF_NAME" \
               --repo "$GITHUB_REPOSITORY" \
               --clobber \
               artifacts/zmap-*.tar.gz \
               artifacts/zmap-*.zip \
               artifacts/SHA256SUMS
+            gh release edit "$GITHUB_REF_NAME" \
+              --repo "$GITHUB_REPOSITORY" \
+              --tag "$GITHUB_REF_NAME" \
+              --draft=false \
+              --title "ZenMap $GITHUB_REF_NAME" \
+              --notes-file release-notes.md
           else
             gh release create "$GITHUB_REF_NAME" \
               --repo "$GITHUB_REPOSITORY" \

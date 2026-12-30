@@ -303,4 +303,13 @@ fn scope_substring_git_config_comments_and_unsorted_json_tags_regressions() {
             "benign [diff] / commented # [filter] disabled git status and missed staged change: {imp_txt}"
         );
     }
+
+    // 4. macOS APFS Data volume firmlink umbrella paths (`/System/Volumes/Data/...`)
+    assert!(zenmap::sys::is_umbrella_dir(Path::new("/System/Volumes/Data")));
+    assert!(zenmap::sys::is_umbrella_dir(Path::new("/System/Volumes/Data/home")));
+    assert!(zenmap::sys::is_umbrella_dir(Path::new("/System/Volumes/Data/Users")));
+    assert!(zenmap::sys::is_umbrella_dir(Path::new("/System/Volumes/Data/Users/runner")));
+    assert!(!zenmap::sys::is_umbrella_dir(Path::new(
+        "/System/Volumes/Data/Users/runner/work/ZenMap/ZenMap"
+    )));
 }
