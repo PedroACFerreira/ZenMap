@@ -304,10 +304,12 @@ pub(crate) fn collect_harness_audits(home: &Path) -> Vec<HarnessAudit> {
 pub(crate) fn run_audit_agents(
     explicit_home: Option<&Path>,
     fix: bool,
+    shims: bool,
     json: bool,
 ) -> io::Result<String> {
     let home = resolve_target_home(explicit_home)?;
     let mut audits = collect_harness_audits(&home);
+    let mut wired_shims: Vec<String> = Vec::new();
 
     if fix {
         for a in &audits {
@@ -328,6 +330,9 @@ pub(crate) fn run_audit_agents(
         }
         audits = collect_harness_audits(&home);
     }
+    if shims && let Some(shim_dir) = crate::wrapper::default_shim_dir(explicit_home) {
+        wired_shims = crate::wrapper::wire_tool_shims(&shim_dir)?;
+    }
 
     if json {
         let mut s = String::from("{\"harnesses\":[");
@@ -342,12 +347,21 @@ pub(crate) fn run_audit_agents(
             json_escape_into(&a.skill_path.to_string_lossy(), &mut s);
             s.push_str("\"}");
         }
+        s.push_str("],\"shims\":[");
+        for (i, sh) in wired_shims.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push('"');
+            json_escape_into(sh, &mut s);
+            s.push('"');
+        }
         s.push_str("]}\n");
         return Ok(s);
     }
 
     let tty = io::IsTerminal::is_terminal(&io::stdout());
-    let mut out = String::with_capacity(512);
+    let mut out = String::with_capacity(640);
     let _ = writeln!(
         out,
         "ZenMap Agent Harness Audit (home: {}):",
@@ -367,6 +381,16 @@ pub(crate) fn run_audit_agents(
             a.harness,
             state,
             sys::sanitize_tty_str(&a.skill_path.to_string_lossy(), tty)
+        );
+    }
+    if !wired_shims.is_empty()
+        && let Some(shim_dir) = crate::wrapper::default_shim_dir(explicit_home)
+    {
+        let _ = writeln!(
+            out,
+            "  Tool wrappers  wired ({}) in {}",
+            wired_shims.join(", "),
+            sys::sanitize_tty_str(&shim_dir.to_string_lossy(), tty)
         );
     }
     Ok(out)
@@ -400,6 +424,9 @@ pub(crate) fn run_unwire_agents(explicit_home: Option<&Path>) -> io::Result<Stri
         if remove_fenced_block_ext(&home.join(rel), "")? {
             removed += 1;
         }
+    }
+    if let Some(shim_dir) = crate::wrapper::default_shim_dir(explicit_home) {
+        removed += crate::wrapper::unwire_tool_shims(&shim_dir)?;
     }
     let tty = io::IsTerminal::is_terminal(&io::stdout());
     Ok(format!(
@@ -476,6 +503,15 @@ pub(crate) fn run_doctor(cwd: &Path, json: bool) -> io::Result<String> {
         if ledger.telemetry_enabled { "on (redacted local counters)" } else { "off (default)" }
     );
     let _ = writeln!(out, "  Agent wiring   : {wired_cnt}/{det_cnt} detected harnesses wired");
+    if let Some(shim_dir) = crate::wrapper::default_shim_dir(None) {
+        let active = crate::wrapper::active_shims_in_dir(&shim_dir);
+        let label = if active.is_empty() {
+            "none (run `zmap --audit-agents --fix --shims`)".to_string()
+        } else {
+            active.join(", ")
+        };
+        let _ = writeln!(out, "  Tool wrappers  : {label}");
+    }
     out.push_str("  Companions     :\n");
     for c in &companions {
         if let Some(p) = &c.path {

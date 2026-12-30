@@ -7,6 +7,8 @@ use std::{
     fs,
     io::{self, BufWriter, IsTerminal, Read as _, Write},
     path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::Instant,
 };
 
 use crate::{
@@ -14,11 +16,12 @@ use crate::{
     model::{Lang, ParsedUnit, SymKind},
     scan::{ScannerScratch, scan_source},
     simd::{active_tier, build_line_offsets},
+    stats::maybe_record_shim_query,
     sys::{
         self, MAX_SOURCE_FILE_BYTES, ParentDirFdCache, RootDirHandle, json_escape_into,
         read_source_bounded, read_source_bounded_into,
     },
-    wrapper::{ShimKind, exec_fallback, find_real_tool, is_bypass_enabled},
+    wrapper::{ShimKind, exec_fallback, find_in_search_paths, find_real_tool, is_bypass_enabled},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -38,6 +41,7 @@ pub(crate) fn run_shim(kind: ShimKind, raw_args: &[String]) -> i32 {
         ShimKind::Ctags => run_ctags_or_etags(false, raw_args),
         ShimKind::Etags => run_ctags_or_etags(true, raw_args),
         ShimKind::Readtags => run_readtags(raw_args),
+        ShimKind::AstGrep => run_ast_grep(raw_args),
     }
 }
 
@@ -117,15 +121,25 @@ fn run_ctags_or_etags(default_etags: bool, raw_args: &[String]) -> i32 {
             raw_dest.as_str()
         };
 
-    if let Err(e) =
-        emit_tags(recursive, &paths, format, ex_line_nums, sort_tags, append, target_dest)
-    {
-        let raw = e.to_string();
-        let msg = sys::sanitize_tty_str(&raw, io::stderr().is_terminal());
-        eprintln!("ctags (zmap): {msg}");
-        return if e.kind() == io::ErrorKind::PermissionDenied { 2 } else { 1 };
+    let t0 = Instant::now();
+    match emit_tags(recursive, &paths, format, ex_line_nums, sort_tags, append, target_dest) {
+        Ok((rebuilt, pool_hits, emitted, est_raw)) => {
+            maybe_record_shim_query(
+                rebuilt,
+                pool_hits,
+                emitted,
+                est_raw,
+                t0.elapsed().as_micros() as u64,
+            );
+            0
+        }
+        Err(e) => {
+            let raw = e.to_string();
+            let msg = sys::sanitize_tty_str(&raw, io::stderr().is_terminal());
+            eprintln!("ctags (zmap): {msg}");
+            if e.kind() == io::ErrorKind::PermissionDenied { 2 } else { 1 }
+        }
     }
-    0
 }
 
 fn fallback_or_err(kind: ShimKind, raw_args: &[String]) -> i32 {
@@ -353,8 +367,11 @@ fn emit_tags(
     sort_tags: bool,
     append: bool,
     dest: &str,
-) -> io::Result<()> {
+) -> io::Result<(bool, usize, usize, usize)> {
     let mut rows: Vec<TagRow> = Vec::new();
+    let mut rebuilt = false;
+    let mut pool_hits = 0usize;
+    let mut est_raw_bytes = 0usize;
     let need_exact_source_lines = (!ex_line_nums && format == TagsFormat::ViTags)
         || matches!(format, TagsFormat::Xref | TagsFormat::Etags);
 
@@ -368,11 +385,16 @@ fn emit_tags(
         && (paths.is_empty() || (paths.len() == 1 && paths[0] == Path::new(".")))
     {
         let opened = open_or_build_index(&cwd, false)?;
+        rebuilt = opened.rebuilt;
+        pool_hits = opened.build_stats.as_ref().map_or(0, |b| b.pool_hits);
+        est_raw_bytes = (opened.index.file_count() as usize).saturating_mul(3200);
         if collect_rows_from_index(&opened, need_exact_source_lines, &mut rows).is_err() {
             rows.clear();
             let (ws, bad_tag) = (opened.ws, opened.index.trailer.file_id_tag);
             drop(opened.index);
             let fresh = rebuild_after_corruption(&ws, bad_tag)?;
+            rebuilt = true;
+            est_raw_bytes = (fresh.index.file_count() as usize).saturating_mul(3200);
             collect_rows_from_index(&fresh, need_exact_source_lines, &mut rows)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?;
         }
@@ -598,20 +620,25 @@ fn emit_tags(
         }
     }
 
+    if est_raw_bytes == 0 {
+        est_raw_bytes = rows.len().saturating_mul(512).max(out_bytes.len());
+    }
+    let stats_tuple = (rebuilt, pool_hits, out_bytes.len(), est_raw_bytes);
+
     if dest == "-" {
         let stdout = io::stdout();
         let mut lock = BufWriter::new(stdout.lock());
         lock.write_all(&out_bytes)?;
         lock.flush()?;
     } else if dest == "/dev/null" || (cfg!(windows) && dest.eq_ignore_ascii_case("NUL")) {
-        return Ok(());
+        return Ok(stats_tuple);
     } else {
         let dest_path = Path::new(dest);
         if let Ok(sm) = fs::symlink_metadata(dest_path) {
             if sm.file_type().is_symlink() {
                 return match fs::metadata(dest_path) {
                     Ok(t) if !t.is_file() && !t.is_dir() => {
-                        write_direct_stream(dest_path, &out_bytes)
+                        write_direct_stream(dest_path, &out_bytes).map(|()| stats_tuple)
                     }
                     _ => Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
@@ -620,7 +647,7 @@ fn emit_tags(
                 };
             }
             if !sm.is_file() {
-                return write_direct_stream(dest_path, &out_bytes);
+                return write_direct_stream(dest_path, &out_bytes).map(|()| stats_tuple);
             }
         }
         let (mut tf, tmp) = sys::open_private_temp(dest_path, "tags")?;
@@ -637,17 +664,17 @@ fn emit_tags(
             return Err(e);
         }
     }
-    Ok(())
+    Ok(stats_tuple)
 }
 
 // ==================== READTAGS SHIM ====================
 
-fn write_readtags_line(out: &mut impl Write, line: &[u8], show_ext_fields: bool) {
+fn write_readtags_line(out: &mut impl Write, line: &[u8], show_ext_fields: bool) -> usize {
     let line = line.strip_suffix(b"\r").unwrap_or(line);
     if show_ext_fields {
         let _ = out.write_all(line);
         let _ = out.write_all(b"\n");
-        return;
+        return line.len() + 1;
     }
     let mut tabs = 0usize;
     let mut cut = line.len();
@@ -681,9 +708,11 @@ fn write_readtags_line(out: &mut impl Write, line: &[u8], show_ext_fields: bool)
     }
     let _ = out.write_all(&line[..cut]);
     let _ = out.write_all(b"\n");
+    cut + 1
 }
 
 fn run_readtags(raw_args: &[String]) -> i32 {
+    let t0 = Instant::now();
     let mut tag_file = PathBuf::from("tags");
     let mut prefix_match = false;
     let mut icase = false;
@@ -745,14 +774,22 @@ fn run_readtags(raw_args: &[String]) -> i32 {
     };
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
+    let mut emitted_bytes = 0usize;
 
     if list_all {
         for line in data.split(|&b| b == b'\n') {
             if !line.is_empty() && !line.starts_with(b"!") {
-                write_readtags_line(&mut out, line, show_ext);
+                emitted_bytes += write_readtags_line(&mut out, line, show_ext);
             }
         }
         let _ = out.flush();
+        maybe_record_shim_query(
+            false,
+            0,
+            emitted_bytes,
+            data.len(),
+            t0.elapsed().as_micros() as u64,
+        );
         return 0;
     }
 
@@ -802,7 +839,7 @@ fn run_readtags(raw_args: &[String]) -> i32 {
                     let matched =
                         if prefix_match { name.starts_with(q_bytes) } else { name == q_bytes };
                     if matched {
-                        write_readtags_line(&mut out, line, show_ext);
+                        emitted_bytes += write_readtags_line(&mut out, line, show_ext);
                     } else if name > q_bytes && (!prefix_match || !name.starts_with(q_bytes)) {
                         break;
                     }
@@ -828,10 +865,501 @@ fn run_readtags(raw_args: &[String]) -> i32 {
                 (false, false) => name == q_bytes,
             };
             if matched {
-                write_readtags_line(&mut out, line, show_ext);
+                emitted_bytes += write_readtags_line(&mut out, line, show_ext);
             }
         }
     }
     let _ = out.flush();
+    maybe_record_shim_query(false, 0, emitted_bytes, data.len(), t0.elapsed().as_micros() as u64);
     0
+}
+
+// ==================== AST-GREP ACCELERATOR SHIM ====================
+
+const AST_KEYWORDS: &[&str] = &[
+    "abstract",
+    "async",
+    "await",
+    "boolean",
+    "break",
+    "case",
+    "catch",
+    "class",
+    "const",
+    "continue",
+    "contract",
+    "create",
+    "default",
+    "delete",
+    "elif",
+    "else",
+    "enum",
+    "event",
+    "export",
+    "extends",
+    "false",
+    "final",
+    "finally",
+    "from",
+    "func",
+    "function",
+    "global",
+    "impl",
+    "implements",
+    "import",
+    "index",
+    "interface",
+    "internal",
+    "isize",
+    "library",
+    "match",
+    "module",
+    "mut",
+    "namespace",
+    "null",
+    "number",
+    "object",
+    "override",
+    "package",
+    " payable",
+    "private",
+    "protected",
+    "public",
+    "readonly",
+    "record",
+    "return",
+    "returns",
+    "select",
+    "self",
+    "Self",
+    "static",
+    "string",
+    "struct",
+    "super",
+    "switch",
+    "table",
+    "then",
+    "this",
+    "throw",
+    "throws",
+    "trait",
+    "true",
+    "type",
+    "typeof",
+    "undefined",
+    "unsafe",
+    "usize",
+    "view",
+    "virtual",
+    "void",
+    "where",
+    "while",
+    "with",
+    "yield",
+];
+
+fn extract_ast_anchor(pat: &str) -> Option<&str> {
+    let b = pat.as_bytes();
+    let mut best: Option<&str> = None;
+    let mut i = 0usize;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i = (i + 2).min(b.len()),
+            b'\'' | b'"' | b'`' => {
+                let q = b[i];
+                i += 1;
+                while i < b.len() {
+                    if b[i] == b'\\' {
+                        i = (i + 2).min(b.len());
+                    } else if b[i] == q {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'/' if b.get(i + 1) == Some(&b'/') => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(b.len());
+            }
+            b'$' => {
+                while i < b.len() && (b[i] == b'$' || b[i].is_ascii_alphanumeric() || b[i] == b'_')
+                {
+                    i += 1;
+                }
+            }
+            c if c.is_ascii_alphabetic() || c == b'_' => {
+                let start = i;
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                    i += 1;
+                }
+                let tok = &pat[start..i];
+                if tok.len() >= 4
+                    && !AST_KEYWORDS.iter().any(|&kw| kw.trim() == tok)
+                    && best.is_none_or(|prev| tok.len() > prev.len())
+                {
+                    best = Some(tok);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    best
+}
+
+fn decl_ident_from_pattern<'a>(lang_raw: &str, pat: &'a str) -> Option<(&'static [Lang], &'a str)> {
+    let p = pat.trim_start();
+    let l = lang_raw.to_ascii_lowercase();
+    let (langs, prefixes): (&'static [Lang], &[&str]) = match l.as_str() {
+        "go" | "golang" => (&[Lang::Go], &["func ", "type "]),
+        "py" | "python" => (&[Lang::Python], &["async def ", "def ", "class "]),
+        "ts" | "typescript" => (
+            &[Lang::TypeScript, Lang::Tsx],
+            &[
+                "export async function ",
+                "export abstract class ",
+                "export interface ",
+                "export function ",
+                "export class ",
+                "export const ",
+                "export type ",
+                "export enum ",
+            ],
+        ),
+        "tsx" => (
+            &[Lang::Tsx, Lang::TypeScript],
+            &[
+                "export async function ",
+                "export interface ",
+                "export function ",
+                "export class ",
+                "export const ",
+                "export type ",
+            ],
+        ),
+        "js" | "javascript" | "jsx" => (
+            &[Lang::JavaScript, Lang::Tsx],
+            &["export async function ", "export function ", "export class ", "export const "],
+        ),
+        "sol" | "solidity" => (&[Lang::Solidity], &["contract ", "interface ", "library "]),
+        _ => return None,
+    };
+    for &kw in prefixes {
+        if let Some(rest) = p.strip_prefix(kw) {
+            let rest = rest.trim_start();
+            let end = rest
+                .as_bytes()
+                .iter()
+                .position(|&c| !(c.is_ascii_alphanumeric() || c == b'_'))
+                .unwrap_or(rest.len());
+            if end > 0 && (rest.as_bytes()[0].is_ascii_alphabetic() || rest.starts_with('_')) {
+                return Some((langs, &rest[..end]));
+            }
+        }
+    }
+    None
+}
+
+fn run_ast_grep(raw_args: &[String]) -> i32 {
+    let t0 = Instant::now();
+    if raw_args.is_empty() {
+        return fallback_or_err(ShimKind::AstGrep, raw_args);
+    }
+
+    let mut idx = 0usize;
+    let mut forwarded: Vec<String> = Vec::with_capacity(raw_args.len() + 4);
+    if raw_args[0] == "run" {
+        forwarded.push("run".to_string());
+        idx = 1;
+    } else if matches!(
+        raw_args[0].as_str(),
+        "scan" | "test" | "new" | "lsp" | "outline" | "completions" | "help"
+    ) {
+        let is_ro = raw_args[0] == "outline";
+        let rc = fallback_or_err(ShimKind::AstGrep, raw_args);
+        if is_ro && rc == 0 {
+            maybe_record_shim_query(false, 0, 512, 512, t0.elapsed().as_micros() as u64);
+        }
+        return rc;
+    }
+
+    let mut pattern: Option<String> = None;
+    let mut lang: Option<String> = None;
+    let mut json_style: Option<String> = None;
+    let mut target_paths: Vec<String> = Vec::new();
+    let mut end_opts = false;
+
+    while idx < raw_args.len() {
+        let a = raw_args[idx].as_str();
+        if end_opts {
+            target_paths.push(raw_args[idx].clone());
+            idx += 1;
+            continue;
+        }
+        match a {
+            "--" => end_opts = true,
+            "-h" | "--help" | "-V" | "--version" | "-r" | "--rewrite" | "-i" | "--interactive"
+            | "-U" | "--update-all" | "--stdin" | "-c" | "--config" | "--custom-languages"
+            | "--follow" | "--no-ignore" | "--globs" | "--debug-query" | "--inspect"
+            | "--strictness" => {
+                return fallback_or_err(ShimKind::AstGrep, raw_args);
+            }
+            _ if a.starts_with("--rewrite=")
+                || a.starts_with("--config=")
+                || a.starts_with("--custom-languages=")
+                || a.starts_with("--no-ignore=")
+                || a.starts_with("--globs=")
+                || a.starts_with("--debug-query=")
+                || a.starts_with("--inspect=")
+                || a.starts_with("--strictness=") =>
+            {
+                return fallback_or_err(ShimKind::AstGrep, raw_args);
+            }
+            "-p" | "--pattern" => {
+                idx += 1;
+                let Some(v) = raw_args.get(idx) else {
+                    return fallback_or_err(ShimKind::AstGrep, raw_args);
+                };
+                if pattern.is_some() {
+                    return fallback_or_err(ShimKind::AstGrep, raw_args);
+                }
+                pattern = Some(v.clone());
+                forwarded.push(a.to_string());
+                forwarded.push(v.clone());
+            }
+            _ if a.starts_with("--pattern=") => {
+                if pattern.is_some() {
+                    return fallback_or_err(ShimKind::AstGrep, raw_args);
+                }
+                pattern = Some(a["--pattern=".len()..].to_string());
+                forwarded.push(a.to_string());
+            }
+            "-l" | "--lang" => {
+                idx += 1;
+                let Some(v) = raw_args.get(idx) else {
+                    return fallback_or_err(ShimKind::AstGrep, raw_args);
+                };
+                lang = Some(v.clone());
+                forwarded.push(a.to_string());
+                forwarded.push(v.clone());
+            }
+            _ if a.starts_with("--lang=") => {
+                lang = Some(a["--lang=".len()..].to_string());
+                forwarded.push(a.to_string());
+            }
+            "--json" => {
+                json_style = Some("pretty".to_string());
+                forwarded.push(a.to_string());
+            }
+            _ if a.starts_with("--json=") => {
+                json_style = Some(a["--json=".len()..].to_string());
+                forwarded.push(a.to_string());
+            }
+            "--files-with-matches" => forwarded.push(a.to_string()),
+            "-k" | "--kind" | "--selector" | "-j" | "--threads" | "--color" | "--heading"
+            | "-A" | "--after" | "-B" | "--before" | "-C" | "--context" => {
+                idx += 1;
+                let Some(v) = raw_args.get(idx) else {
+                    return fallback_or_err(ShimKind::AstGrep, raw_args);
+                };
+                forwarded.push(a.to_string());
+                forwarded.push(v.clone());
+            }
+            _ if a.starts_with("--kind=")
+                || a.starts_with("--selector=")
+                || a.starts_with("--threads=")
+                || a.starts_with("--color=")
+                || a.starts_with("--heading=")
+                || a.starts_with("--after=")
+                || a.starts_with("--before=")
+                || a.starts_with("--context=") =>
+            {
+                forwarded.push(a.to_string());
+            }
+            _ if a.starts_with('-') => return fallback_or_err(ShimKind::AstGrep, raw_args),
+            _ => target_paths.push(raw_args[idx].clone()),
+        }
+        idx += 1;
+    }
+
+    let Some(pat) = pattern else {
+        return fallback_or_err(ShimKind::AstGrep, raw_args);
+    };
+    let Ok(cwd) = std::env::current_dir() else {
+        return fallback_or_err(ShimKind::AstGrep, raw_args);
+    };
+    if sys::is_umbrella_dir(&cwd)
+        || cwd.join("sgconfig.yml").exists()
+        || cwd.join("sgconfig.yaml").exists()
+    {
+        return fallback_or_err(ShimKind::AstGrep, raw_args);
+    }
+    if let Some(ref l) = lang
+        && matches!(l.to_ascii_lowercase().as_str(), "md" | "markdown" | "mdx" | "html")
+    {
+        return fallback_or_err(ShimKind::AstGrep, raw_args);
+    }
+    // Without `-l`, ast-grep also parses Markdown files where `$` wildcards match prose lines.
+    if lang.is_none() && pat.contains('$') {
+        let rc = fallback_or_err(ShimKind::AstGrep, raw_args);
+        maybe_record_shim_query(false, 0, 512, 512, t0.elapsed().as_micros() as u64);
+        return rc;
+    }
+    // If the caller already passed specific files (<= 2 non-directory files), stock ast-grep is already <5 ms.
+    if !target_paths.is_empty()
+        && target_paths.len() <= 2
+        && target_paths.iter().all(|p| Path::new(p).is_file())
+    {
+        let rc = fallback_or_err(ShimKind::AstGrep, raw_args);
+        maybe_record_shim_query(false, 0, 256, 256, t0.elapsed().as_micros() as u64);
+        return rc;
+    }
+
+    let mut rebuilt = false;
+    let mut pool_hits = 0usize;
+    let mut est_raw_bytes = 32_768usize;
+    let mut narrowed: Option<Vec<String>> = None;
+
+    // Tier 1: Standalone ZMAPIDX1 declaration lookup (~1-4 ms, zero companion dependencies).
+    if let Some(ref l) = lang
+        && let Some((langs, decl_id)) = decl_ident_from_pattern(l, &pat)
+        && let Ok(cwd_canon) = fs::canonicalize(&cwd)
+        && let Ok(opened) = open_or_build_index(&cwd, false)
+        && cwd_canon.starts_with(&opened.ws.root)
+        && !opened.ws.root.join("sgconfig.yml").exists()
+        && !opened.ws.root.join("sgconfig.yaml").exists()
+    {
+        rebuilt = opened.rebuilt;
+        pool_hits = opened.build_stats.as_ref().map_or(0, |b| b.pool_hits);
+        est_raw_bytes = (opened.index.file_count() as usize).saturating_mul(3200);
+        let scope_prefixes: Option<Vec<PathBuf>> = if target_paths.is_empty() {
+            Some(vec![cwd_canon.clone()])
+        } else {
+            target_paths.iter().map(|tp| fs::canonicalize(cwd.join(tp)).ok()).collect()
+        };
+        let mut sym_ids = Vec::new();
+        if let Some(prefixes) = scope_prefixes
+            && opened.index.lookup_syms_by_name(decl_id, &mut sym_ids).is_ok()
+        {
+            let mut files: Vec<String> = Vec::new();
+            let mut ok = true;
+            for sid in sym_ids {
+                let Ok(dsym) = opened.index.sym(sid) else {
+                    ok = false;
+                    break;
+                };
+                let Ok(df) = opened.index.file(dsym.file_id) else {
+                    ok = false;
+                    break;
+                };
+                if !langs.contains(&df.lang_enum()) {
+                    continue;
+                }
+                let Ok(rel_ws) = opened.index.str_span(df.path) else {
+                    ok = false;
+                    break;
+                };
+                let abs_f = opened.ws.root.join(rel_ws);
+                if !prefixes.iter().any(|pfx| abs_f == *pfx || abs_f.starts_with(pfx)) {
+                    continue;
+                }
+                let disp = abs_f
+                    .strip_prefix(&cwd_canon)
+                    .map(|r| r.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| abs_f.to_string_lossy().into_owned());
+                if !files.contains(&disp) {
+                    files.push(disp);
+                }
+            }
+            if ok && files.len() <= 64 {
+                narrowed = Some(files);
+            }
+        }
+    }
+
+    // Tier 2: Companion `zrg` trigram literal pre-filter (~5-10 ms across all languages & AST shapes).
+    if narrowed.is_none()
+        && let Some(anchor) = extract_ast_anchor(&pat)
+        && let Some(zrg_bin) = find_in_search_paths(&["zrg"], true, sys::is_executable_file)
+    {
+        let mut cmd = Command::new(zrg_bin);
+        cmd.args(["--color=never", "--no-messages", "-l", "-F", "-e", anchor, "--"]);
+        if target_paths.is_empty() {
+            cmd.arg(".");
+        } else {
+            cmd.args(&target_paths);
+        }
+        if let Ok(out) = cmd.stdin(Stdio::null()).stderr(Stdio::null()).output() {
+            match out.status.code() {
+                Some(1) if out.stdout.is_empty() => {
+                    narrowed = Some(Vec::new());
+                }
+                Some(0) => {
+                    let s = String::from_utf8_lossy(&out.stdout);
+                    let mut files: Vec<String> = Vec::new();
+                    for line in s.lines() {
+                        let clean = line.trim_end_matches('\r');
+                        let clean = clean.strip_prefix("./").unwrap_or(clean);
+                        if !clean.is_empty() {
+                            files.push(clean.to_string());
+                            if files.len() > 64 {
+                                break;
+                            }
+                        }
+                    }
+                    if files.len() <= 64 {
+                        narrowed = Some(files);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    match narrowed {
+        Some(files) if files.is_empty() => {
+            let mut emitted = 0usize;
+            if matches!(json_style.as_deref(), Some("pretty" | "compact")) {
+                let _ = io::stdout().write_all(b"[]\n");
+                let _ = io::stdout().flush();
+                emitted = 3;
+            }
+            maybe_record_shim_query(
+                rebuilt,
+                pool_hits,
+                emitted,
+                est_raw_bytes,
+                t0.elapsed().as_micros() as u64,
+            );
+            1
+        }
+        Some(files) => {
+            let mut exec_args = forwarded;
+            exec_args.push("--".to_string());
+            exec_args.extend(files.iter().cloned());
+            let rc = fallback_or_err(ShimKind::AstGrep, &exec_args);
+            maybe_record_shim_query(
+                rebuilt,
+                pool_hits,
+                files.len().saturating_mul(160),
+                est_raw_bytes,
+                t0.elapsed().as_micros() as u64,
+            );
+            rc
+        }
+        None => {
+            let rc = fallback_or_err(ShimKind::AstGrep, raw_args);
+            maybe_record_shim_query(rebuilt, pool_hits, 512, 512, t0.elapsed().as_micros() as u64);
+            rc
+        }
+    }
 }

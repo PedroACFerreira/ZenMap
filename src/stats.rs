@@ -11,6 +11,7 @@ use crate::sys;
 pub struct StatsLedger {
     pub telemetry_enabled: bool,
     pub total_queries: u64,
+    pub shim_queries: u64,
     pub warm_hits: u64,
     pub cold_builds: u64,
     pub worktree_pool_hits: u64,
@@ -57,12 +58,13 @@ fn parse_bool_field(json: &[u8], key: &[u8]) -> bool {
 }
 
 fn format_ledger_json(l: &StatsLedger) -> String {
-    let mut s = String::with_capacity(320);
+    let mut s = String::with_capacity(360);
     let _ = writeln!(
         s,
-        "{{\n  \"telemetry_enabled\": {},\n  \"total_queries\": {},\n  \"warm_hits\": {},\n  \"cold_builds\": {},\n  \"worktree_pool_hits\": {},\n  \"est_tokens_emitted\": {},\n  \"est_tokens_saved\": {},\n  \"total_elapsed_us\": {}\n}}",
+        "{{\n  \"telemetry_enabled\": {},\n  \"total_queries\": {},\n  \"shim_queries\": {},\n  \"warm_hits\": {},\n  \"cold_builds\": {},\n  \"worktree_pool_hits\": {},\n  \"est_tokens_emitted\": {},\n  \"est_tokens_saved\": {},\n  \"total_elapsed_us\": {}\n}}",
         l.telemetry_enabled,
         l.total_queries,
+        l.shim_queries,
         l.warm_hits,
         l.cold_builds,
         l.worktree_pool_hits,
@@ -87,6 +89,7 @@ fn load_ledger_from_dir(dir: &Path) -> StatsLedger {
     StatsLedger {
         telemetry_enabled: parse_bool_field(&raw, b"telemetry_enabled"),
         total_queries: parse_u64_field(&raw, b"total_queries"),
+        shim_queries: parse_u64_field(&raw, b"shim_queries"),
         warm_hits: parse_u64_field(&raw, b"warm_hits"),
         cold_builds: parse_u64_field(&raw, b"cold_builds"),
         worktree_pool_hits: parse_u64_field(&raw, b"worktree_pool_hits"),
@@ -139,6 +142,46 @@ pub(crate) fn maybe_record_query(
     est_raw_repo_bytes: usize,
     elapsed_us: u64,
 ) {
+    maybe_record_query_full(
+        dir,
+        rebuilt,
+        pool_hits,
+        emitted_bytes,
+        est_raw_repo_bytes,
+        elapsed_us,
+        false,
+    );
+}
+
+pub(crate) fn maybe_record_shim_query(
+    rebuilt: bool,
+    pool_hits: usize,
+    emitted_bytes: usize,
+    est_raw_repo_bytes: usize,
+    elapsed_us: u64,
+) {
+    if let Some(dir) = sys::cache_root_dir() {
+        maybe_record_query_full(
+            &dir,
+            rebuilt,
+            pool_hits,
+            emitted_bytes,
+            est_raw_repo_bytes,
+            elapsed_us,
+            true,
+        );
+    }
+}
+
+fn maybe_record_query_full(
+    dir: &Path,
+    rebuilt: bool,
+    pool_hits: usize,
+    emitted_bytes: usize,
+    est_raw_repo_bytes: usize,
+    elapsed_us: u64,
+    is_shim: bool,
+) {
     let stats_path = dir.join("stats.json");
     if !sys::stat_nofollow(&stats_path).is_ok_and(|m| m.is_reg) {
         return;
@@ -155,6 +198,9 @@ pub(crate) fn maybe_record_query(
         return;
     }
     l.total_queries = l.total_queries.saturating_add(1);
+    if is_shim {
+        l.shim_queries = l.shim_queries.saturating_add(1);
+    }
     if rebuilt {
         l.cold_builds = l.cold_builds.saturating_add(1);
     } else {

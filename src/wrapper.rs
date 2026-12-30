@@ -1,9 +1,11 @@
-//! Loop-safe real-binary discovery for `ctags`, `etags`, and `readtags` drop-in shims.
+//! Loop-safe real-binary discovery for `ctags`, `universal-ctags`, `etags`, `readtags`, and
+//! `ast-grep` drop-in shims (never touching `sg`, which is `/usr/bin/sg` setgid on Linux).
 //!
-//! Combines three independent loop guards:
-//! 1. Canonical `(dev, ino)` / path identity against `current_exe()`.
-//! 2. 16-byte `.rodata` signature scan (`ZMAP_SELF_7C3E9A`) to catch copied binaries.
-//! 3. `ZMAP_SHIM_PIDS` / `ZMAP_SHIM_INOS` / `ZMAP_SHIM_DEPTH` chain guards to break wrapper loops.
+//! Combines four independent loop guards:
+//! 1. `.bak-pre-zmap` backup lookup in `zmap`'s install directory.
+//! 2. Canonical `(dev, ino)` / path identity against `current_exe()`.
+//! 3. 16-byte `.rodata` signature scan (`ZMAP_SELF_7C3E9A`) to catch copied binaries.
+//! 4. `ZMAP_SHIM_PIDS` / `ZMAP_SHIM_INOS` / `ZMAP_SHIM_DEPTH` chain guards to break wrapper loops.
 
 use std::{
     env, fs,
@@ -15,11 +17,15 @@ use std::{
 #[used]
 pub static ZMAP_SELF_MARKER: [u8; 16] = *b"ZMAP_SELF_7C3E9A";
 
+pub(crate) const MANAGED_SHIM_NAMES: &[&str] =
+    &["zenmap", "ctags", "universal-ctags", "etags", "readtags", "ast-grep"];
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ShimKind {
     Ctags,
     Etags,
     Readtags,
+    AstGrep,
 }
 
 impl ShimKind {
@@ -29,6 +35,7 @@ impl ShimKind {
             "ctags" | "universal-ctags" => Some(Self::Ctags),
             "etags" => Some(Self::Etags),
             "readtags" => Some(Self::Readtags),
+            "ast-grep" => Some(Self::AstGrep),
             _ => None,
         }
     }
@@ -38,6 +45,7 @@ impl ShimKind {
             Self::Ctags => &["ctags", "universal-ctags"],
             Self::Etags => &["etags", "ctags"],
             Self::Readtags => &["readtags"],
+            Self::AstGrep => &["ast-grep"],
         }
     }
 
@@ -46,6 +54,7 @@ impl ShimKind {
             Self::Ctags => "ZMAP_REAL_CTAGS",
             Self::Etags => "ZMAP_REAL_ETAGS",
             Self::Readtags => "ZMAP_REAL_READTAGS",
+            Self::AstGrep => "ZMAP_REAL_AST_GREP",
         }
     }
 }
@@ -171,7 +180,7 @@ pub(crate) fn find_in_search_paths(
     None
 }
 
-/// Locates the genuine non-`zmap` system binary for `kind` on `PATH` (or via override env var).
+/// Locates the genuine non-`zmap` system binary for `kind` on `PATH` (or via override / backup).
 pub(crate) fn find_real_tool(kind: ShimKind) -> Option<PathBuf> {
     let self_exe = env::current_exe().ok().and_then(|p| fs::canonicalize(&p).ok().or(Some(p)));
     if let Ok(ov) = env::var(kind.override_env())
@@ -182,9 +191,45 @@ pub(crate) fn find_real_tool(kind: ShimKind) -> Option<PathBuf> {
             return Some(p);
         }
     }
+    let mut backup_dirs: Vec<PathBuf> = Vec::with_capacity(3);
+    if let Some(dir) = self_exe.as_deref().and_then(Path::parent) {
+        backup_dirs.push(dir.to_path_buf());
+    }
+    if let Ok(id) = env::var("ZMAP_INSTALL_DIR")
+        && !id.is_empty()
+    {
+        let p = PathBuf::from(id);
+        if !backup_dirs.iter().any(|d| d == &p) {
+            backup_dirs.push(p);
+        }
+    }
+    if let Some(home) = crate::sys::user_home_dir() {
+        let lb = home.join(".local").join("bin");
+        if !backup_dirs.iter().any(|d| d == &lb) {
+            backup_dirs.push(lb);
+        }
+    }
+    for dir in &backup_dirs {
+        for &b in kind.bin_names() {
+            let bak = dir.join(format!("{b}{}.bak-pre-zmap", env::consts::EXE_SUFFIX));
+            if is_usable_real_candidate(&bak, self_exe.as_deref()) {
+                return Some(bak);
+            }
+        }
+    }
     let found = find_in_search_paths(kind.bin_names(), false, |c| {
         is_usable_real_candidate(c, self_exe.as_deref())
     });
+    if kind == ShimKind::AstGrep
+        && found.is_none()
+        && let Some(home) = crate::sys::user_home_dir()
+    {
+        let cargo_sg =
+            home.join(".cargo").join("bin").join(format!("ast-grep{}", env::consts::EXE_SUFFIX));
+        if is_usable_real_candidate(&cargo_sg, self_exe.as_deref()) {
+            return Some(cargo_sg);
+        }
+    }
     #[cfg(target_os = "macos")]
     if matches!(kind, ShimKind::Ctags | ShimKind::Etags)
         && found.as_deref() == Some(Path::new("/usr/bin/ctags"))
@@ -239,4 +284,138 @@ pub(crate) fn exec_fallback(kind: ShimKind, raw_args: &[String]) -> io::Result<i
         .stderr(Stdio::inherit())
         .status()?;
     Ok(status.code().unwrap_or(1))
+}
+
+pub(crate) fn is_managed_shim_file(path: &Path, zmap_exe: Option<&Path>) -> bool {
+    let Ok(sm) = fs::symlink_metadata(path) else { return false };
+    if sm.file_type().is_symlink() {
+        if let Ok(target) = fs::read_link(path)
+            && let Some(leaf) = target.file_name().and_then(|s| s.to_str())
+            && matches!(leaf.strip_suffix(".exe").unwrap_or(leaf), "zmap" | "zenmap")
+        {
+            return true;
+        }
+        if let (Ok(c1), Some(Ok(c2))) = (fs::canonicalize(path), zmap_exe.map(fs::canonicalize)) {
+            return c1 == c2;
+        }
+        return false;
+    }
+    if !sm.is_file() {
+        return false;
+    }
+    if let Some(ze) = zmap_exe
+        && let (Ok(m1), Ok(m2)) = (crate::sys::stat_nofollow(path), crate::sys::stat_nofollow(ze))
+        && m1.dev != 0
+        && m1.dev == m2.dev
+        && m1.ino == m2.ino
+    {
+        return true;
+    }
+    file_contains_self_marker(path)
+}
+
+pub(crate) fn default_shim_dir(explicit_home: Option<&Path>) -> Option<PathBuf> {
+    if let Some(h) = explicit_home {
+        return Some(h.join(".local").join("bin"));
+    }
+    if let Ok(d) = env::var("ZMAP_INSTALL_DIR")
+        && !d.is_empty()
+    {
+        return Some(PathBuf::from(d));
+    }
+    if let Ok(ov) = env::var("ZMAP_AGENT_HOME")
+        && !ov.is_empty()
+    {
+        return Some(PathBuf::from(ov).join(".local").join("bin"));
+    }
+    crate::sys::user_home_dir().map(|h| h.join(".local").join("bin"))
+}
+
+pub(crate) fn wire_tool_shims(install_dir: &Path) -> io::Result<Vec<String>> {
+    fs::create_dir_all(install_dir)?;
+    let exe_sfx = env::consts::EXE_SUFFIX;
+    let zmap_in_dir = install_dir.join(format!("zmap{exe_sfx}"));
+    let cur_exe = env::current_exe().ok();
+    let target_exe: PathBuf = if zmap_in_dir.is_file() {
+        zmap_in_dir.clone()
+    } else if let Some(ce) = cur_exe {
+        ce
+    } else {
+        return Ok(Vec::new());
+    };
+
+    let has_ast_grep = find_real_tool(ShimKind::AstGrep).is_some()
+        || fs::symlink_metadata(install_dir.join(format!("ast-grep{exe_sfx}.bak-pre-zmap")))
+            .is_ok();
+
+    let mut wired = Vec::with_capacity(MANAGED_SHIM_NAMES.len());
+    for &shim in MANAGED_SHIM_NAMES {
+        if shim == "ast-grep" && !has_ast_grep {
+            continue;
+        }
+        let dst = install_dir.join(format!("{shim}{exe_sfx}"));
+        let bak = install_dir.join(format!("{shim}{exe_sfx}.bak-pre-zmap"));
+        if fs::symlink_metadata(&dst).is_ok() {
+            if !is_managed_shim_file(&dst, Some(&target_exe)) && fs::symlink_metadata(&bak).is_err()
+            {
+                fs::rename(&dst, &bak)?;
+            } else {
+                let _ = fs::remove_file(&dst);
+            }
+        }
+        #[cfg(unix)]
+        {
+            if zmap_in_dir.is_file() {
+                std::os::unix::fs::symlink(format!("zmap{exe_sfx}"), &dst)?;
+            } else {
+                std::os::unix::fs::symlink(&target_exe, &dst)?;
+            }
+        }
+        #[cfg(windows)]
+        {
+            if fs::hard_link(&target_exe, &dst).is_err() {
+                fs::copy(&target_exe, &dst)?;
+            }
+        }
+        wired.push(shim.to_string());
+    }
+    Ok(wired)
+}
+
+pub(crate) fn unwire_tool_shims(install_dir: &Path) -> io::Result<usize> {
+    if !install_dir.is_dir() {
+        return Ok(0);
+    }
+    let exe_sfx = env::consts::EXE_SUFFIX;
+    let zmap_in_dir = install_dir.join(format!("zmap{exe_sfx}"));
+    let cur_exe = env::current_exe().ok();
+    let ref_exe =
+        if zmap_in_dir.is_file() { Some(zmap_in_dir.as_path()) } else { cur_exe.as_deref() };
+    let mut changed = 0usize;
+
+    for &shim in MANAGED_SHIM_NAMES {
+        let dst = install_dir.join(format!("{shim}{exe_sfx}"));
+        let bak = install_dir.join(format!("{shim}{exe_sfx}.bak-pre-zmap"));
+        if is_managed_shim_file(&dst, ref_exe) {
+            fs::remove_file(&dst)?;
+            changed += 1;
+        }
+        if fs::symlink_metadata(&bak).is_ok() && fs::symlink_metadata(&dst).is_err() {
+            fs::rename(&bak, &dst)?;
+        }
+    }
+    Ok(changed)
+}
+
+pub(crate) fn active_shims_in_dir(install_dir: &Path) -> Vec<&'static str> {
+    let exe_sfx = env::consts::EXE_SUFFIX;
+    let zmap_in_dir = install_dir.join(format!("zmap{exe_sfx}"));
+    let cur_exe = env::current_exe().ok();
+    let ref_exe =
+        if zmap_in_dir.is_file() { Some(zmap_in_dir.as_path()) } else { cur_exe.as_deref() };
+    MANAGED_SHIM_NAMES
+        .iter()
+        .copied()
+        .filter(|shim| is_managed_shim_file(&install_dir.join(format!("{shim}{exe_sfx}")), ref_exe))
+        .collect()
 }

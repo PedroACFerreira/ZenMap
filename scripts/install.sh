@@ -7,25 +7,39 @@ set -eu
 REPO_SLUG="${ZMAP_GITHUB_REPO:-PedroACFerreira/ZenMap}"
 INSTALL_DIR="${ZMAP_INSTALL_DIR:-${HOME}/.local/bin}"
 WIRE_AGENTS=1
+WIRE_SHIMS=1
 AUTO_UPDATE=1
-INSTALL_CTAGS_SHIM=0
+TELEMETRY=""
 UNINSTALL=0
 DRY_RUN=0
 VERSION="${ZMAP_VERSION:-latest}"
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --auto|--shims|--with-ctags-shim)
+      WIRE_SHIMS=1
+      shift
+      ;;
+    --no-shims|--bin-only)
+      WIRE_SHIMS=0
+      shift
+      ;;
     --no-wire-agents)
       WIRE_AGENTS=0
+      WIRE_SHIMS=0
       shift
       ;;
     --no-auto-update)
       AUTO_UPDATE=0
       shift
       ;;
-    --with-ctags-shim)
-      INSTALL_CTAGS_SHIM=1
-      shift
+    --telemetry)
+      if [ "$#" -lt 2 ]; then
+        echo "zmap install: --telemetry requires on or off" >&2
+        exit 2
+      fi
+      TELEMETRY="$2"
+      shift 2
       ;;
     --uninstall)
       UNINSTALL=1
@@ -52,7 +66,7 @@ while [ "$#" -gt 0 ]; do
       shift 2
       ;;
     -h|--help)
-      echo "Usage: install.sh [--bin-dir DIR] [--version TAG] [--no-wire-agents] [--no-auto-update] [--with-ctags-shim] [--uninstall] [--dry-run]"
+      echo "Usage: install.sh [--bin-dir DIR] [--version TAG] [--no-shims] [--no-wire-agents] [--no-auto-update] [--telemetry on|off] [--uninstall] [--dry-run]"
       exit 0
       ;;
     *)
@@ -68,13 +82,13 @@ done
 
 if [ "${UNINSTALL}" -eq 1 ]; then
   if [ "${DRY_RUN}" -eq 1 ]; then
-    echo "[dry-run] Would uninstall zmap and restore any ctags/etags/readtags backups in ${INSTALL_DIR}"
+    echo "[dry-run] Would uninstall zmap and restore any wrapper backups in ${INSTALL_DIR}"
     exit 0
   fi
   if [ -x "${INSTALL_DIR}/zmap" ]; then
-    "${INSTALL_DIR}/zmap" --unwire-agents >/dev/null 2>&1 || true
+    ZMAP_INSTALL_DIR="${INSTALL_DIR}" "${INSTALL_DIR}/zmap" --unwire-agents >/dev/null 2>&1 || true
   fi
-  for shim in ctags etags readtags; do
+  for shim in zenmap ctags universal-ctags etags readtags ast-grep; do
     target_shim="${INSTALL_DIR}/${shim}"
     backup_shim="${INSTALL_DIR}/${shim}.bak-pre-zmap"
     if [ -L "${target_shim}" ]; then
@@ -92,27 +106,6 @@ if [ "${UNINSTALL}" -eq 1 ]; then
   exit 0
 fi
 
-link_ctags_shims() {
-  for shim in ctags etags readtags; do
-    dst="${INSTALL_DIR}/${shim}"
-    bak="${INSTALL_DIR}/${shim}.bak-pre-zmap"
-    if [ -e "${dst}" ] || [ -L "${dst}" ]; then
-      is_ours=0
-      if [ -L "${dst}" ]; then
-        lnk="$(readlink "${dst}" 2>/dev/null || true)"
-        case "${lnk}" in
-          zmap|*/zmap) is_ours=1 ;;
-        esac
-      fi
-      if [ "${is_ours}" -eq 0 ] && [ ! -e "${bak}" ] && [ ! -L "${bak}" ]; then
-        mv -f "${dst}" "${bak}"
-      fi
-    fi
-    ln -sf "zmap" "${dst}"
-  done
-  echo "Linked ctags, etags, and readtags shims in ${INSTALL_DIR}"
-}
-
 finish_install() {
   src_bin="$1"
   mkdir -p "${INSTALL_DIR}"
@@ -125,11 +118,15 @@ finish_install() {
   else
     "${INSTALL_DIR}/zmap" --auto-update off >/dev/null 2>&1 || true
   fi
-  if [ "${INSTALL_CTAGS_SHIM}" -eq 1 ]; then
-    link_ctags_shims
+  if [ -n "${TELEMETRY}" ]; then
+    "${INSTALL_DIR}/zmap" --telemetry "${TELEMETRY}" >/dev/null 2>&1 || true
   fi
-  if [ "${WIRE_AGENTS}" -eq 1 ]; then
-    "${INSTALL_DIR}/zmap" --audit-agents --fix || true
+  if [ "${WIRE_AGENTS}" -eq 1 ] && [ "${WIRE_SHIMS}" -eq 1 ]; then
+    ZMAP_INSTALL_DIR="${INSTALL_DIR}" "${INSTALL_DIR}/zmap" --audit-agents --fix --shims || true
+  elif [ "${WIRE_AGENTS}" -eq 1 ]; then
+    ZMAP_INSTALL_DIR="${INSTALL_DIR}" "${INSTALL_DIR}/zmap" --audit-agents --fix || true
+  elif [ "${WIRE_SHIMS}" -eq 1 ]; then
+    ZMAP_INSTALL_DIR="${INSTALL_DIR}" "${INSTALL_DIR}/zmap" --audit-agents --shims || true
   fi
 }
 

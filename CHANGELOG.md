@@ -18,6 +18,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Cross-platform builds and automatic updates:**
   - Prebuilt binaries for Linux (`x86_64` and `ARM64`, both static `musl` and `gnu`), macOS (`Apple Silicon` and `Intel`), and Windows (`x64` and `ARM64`), plus clean source builds on BSDs, Illumos/Solaris, and older Linux distributions.
   - `zmap --update` and daily non-blocking `zmap --auto-update [on|off|status]` backed by SHA-256 checksum verification from GitHub Releases (automatically disabled for package-manager installs).
-- **Coding-agent integration and `ctags` compatibility:**
-  - Automatic skill wiring (`zmap --audit-agents --fix` / `zmap --unwire-agents`) for Claude Code, Codex, Cursor, Grok Build, Antigravity, OpenCode, Aider, and Raptor.
-  - Optional drop-in `ctags`, `etags`, and `readtags` compatibility plus `zmap --doctor`, `--verify`, `--bench`, `--stats`, and `--cache`.
+- **Coding-agent integration and transparent tool wrappers:**
+  - Automatic skill wiring (`zmap --audit-agents --fix --shims` / `zmap --unwire-agents`) for Claude Code, Codex, Cursor, Grok Build, Antigravity, OpenCode, Aider, and Raptor.
+  - Loop-safe wrappers for `ast-grep` (index-narrowed read-only searches, full passthrough for rewrites and rules), `ctags`, `universal-ctags`, `etags`, `readtags`, and `zenmap`, with local usage counting across both direct and wrapper calls (`zmap --telemetry on`, `zmap --stats`).

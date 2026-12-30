@@ -34,10 +34,11 @@ fn probe_version(path: &Path) -> String {
 
 pub(crate) fn detect_companions() -> Vec<CompanionStatus> {
     type Spec = (&'static str, Option<ShimKind>);
-    const SPECS: [Spec; 6] = [
+    const SPECS: [Spec; 7] = [
         ("zgit", None),
         ("zf", None),
         ("zrg", None),
+        ("ast-grep (real)", Some(ShimKind::AstGrep)),
         ("ctags (real)", Some(ShimKind::Ctags)),
         ("readtags (real)", Some(ShimKind::Readtags)),
         ("git", None),

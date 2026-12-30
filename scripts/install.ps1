@@ -1,8 +1,10 @@
 # ZenMap (zmap) Windows PowerShell installer (x86_64 & ARM64, including 32-bit WOW64 PowerShell)
 param(
     [switch]$NoWireAgents = $false,
+    [switch]$NoShims = $false,
     [switch]$NoAutoUpdate = $false,
     [switch]$Uninstall = $false,
+    [string]$Telemetry = "",
     [string]$InstallDir = "$env:USERPROFILE\.local\bin",
     [string]$Version = "latest"
 )
@@ -12,6 +14,7 @@ $ErrorActionPreference = "Stop"
 $DestExe = Join-Path $InstallDir "zmap.exe"
 if ($Uninstall) {
     if (Test-Path $DestExe) {
+        $env:ZMAP_INSTALL_DIR = $InstallDir
         try { & $DestExe --unwire-agents | Out-Null } catch {}
         Remove-Item -Force -ErrorAction SilentlyContinue $DestExe
     }
@@ -101,8 +104,16 @@ try {
     Write-Host "Installed zmap.exe to $DestExe"
     $AutoMode = if ($NoAutoUpdate) { "off" } else { "on" }
     try { & $DestExe --auto-update $AutoMode | Out-Null } catch {}
-    if (-not $NoWireAgents) {
+    if ($Telemetry) {
+        try { & $DestExe --telemetry $Telemetry | Out-Null } catch {}
+    }
+    $env:ZMAP_INSTALL_DIR = $InstallDir
+    if (-not $NoWireAgents -and -not $NoShims) {
+        & $DestExe --audit-agents --fix --shims
+    } elseif (-not $NoWireAgents) {
         & $DestExe --audit-agents --fix
+    } elseif (-not $NoShims) {
+        & $DestExe --audit-agents --shims
     }
 } finally {
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $StageDir

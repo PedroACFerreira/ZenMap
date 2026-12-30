@@ -39,8 +39,8 @@ MANAGEMENT & DIAGNOSTICS:
   zmap --doctor [--json]                 Verify SIMD tier, private cache, auto-update & agent wiring
   zmap --verify [-C <dir>] [--json]      Verify every 4-KiB NH-SipHash MAC page of workspace index
   zmap --bench  [-C <dir>] [--json]      Run interleaved cold-build + warm-query self-benchmark
-  zmap --audit-agents [--fix]            Inspect or install reversible coding-agent skills & rules
-  zmap --unwire-agents                   Cleanly remove all ZenMap skills & fenced agent blocks
+  zmap --audit-agents [--fix] [--shims]  Inspect or install coding-agent skills & tool wrappers
+  zmap --unwire-agents                   Cleanly remove all ZenMap skills, rules & tool wrappers
   zmap --cache status|prune|clear        Inspect or prune ~/.cache/zmap/v1 (14d TTL, 512 MiB cap)
   zmap --telemetry on|off|status         Manage opt-in redacted local-only token-savings counters
   zmap --stats [--clear-stats]           Show or reset local query & token-savings ledger
@@ -160,7 +160,7 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
 
     if raw[0] == "--shim" {
         if raw.len() < 2 {
-            eprintln!("zmap: --shim requires ctags, etags, or readtags");
+            eprintln!("zmap: --shim requires ctags, etags, readtags, or ast-grep");
             return 2;
         }
         let Some(sk) = ShimKind::from_arg0(&raw[1]) else {
@@ -176,6 +176,7 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
     let mut json = false;
     let mut force_rebuild = false;
     let mut fix = false;
+    let mut shims = false;
     let mut clear_st = false;
     let mut doctor = false;
     let mut verify = false;
@@ -221,6 +222,8 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
             "--json" => json = true,
             "--rebuild" => force_rebuild = true,
             "--fix" => fix = true,
+            "--shims" => shims = true,
+            "--no-shims" => shims = false,
             "--doctor" => doctor = true,
             "--verify" => verify = true,
             "--bench" => bench = true,
@@ -352,11 +355,14 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
 
     if stats_cmd {
         let l = load_ledger();
+        let direct_q = l.total_queries.saturating_sub(l.shim_queries);
         if json {
             return write_stdout(&format!(
-                "{{\"telemetry_enabled\":{},\"total_queries\":{},\"warm_hits\":{},\"cold_builds\":{},\"worktree_pool_hits\":{},\"est_tokens_emitted\":{},\"est_tokens_saved\":{},\"total_elapsed_us\":{}}}\n",
+                "{{\"telemetry_enabled\":{},\"total_queries\":{},\"direct_queries\":{},\"shim_queries\":{},\"warm_hits\":{},\"cold_builds\":{},\"worktree_pool_hits\":{},\"est_tokens_emitted\":{},\"est_tokens_saved\":{},\"total_elapsed_us\":{}}}\n",
                 l.telemetry_enabled,
                 l.total_queries,
+                direct_q,
+                l.shim_queries,
                 l.warm_hits,
                 l.cold_builds,
                 l.worktree_pool_hits,
@@ -366,9 +372,11 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
             ));
         }
         return write_stdout(&format!(
-            "ZenMap Local Stats (telemetry: {}):\n  Queries      : {} ({} warm, {} cold builds, {} worktree pool hits)\n  Tokens saved : ~{} est. tokens ({} emitted)\n  Total time   : {:.2} ms\n",
+            "ZenMap Local Stats (telemetry: {}):\n  Queries      : {} ({} direct, {} wrapper; {} warm, {} cold builds, {} worktree pool hits)\n  Tokens saved : ~{} est. tokens ({} emitted)\n  Total time   : {:.2} ms\n",
             if l.telemetry_enabled { "on" } else { "off" },
             l.total_queries,
+            direct_q,
+            l.shim_queries,
             l.warm_hits,
             l.cold_builds,
             l.worktree_pool_hits,
@@ -414,7 +422,7 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
     }
 
     if audit_agents {
-        return run_audit_agents(agent_home.as_deref(), fix, json)
+        return run_audit_agents(agent_home.as_deref(), fix, shims, json)
             .map_or_else(|e| map_io_err(&e), |s| write_stdout(&s));
     }
     if unwire_agents {

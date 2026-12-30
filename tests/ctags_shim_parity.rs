@@ -366,4 +366,118 @@ fn ctags_etags_readtags_differential_parity_and_loop_safe_fallback() {
     assert!(big_st.success());
     assert!(t_big.elapsed().as_millis() < 400, "scoped ctags regressed to quadratic!");
     let _ = fs::remove_file(&big_rs);
+
+    // 12. `--shims` wires `zenmap`, `ctags`, `universal-ctags`, `etags`, `readtags`, and `ast-grep`
+    // (backing up existing `ast-grep`), accelerates read-only `ast-grep` via ZMAPIDX1, passes rewrites
+    // through untouched, records `shim_queries` telemetry, and restores backups on `--unwire-agents`!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let fake_home = scratch.path().join("shim_home");
+        let bin_d = fake_home.join(".local/bin");
+        fs::create_dir_all(&bin_d).unwrap();
+        let stock_sg = bin_d.join("ast-grep");
+        fs::write(&stock_sg, "#!/bin/sh\necho \"STOCK_SG:$*\"\nexit 0\n").unwrap();
+        fs::set_permissions(&stock_sg, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let py_dir = repo.join("py_pkg");
+        fs::create_dir_all(&py_dir).unwrap();
+        fs::write(py_dir.join("alpha.py"), "def target_py_fn(x):\n    return x + 1\n").unwrap();
+        fs::write(py_dir.join("beta.py"), "def unrelated_fn(y):\n    return y * 2\n").unwrap();
+
+        assert!(
+            Command::new(zmap_bin())
+                .env("ZMAP_CACHE_DIR", &cache)
+                .args(["--telemetry", "on"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new(zmap_bin())
+                .env("ZMAP_CACHE_DIR", &cache)
+                .env("ZMAP_REAL_AST_GREP", &stock_sg)
+                .args(["--audit-agents", "--fix", "--shims", "--home", fake_home.to_str().unwrap()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            bin_d.join("ast-grep.bak-pre-zmap").is_file(),
+            "original ast-grep must be backed up"
+        );
+        assert!(bin_d.join("zenmap").exists() && bin_d.join("universal-ctags").exists());
+
+        // Narrowed hit: ZMAPIDX1 narrows `def target_py_fn` to ONLY `py_pkg/alpha.py` (never `beta.py`)!
+        let sg_hit = Command::new(bin_d.join("ast-grep"))
+            .current_dir(&repo)
+            .env("ZMAP_CACHE_DIR", &cache)
+            .env("HOME", &fake_home)
+            .args(["-l", "python", "-p", "def target_py_fn($$$): $$$"])
+            .output()
+            .unwrap();
+        assert!(sg_hit.status.success());
+        let sg_out = String::from_utf8_lossy(&sg_hit.stdout);
+        assert!(
+            sg_out.contains("STOCK_SG:")
+                && sg_out.contains("py_pkg/alpha.py")
+                && !sg_out.contains("beta.py"),
+            "expected ZMAPIDX1-narrowed ast-grep invocation on py_pkg/alpha.py, got: {sg_out}"
+        );
+
+        // Zero-match JSON fast exit: exits 1 with `[]` without spawning stock ast-grep!
+        let sg_miss = Command::new(bin_d.join("ast-grep"))
+            .current_dir(&repo)
+            .env("ZMAP_CACHE_DIR", &cache)
+            .env("HOME", &fake_home)
+            .args(["-l", "python", "--json=compact", "-p", "def missing_py_symbol_999($$$): $$$"])
+            .output()
+            .unwrap();
+        assert_eq!(sg_miss.status.code(), Some(1));
+        assert_eq!(String::from_utf8_lossy(&sg_miss.stdout), "[]\n");
+
+        // Rewrite flag (`-r`) passes straight through untouched to stock ast-grep!
+        let sg_rw = Command::new(bin_d.join("ast-grep"))
+            .current_dir(&repo)
+            .env("ZMAP_CACHE_DIR", &cache)
+            .env("HOME", &fake_home)
+            .args(["-l", "python", "-p", "def target_py_fn($$$): $$$", "-r", "def renamed(): pass"])
+            .output()
+            .unwrap();
+        assert!(sg_rw.status.success());
+        assert!(String::from_utf8_lossy(&sg_rw.stdout).contains("-r def renamed(): pass"));
+
+        // `ctags -R` & `ast-grep` wrapper calls both recorded in `shim_queries`!
+        assert!(
+            Command::new(bin_d.join("ctags"))
+                .current_dir(&repo)
+                .env("ZMAP_CACHE_DIR", &cache)
+                .args(["-R", "-f", "shim_telem.tags", "."])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let st_json = Command::new(zmap_bin())
+            .env("ZMAP_CACHE_DIR", &cache)
+            .args(["--stats", "--json"])
+            .output()
+            .unwrap();
+        let st_str = String::from_utf8_lossy(&st_json.stdout);
+        assert!(
+            st_str.contains("\"shim_queries\":3"),
+            "expected 3 recorded wrapper queries (sg_hit + sg_miss + ctags -R), got: {st_str}"
+        );
+
+        // `--unwire-agents` removes shims and restores original `ast-grep` byte-for-byte!
+        assert!(
+            Command::new(zmap_bin())
+                .env("ZMAP_CACHE_DIR", &cache)
+                .args(["--unwire-agents", "--home", fake_home.to_str().unwrap()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(!bin_d.join("ast-grep.bak-pre-zmap").exists());
+        assert!(fs::read_to_string(&stock_sg).unwrap().contains("STOCK_SG:"));
+    }
 }

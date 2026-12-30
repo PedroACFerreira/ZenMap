@@ -542,10 +542,13 @@ fn stage_target(
 fn sweep_retired_binaries(dir: &Path) {
     for ent in fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = ent.file_name().to_string_lossy().into_owned();
-        let is_ours = ["zmap", "ctags", "etags", "readtags"].into_iter().any(|b| {
-            name.starts_with(&format!(".{b}{EXE}.new."))
-                || name.starts_with(&format!("{b}{EXE}.old."))
-        });
+        let is_ours = ["zmap"]
+            .into_iter()
+            .chain(crate::wrapper::MANAGED_SHIM_NAMES.iter().copied())
+            .any(|b| {
+                name.starts_with(&format!(".{b}{EXE}.new."))
+                    || name.starts_with(&format!("{b}{EXE}.old."))
+            });
         if is_ours && modified_within(&ent.path(), STALE_AFTER) == Some(false) {
             let _ = fs::remove_file(ent.path());
         }
@@ -664,8 +667,8 @@ fn perform_update(check_only: bool, force: bool, json: bool) -> Result<String, S
     };
 
     sweep_retired_binaries(&dir);
-    let mut updated_bins = Vec::with_capacity(4);
-    for shim_base in ["ctags", "etags", "readtags"] {
+    let mut updated_bins = Vec::with_capacity(6);
+    for &shim_base in crate::wrapper::MANAGED_SHIM_NAMES {
         let shim_name = format!("{shim_base}{EXE}");
         let shim_path = dir.join(&shim_name);
         if fs::symlink_metadata(&shim_path).is_ok_and(|m| m.is_file())

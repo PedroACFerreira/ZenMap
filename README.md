@@ -30,7 +30,7 @@
 
 - **Structure first, file bodies second.** Instead of reading whole 2,000-line files or sifting through text matches in comments and strings, `zmap` returns ranked repository maps, file signatures, exact definitions, real callers, or a single function's body in milliseconds and ~50 to 200 tokens.
 - **No background daemon, nothing written in your repo.** Indexes live in your private user cache (`~/.cache/zmap` on Unix, `%LOCALAPPDATA%\zmap` on Windows), pick up file edits automatically on your next command, and use ~4 MiB of memory per lookup.
-- **Built for parallel coding agents and Git worktrees.** Installing adds skill guides for Claude Code, Codex, Cursor, Grok Build, Antigravity, OpenCode, and Raptor, can optionally stand in for `ctags`, `etags`, and `readtags`, and shares parsed files across dozens of linked Git worktrees so parallel agent runs do not repeat cold scans.
+- **Built for parallel coding agents and Git worktrees.** Installing adds skill guides for Claude Code, Codex, Cursor, Grok Build, Antigravity, OpenCode, and Raptor, transparently accelerates `ast-grep` searches and `ctags` / `etags` / `readtags` calls so agents benefit even when calling standard tools, and shares parsed files across dozens of linked Git worktrees.
 
 ## Install
 
@@ -46,7 +46,7 @@ On **Windows** (PowerShell):
 irm https://raw.githubusercontent.com/PedroACFerreira/ZenMap/main/scripts/install.ps1 | iex
 ```
 
-The installer places `zmap` in `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows), wires skill guides for your installed coding agents, and keeps your binary current as new [GitHub Releases](https://github.com/PedroACFerreira/ZenMap/releases) ship (verifying SHA-256 checksums before replacing anything). Pass `-s -- --with-ctags-shim` on Unix if you also want `ctags`, `etags`, and `readtags` routed through `zmap`. Run `zmap --update` anytime to update on demand, `zmap --auto-update off` (or `--no-auto-update` / `-NoAutoUpdate`) to opt out of daily background checks, and `--uninstall` (`-Uninstall`) to remove everything cleanly. Source builds work via `cargo install --git https://github.com/PedroACFerreira/ZenMap.git --locked` (Rust 1.89+).
+The installer places `zmap` in `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows), wires skill guides for your installed coding agents plus loop-safe wrappers (`zenmap`, `ctags`, `universal-ctags`, `etags`, `readtags`, and `ast-grep` when installed — pass `--no-shims` or `-NoShims` to skip wrappers), and keeps your binary current as new [GitHub Releases](https://github.com/PedroACFerreira/ZenMap/releases) ship (verifying SHA-256 checksums before replacing anything). Run `zmap --update` anytime to update on demand, `zmap --auto-update off` (or `--no-auto-update` / `-NoAutoUpdate`) to opt out of daily background checks, and `--uninstall` (`-Uninstall`) to restore any backed-up tools and remove everything cleanly. Source builds work via `cargo install --git https://github.com/PedroACFerreira/ZenMap.git --locked` (Rust 1.89+).
 
 ## Everyday Commands
 

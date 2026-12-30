@@ -555,7 +555,7 @@
       <div class="install-card">
         <div class="tab-strip" role="tablist" aria-label="Operating system install command">
           <button type="button" class="tab-btn" role="tab" aria-selected="true" data-install="unix">Linux / macOS</button>
-          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-install="debian">With ctags shim</button>
+          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-install="debian">Without wrappers</button>
           <button type="button" class="tab-btn" role="tab" aria-selected="false" data-install="win">Windows</button>
           <button type="button" class="tab-btn" role="tab" aria-selected="false" data-install="cargo">From source</button>
         </div>
@@ -564,7 +564,7 @@
           <button type="button" class="copy-btn" id="copy-install">Copy</button>
         </div>
         <p class="install-note" id="install-note">
-          Installs <code>~/.local/bin/zmap</code> on Linux or macOS, adds skill guides for your installed coding agents, and keeps your binary updated automatically from GitHub Releases (SHA-256 verified).
+          Installs <code>~/.local/bin/zmap</code>, adds coding-agent skill guides plus loop-safe wrappers for <code>ast-grep</code>, <code>ctags</code>, <code>etags</code>, and <code>readtags</code>, and updates automatically from GitHub Releases (SHA-256 verified).
         </p>
       </div>
 
@@ -738,15 +738,15 @@
       var INSTALLS = {
         unix: {
           cmd: "curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenMap/main/scripts/install.sh | sh",
-          note: "Installs ~/.local/bin/zmap on Linux or macOS, adds skill guides for your installed coding agents, and keeps your binary updated automatically from GitHub Releases (SHA-256 verified)."
+          note: "Installs ~/.local/bin/zmap, adds coding-agent skill guides plus loop-safe wrappers for ast-grep, ctags, etags, and readtags, and updates automatically from GitHub Releases (SHA-256 verified)."
         },
         debian: {
-          cmd: "curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenMap/main/scripts/install.sh | sh -s -- --with-ctags-shim",
-          note: "Also links ctags, etags, and readtags through zmap (backing up any existing binaries first) so editors and scripts get millisecond tag lookups."
+          cmd: "curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenMap/main/scripts/install.sh | sh -s -- --no-shims",
+          note: "Installs zmap and agent skill guides without linking ast-grep, ctags, etags, or readtags wrappers."
         },
         win: {
           cmd: "irm https://raw.githubusercontent.com/PedroACFerreira/ZenMap/main/scripts/install.ps1 | iex",
-          note: "Installs zmap.exe (x64 or ARM64) into %USERPROFILE%\\.local\\bin, adds it to your User PATH, wires your installed coding agents, and enables verified automatic updates."
+          note: "Installs zmap.exe (x64 or ARM64) into %USERPROFILE%\\.local\\bin, adds it to your User PATH, wires your installed coding agents and wrappers, and enables verified automatic updates."
         },
         cargo: {
           cmd: "cargo install --git https://github.com/PedroACFerreira/ZenMap.git --locked",
