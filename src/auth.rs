@@ -28,14 +28,26 @@ pub const fn mix64(mut h: u64) -> u64 {
     h ^ (h >> 31)
 }
 
-#[inline]
-pub const fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let (mut h, mut i) = (0xcbf2_9ce4_8422_2325u64, 0usize);
+pub const FNV1A_64_INIT: u64 = 0xcbf2_9ce4_8422_2325;
+
+#[inline(always)]
+pub const fn fnv1a_64_step(mut h: u64, bytes: &[u8]) -> u64 {
+    let mut i = 0usize;
     while i < bytes.len() {
         h = (h ^ (bytes[i] as u64)).wrapping_mul(0x0000_0100_0000_01b3);
         i += 1;
     }
+    h
+}
+
+#[inline(always)]
+pub const fn fnv1a_64_finish(h: u64) -> u64 {
     if h == 0 { 1 } else { h }
+}
+
+#[inline]
+pub const fn fnv1a_64(bytes: &[u8]) -> u64 {
+    fnv1a_64_finish(fnv1a_64_step(FNV1A_64_INIT, bytes))
 }
 
 #[inline]

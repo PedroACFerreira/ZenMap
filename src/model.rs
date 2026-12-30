@@ -489,53 +489,102 @@ impl ParsedUnit {
     }
 }
 
-/// Heuristic test-file classification across all supported ecosystems.
+#[inline]
+fn starts_with_ignore_ascii_case(hay: &[u8], needle_lower: &[u8]) -> bool {
+    hay.len() >= needle_lower.len() && hay[..needle_lower.len()].eq_ignore_ascii_case(needle_lower)
+}
+
+#[inline]
+fn ends_with_ignore_ascii_case(hay: &[u8], needle_lower: &[u8]) -> bool {
+    hay.len() >= needle_lower.len()
+        && hay[hay.len() - needle_lower.len()..].eq_ignore_ascii_case(needle_lower)
+}
+
+#[inline]
+fn contains_ignore_ascii_case(hay: &[u8], needle_lower: &[u8]) -> bool {
+    let n = needle_lower.len();
+    if n == 0 {
+        return true;
+    }
+    if hay.len() < n {
+        return false;
+    }
+    let first = needle_lower[0];
+    let limit = hay.len() - n;
+    let mut i = 0usize;
+    while i <= limit {
+        if hay[i].to_ascii_lowercase() == first && hay[i..i + n].eq_ignore_ascii_case(needle_lower)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Zero-allocation heuristic test-file classification across all supported ecosystems.
 pub fn is_test_path(rel_slash: &str) -> bool {
-    let lower = rel_slash.to_ascii_lowercase();
-    let base = lower.rsplit('/').next().unwrap_or(&lower);
-    lower.starts_with("tests/")
-        || lower.starts_with("test/")
-        || lower.starts_with("__tests__/")
-        || lower.contains("/tests/")
-        || lower.contains("/test/")
-        || lower.contains("/__tests__/")
-        || lower.contains("/testdata/")
-        || lower.contains("/fixtures/")
-        || lower.contains("/benches/")
-        || base.starts_with("test_")
-        || base.ends_with("_test.rs")
-        || base.ends_with("_test.go")
-        || base.ends_with("_test.py")
-        || base.ends_with("_test.c")
-        || base.ends_with("_test.cc")
-        || base.ends_with("_test.cpp")
-        || base.ends_with(".test.ts")
-        || base.ends_with(".test.tsx")
-        || base.ends_with(".test.js")
-        || base.ends_with(".test.jsx")
-        || base.ends_with(".spec.ts")
-        || base.ends_with(".spec.tsx")
-        || base.ends_with(".spec.js")
-        || base.ends_with("test.java")
-        || base.ends_with("tests.java")
-        || base.ends_with(".t.sol")
+    let b = rel_slash.as_bytes();
+    let base = match b.iter().rposition(|&c| c == b'/') {
+        Some(idx) => &b[idx + 1..],
+        None => b,
+    };
+    if starts_with_ignore_ascii_case(base, b"test_")
+        || ends_with_ignore_ascii_case(base, b"_test.rs")
+        || ends_with_ignore_ascii_case(base, b"_test.go")
+        || ends_with_ignore_ascii_case(base, b"_test.py")
+        || ends_with_ignore_ascii_case(base, b"_test.c")
+        || ends_with_ignore_ascii_case(base, b"_test.cc")
+        || ends_with_ignore_ascii_case(base, b"_test.cpp")
+        || ends_with_ignore_ascii_case(base, b".test.ts")
+        || ends_with_ignore_ascii_case(base, b".test.tsx")
+        || ends_with_ignore_ascii_case(base, b".test.js")
+        || ends_with_ignore_ascii_case(base, b".test.jsx")
+        || ends_with_ignore_ascii_case(base, b".spec.ts")
+        || ends_with_ignore_ascii_case(base, b".spec.tsx")
+        || ends_with_ignore_ascii_case(base, b".spec.js")
+        || ends_with_ignore_ascii_case(base, b"test.java")
+        || ends_with_ignore_ascii_case(base, b"tests.java")
+        || ends_with_ignore_ascii_case(base, b".t.sol")
+    {
+        return true;
+    }
+    if b.len() == base.len() {
+        return false;
+    }
+    // Check directory segments in a single zero-allocation pass without copying the path
+    let dir_part = &b[..b.len() - base.len() - 1];
+    for seg in dir_part.split(|&c| c == b'/') {
+        if seg.eq_ignore_ascii_case(b"tests")
+            || seg.eq_ignore_ascii_case(b"test")
+            || seg.eq_ignore_ascii_case(b"__tests__")
+            || seg.eq_ignore_ascii_case(b"testdata")
+            || seg.eq_ignore_ascii_case(b"fixtures")
+            || seg.eq_ignore_ascii_case(b"benches")
+        {
+            return true;
+        }
+    }
+    false
 }
 
+#[inline]
 pub fn is_mock_path(rel_slash: &str) -> bool {
-    let pl = rel_slash.to_ascii_lowercase();
-    pl.starts_with("mocks/")
-        || pl.starts_with("__mocks__/")
-        || pl.contains("/mocks/")
-        || pl.contains("/__mocks__/")
-        || pl.contains("mock_")
-        || pl.contains("_mock.")
+    let b = rel_slash.as_bytes();
+    starts_with_ignore_ascii_case(b, b"mocks/")
+        || starts_with_ignore_ascii_case(b, b"__mocks__/")
+        || contains_ignore_ascii_case(b, b"/mocks/")
+        || contains_ignore_ascii_case(b, b"/__mocks__/")
+        || contains_ignore_ascii_case(b, b"mock_")
+        || contains_ignore_ascii_case(b, b"_mock.")
 }
 
+#[inline]
 pub fn is_mock_name_or_path(name: &str, rel_slash: &str) -> bool {
-    let nl = name.to_ascii_lowercase();
-    nl.starts_with("mock")
-        || nl.ends_with("mock")
-        || nl.starts_with("fake")
-        || nl.starts_with("stub")
+    let nb = name.as_bytes();
+    starts_with_ignore_ascii_case(nb, b"mock")
+        || ends_with_ignore_ascii_case(nb, b"mock")
+        || starts_with_ignore_ascii_case(nb, b"fake")
+        || starts_with_ignore_ascii_case(nb, b"stub")
         || is_mock_path(rel_slash)
 }

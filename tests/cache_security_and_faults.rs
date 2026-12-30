@@ -614,4 +614,55 @@ fn gitignore_chmod_ctime_backslash_future_mtime_spoofed_worktree_and_legacy_kern
         zenmap::query::run_def(&glob_res.index, "kept_nested", false, false).unwrap();
     assert!(!hit_drop, "foo**.rs should ignore foo_gen.rs");
     assert!(hit_keep, "foo**.rs must NOT cross `/` to ignore foo/sub/keep.rs");
+
+    // (d) Intermediate parent-directory symlink swap in `ParentDirFdCache` MUST fail closed!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let escape_ws = scratch.path().join("escape_ws");
+        let outside_dir = scratch.path().join("outside_secret");
+        fs::create_dir_all(escape_ws.join("sub")).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+        fs::write(escape_ws.join("sub/mod.rs"), "pub fn inner_fn() {}\n").unwrap();
+        fs::write(outside_dir.join("mod.rs"), "pub fn secret_fn() {}\n").unwrap();
+
+        let root_h = zenmap::sys::RootDirHandle::open(&escape_ws);
+        let mut pcache = zenmap::sys::ParentDirFdCache::new();
+        assert!(pcache.stat_trusted_nul_rel(&root_h, b"sub/mod.rs\0").is_ok());
+
+        // Swap `escape_ws/sub` with a symlink pointing outside `escape_ws`!
+        fs::remove_dir_all(escape_ws.join("sub")).unwrap();
+        symlink(&outside_dir, escape_ws.join("sub")).unwrap();
+
+        let mut fresh_pcache = zenmap::sys::ParentDirFdCache::new();
+        assert!(
+            fresh_pcache.stat_trusted_nul_rel(&root_h, b"sub/mod.rs\0").is_err(),
+            "stat_trusted_nul_rel must reject symlinked intermediate parent directory"
+        );
+        assert!(
+            fresh_pcache.stat_by_dir_id(&root_h, 1, b"sub\0", b"mod.rs\0").is_err(),
+            "stat_by_dir_id must reject symlinked intermediate parent directory"
+        );
+        assert!(
+            root_h.stat_rel_nofollow("sub/mod.rs").is_err(),
+            "stat_rel_nofollow must reject symlinked intermediate parent directory"
+        );
+    }
+
+    // (e) Root-escape `..` imports in `ModuleResolver` must never resolve to root barrel `index.ts`!
+    let esc_imp = scratch.path().join("esc_imp_ws");
+    fs::create_dir_all(esc_imp.join("src")).unwrap();
+    fs::write(esc_imp.join("index.ts"), "export function rootBarrel() {}\n").unwrap();
+    fs::write(
+        esc_imp.join("src/caller.ts"),
+        "import { rootBarrel } from '../../';\nexport function run() { return rootBarrel(); }\n",
+    )
+    .unwrap();
+    let esc_res = open_or_build_index_in(&esc_imp, false, Some(&bom_cache)).unwrap();
+    let caller_fid = esc_res.index.find_exact_file_id("src/caller.ts").unwrap().unwrap();
+    let caller_df = esc_res.index.file(caller_fid).unwrap();
+    assert!(
+        esc_res.index.forward_deps(&caller_df).unwrap().is_empty(),
+        "above-root `../../` import must not clamp to root `index.ts`"
+    );
 }

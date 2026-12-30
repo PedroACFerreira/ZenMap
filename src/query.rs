@@ -86,11 +86,11 @@ pub fn run_outline(
 ) -> Result<String, IndexCorruptError> {
     let total_files = idx.trailer.files.count as usize;
     // Fast path: reuse precomputed `FILE_FLAG_DIRTY` bit on `DiskFile` (ZERO RAM & ZERO I/O!)
-    // unless `.git/index` was modified after `idx.trailer.created_unix_sec` (e.g. `git add`/`commit`).
+    // unless `.git/index` was modified strictly AFTER `idx.trailer.created_unix_sec` (e.g. `git add`/`commit`).
     let git_idx = if opts.token_budget.is_some()
         && let Some(gd) = &ws.git_dir
         && crate::sys::stat_nofollow(&gd.join("index"))
-            .is_ok_and(|m| m.mtime_sec >= idx.trailer.created_unix_sec.saturating_sub(1))
+            .is_ok_and(|m| m.mtime_sec > idx.trailer.created_unix_sec)
     {
         crate::git::parse_git_index(gd, ws.common_git_dir.as_deref())
     } else {
@@ -108,9 +108,24 @@ pub fn run_outline(
 
     // When `scope_norm` is specified, binary-search `idx.file(mid)` directly (`O(log F + K)` page faults
     // instead of faulting all `files` pages upfront!). When unscoped, slice `all_files` once.
+    // When `scope_norm` is empty, `opts.max_depth` is `None`, and `git_idx` is `None`,
+    // defer `idx.str_span(df.path)` until AFTER `select_nth_unstable_by` truncates 50,000+ files
+    // down to `keep_files` (`384..2048`), avoiding ~900 4-KiB `arena` page faults & MAC checks!
+    let defer_path_str = scope_norm.is_empty() && opts.max_depth.is_none() && git_idx.is_none();
     let mut eligible_files: Vec<(u32, DiskFile, &str, u64)> =
         Vec::with_capacity(total_files.min(4096));
     let mut push_if_eligible = |fid: u32, df: DiskFile| -> Result<bool, IndexCorruptError> {
+        if defer_path_str {
+            if df.sym_count == 0 {
+                return Ok(true);
+            }
+            let is_dirty = (df.flags & FILE_FLAG_DIRTY) != 0;
+            let diff_mult: u64 = if is_dirty { 300 } else { 100 };
+            let test_div: u64 = if (df.flags & FILE_FLAG_TEST) != 0 { 4 } else { 1 };
+            let file_upper = ((df.pagerank_milli as u64).max(50) * diff_mult) / test_div;
+            eligible_files.push((fid, df, "", file_upper));
+            return Ok(true);
+        }
         let rel = idx.str_span(df.path)?;
         if !scope_norm.is_empty() && !rel.starts_with(scope_norm) {
             return Ok(false);
@@ -185,6 +200,12 @@ pub fn run_outline(
         let keep_files = (budget / 2).clamp(384, 2_048).min(eligible_files.len());
         eligible_files.select_nth_unstable_by(keep_files - 1, |a, b| b.3.cmp(&a.3));
         eligible_files.truncate(keep_files);
+    }
+
+    if defer_path_str {
+        for entry in &mut eligible_files {
+            entry.2 = idx.str_span(entry.1.path)?;
+        }
     }
 
     let mut cands: Vec<CandSym<'_>> = Vec::new();

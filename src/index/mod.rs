@@ -1,6 +1,6 @@
 //! Workspace index lifecycle: cache keys, singleflight `flock` build coordination, parallel
-//! sub-3ms freshness verification (files + watched directories), corrupt-MAC fail-closed recovery,
-//! and lazy TTL/LRU cache pruning (`14d` normal, `1d` scratch, `512 MiB` cap).
+//! parent-FD-cached 1-hop freshness verification (files + watched directories), corrupt-MAC
+//! fail-closed recovery, and lazy TTL/LRU cache pruning (`14d` normal, `1d` scratch, `512 MiB` cap).
 
 pub mod build;
 pub mod format;
@@ -113,9 +113,10 @@ fn is_scratch_like_path(p: &Path) -> bool {
 }
 
 const DIRS_MAGIC: &[u8; 8] = b"ZMAPDIR8";
-const DIRS_BODY_DOMAIN: u64 = 0x5A4D_4449_5253_3038;
+// Domain tag bumped to `0A` for 40-byte `(parent_dir_id, deduplicated leaf_cstr)` `.dirs` layout.
+const DIRS_BODY_DOMAIN: u64 = 0x5A4D_4449_5253_303A;
 const DIRS_HDR_BYTES: usize = 88;
-const STAMP_REC_BYTES: usize = 38;
+const STAMP_REC_BYTES: usize = 40;
 
 #[inline]
 pub(crate) fn content_racy_tag(bytes: &[u8]) -> u32 {
@@ -169,10 +170,8 @@ fn encode_exclude_digest(metas: &[Option<FileMeta>; 2], auth_key: &AuthKey) -> (
 }
 
 /// Stages a zero-copy `Mmap`-able flat freshness table (`ZMAPDIR8`) bound to `file_id_tag` with
-/// full-payload keyed NH-SipHash MAC authentication (`DIRS_BODY_DOMAIN`), pre-`read_dir` directory
-/// stamps + order-independent `dir_listing_tag`, per-file `racy_tag` for Git-style sub-50ms coarse
-/// kernel timer disambiguation, `ctime_hash` permission/inode-change tracking, and `.gitignore` /
-/// `.ignore` / `.git/info/exclude` stamps.
+/// NUL-terminated path strings (enabling zero-copy 1-hop `fstatat(dir_fd, leaf_cptr)` on warm queries)
+/// and full-payload keyed NH-SipHash MAC authentication (`DIRS_BODY_DOMAIN`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn stage_watched_dirs_snapshot(
     rel_dirs: &[(String, FileMeta, u32)],
@@ -190,67 +189,126 @@ pub(crate) fn stage_watched_dirs_snapshot(
 ) -> Option<PathBuf> {
     let total_est = rel_dirs.len() + disk_files.len() + aux_files.len();
     let recs_bytes = total_est * STAMP_REC_BYTES;
-    let mut payload: Vec<u8> = Vec::with_capacity(recs_bytes + total_est * 28);
-    let mut str_arena: Vec<u8> = Vec::with_capacity(total_est * 28);
+    let mut payload: Vec<u8> = Vec::with_capacity(recs_bytes + rel_dirs.len() * 28 + 16_384);
+    let mut str_arena: Vec<u8> = Vec::with_capacity(rel_dirs.len() * 28 + 8_192);
+    // 2,048-slot direct-mapped memo `(tag, off, len)` deduplicating leaf basenames (`file_0.rs\0`, `mod.rs\0`)
+    let mut leaf_memo: Box<[(u32, u32, u16); 2048]> = Box::new([(0u32, 0u32, 0u16); 2048]);
     let mut dir_cnt = 0u32;
     let mut file_cnt = 0u32;
     let mut aux_cnt = 0u32;
 
-    for (d, dm, dtag) in rel_dirs {
-        if d.len() > u16::MAX as usize {
-            continue;
+    let mut intern_leaf = |leaf: &[u8], str_arena: &mut Vec<u8>| -> Option<(u32, u16)> {
+        let len_u16 = u16::try_from(leaf.len()).ok()?;
+        if leaf.len() <= 96 {
+            let h = crate::auth::fnv1a_64(leaf);
+            let tag = (((h >> 32) as u32) ^ (h as u32)) | 1;
+            let slot = (h as usize) & 2047;
+            let (m_tag, m_off, m_len) = leaf_memo[slot];
+            if m_tag == tag
+                && m_len == len_u16
+                && &str_arena[m_off as usize..m_off as usize + leaf.len()] == leaf
+            {
+                return Some((m_off, m_len));
+            }
+            let off = u32::try_from(str_arena.len()).ok()?;
+            str_arena.extend_from_slice(leaf);
+            str_arena.push(0);
+            leaf_memo[slot] = (tag, off, len_u16);
+            return Some((off, len_u16));
         }
-        let off = str_arena.len() as u32;
+        let off = u32::try_from(str_arena.len()).ok()?;
+        str_arena.extend_from_slice(leaf);
+        str_arena.push(0);
+        Some((off, len_u16))
+    };
+
+    for (d, dm, dtag) in rel_dirs {
+        if d.len() > u16::MAX as usize || (!d.is_empty() && sys::is_invalid_rel_path(d)) {
+            return None;
+        }
+        let off = u32::try_from(str_arena.len()).ok()?;
         str_arena.extend_from_slice(d.as_bytes());
+        str_arena.push(0);
         payload.extend_from_slice(&dm.mtime_sec.to_le_bytes());
         payload.extend_from_slice(&dm.mtime_nsec.to_le_bytes());
-        payload.extend_from_slice(&u64::MAX.to_le_bytes());
+        payload.extend_from_slice(&u32::MAX.to_le_bytes());
         payload.extend_from_slice(&(dm.ino as u32).to_le_bytes());
         payload.extend_from_slice(&dm.ctime_hash().to_le_bytes());
         payload.extend_from_slice(&dtag.to_le_bytes());
+        payload.extend_from_slice(&u32::MAX.to_le_bytes());
         payload.extend_from_slice(&off.to_le_bytes());
         payload.extend_from_slice(&(d.len() as u16).to_le_bytes());
+        payload.extend_from_slice(&0u16.to_le_bytes());
         dir_cnt += 1;
     }
+
+    let mut resolve_parent_and_leaf = |rel_str: &str| -> Option<(u32, u32, u16)> {
+        let (parent_str, leaf_str) = match rel_str.rsplit_once('/') {
+            Some((p, l)) => (p, l),
+            None => ("", rel_str),
+        };
+        if !leaf_str.is_empty()
+            && leaf_str != "."
+            && leaf_str != ".."
+            && let Ok(did) = rel_dirs.binary_search_by(|(d, _, _)| d.as_str().cmp(parent_str))
+            && (did as u32) < dir_cnt
+        {
+            let (off, l_u16) = intern_leaf(leaf_str.as_bytes(), &mut str_arena)?;
+            return Some((did as u32, off, l_u16));
+        }
+        let off = u32::try_from(str_arena.len()).ok()?;
+        str_arena.extend_from_slice(rel_str.as_bytes());
+        str_arena.push(0);
+        Some((u32::MAX, off, rel_str.len() as u16))
+    };
 
     for (fid, df) in disk_files.iter().enumerate() {
         let s = df.path.off as usize;
         let e = s + df.path.len as usize;
         let rel = &interner_buf[s..e];
-        if rel.is_empty() || rel.len() > u16::MAX as usize {
-            continue;
+        let Ok(rel_str) = std::str::from_utf8(rel) else {
+            return None;
+        };
+        if rel.is_empty() || rel.len() > u16::MAX as usize || sys::is_invalid_rel_path(rel_str) {
+            return None;
         }
-        let off = str_arena.len() as u32;
-        str_arena.extend_from_slice(rel);
+        let (p_id, off, s_len) = resolve_parent_and_leaf(rel_str)?;
         let ch = file_ctime_hashes.get(fid).copied().unwrap_or(0);
         let rtag = file_racy_tags.get(fid).copied().unwrap_or(u32::MAX);
         payload.extend_from_slice(&df.mtime_sec.to_le_bytes());
         payload.extend_from_slice(&df.mtime_nsec.to_le_bytes());
-        payload.extend_from_slice(&(df.size as u64).to_le_bytes());
+        payload.extend_from_slice(&df.size.to_le_bytes());
         payload.extend_from_slice(&df.ino_lo.to_le_bytes());
         payload.extend_from_slice(&ch.to_le_bytes());
         payload.extend_from_slice(&rtag.to_le_bytes());
+        payload.extend_from_slice(&p_id.to_le_bytes());
         payload.extend_from_slice(&off.to_le_bytes());
-        payload.extend_from_slice(&(rel.len() as u16).to_le_bytes());
+        payload.extend_from_slice(&s_len.to_le_bytes());
+        payload.extend_from_slice(&0u16.to_le_bytes());
         file_cnt += 1;
     }
 
     for (af, am, atag) in aux_files {
-        if af.is_empty() || af.len() > u16::MAX as usize {
-            continue;
+        if af.is_empty() || af.len() > u16::MAX as usize || sys::is_invalid_rel_path(af) {
+            return None;
         }
-        let off = str_arena.len() as u32;
-        str_arena.extend_from_slice(af.as_bytes());
+        let (p_id, off, s_len) = resolve_parent_and_leaf(af)?;
+        let clamped_sz = am.size.min((u32::MAX - 1) as u64) as u32;
         payload.extend_from_slice(&am.mtime_sec.to_le_bytes());
         payload.extend_from_slice(&am.mtime_nsec.to_le_bytes());
-        payload.extend_from_slice(&am.size.to_le_bytes());
+        payload.extend_from_slice(&clamped_sz.to_le_bytes());
         payload.extend_from_slice(&(am.ino as u32).to_le_bytes());
         payload.extend_from_slice(&am.ctime_hash().to_le_bytes());
         payload.extend_from_slice(&atag.to_le_bytes());
+        payload.extend_from_slice(&p_id.to_le_bytes());
         payload.extend_from_slice(&off.to_le_bytes());
-        payload.extend_from_slice(&(af.len() as u16).to_le_bytes());
+        payload.extend_from_slice(&s_len.to_le_bytes());
+        payload.extend_from_slice(&0u16.to_le_bytes());
         aux_cnt += 1;
     }
+    drop(resolve_parent_and_leaf);
+    drop(intern_leaf);
+    drop(leaf_memo);
 
     payload.extend_from_slice(&str_arena);
     drop(str_arena);
@@ -321,8 +379,8 @@ fn is_racy_stamp(
 }
 
 /// Returns `true` if every watched directory, every indexed file, and every ignore file still
-/// matches disk metadata (including `ctime_hash` for `chmod`/permission transitions and Git-style
-/// `racy_tag` content/directory-listing verification inside the `±50ms` coarse-tick window).
+/// matches disk metadata (using per-worker cached parent directory FDs + zero-copy NUL-terminated
+/// leaf `fstatat` so 50,000-file deep monorepos verify in ~1.5–2.5 ms).
 pub fn is_index_fresh(
     ws: &WorkspaceInfo,
     idx: &MappedIndex,
@@ -420,108 +478,158 @@ pub fn is_index_fresh(
     let str_arena = &mmap[table_end..];
     let root_h = sys::RootDirHandle::open(&ws.root);
 
-    let check_item =
-        |i: usize, racy_buf: &mut Vec<u8>, saw_racy: &mut bool, max_sec: &mut i64| -> bool {
-            let p = i * STAMP_REC_BYTES;
-            let exp_sec = i64::from_le_bytes(recs[p..p + 8].try_into().unwrap());
-            let exp_ns = u32::from_le_bytes(recs[p + 8..p + 12].try_into().unwrap());
-            let f_sz = u64::from_le_bytes(recs[p + 12..p + 20].try_into().unwrap());
-            let f_ino = u32::from_le_bytes(recs[p + 20..p + 24].try_into().unwrap());
-            let exp_ch = u32::from_le_bytes(recs[p + 24..p + 28].try_into().unwrap());
-            let racy_tag = u32::from_le_bytes(recs[p + 28..p + 32].try_into().unwrap());
-            let off = u32::from_le_bytes(recs[p + 32..p + 36].try_into().unwrap()) as usize;
-            let len = u16::from_le_bytes(recs[p + 36..p + 38].try_into().unwrap()) as usize;
-            let Some(end_str) = off.checked_add(len) else {
-                return false;
-            };
-            if end_str > str_arena.len() {
-                return false;
-            }
-            let Ok(rel) = std::str::from_utf8(&str_arena[off..end_str]) else {
-                return false;
-            };
-            if sys::is_invalid_rel_path(rel) {
-                return false;
-            }
-            if i >= dir_cnt && rel.is_empty() {
-                return false;
-            }
-            let Ok(m) = root_h.stat_rel_nofollow(rel) else {
-                return false;
-            };
-            let meta_ok = if i < dir_cnt {
-                m.is_dir
-                    && m.mtime_sec == exp_sec
-                    && m.mtime_nsec == exp_ns
-                    && (f_ino == 0 || (m.ino as u32) == f_ino)
-                    && m.ctime_hash() == exp_ch
-            } else {
-                m.is_reg
-                    && m.mtime_sec == exp_sec
-                    && m.mtime_nsec == exp_ns
-                    && m.size == f_sz
-                    && (m.ino as u32) == f_ino
-                    && m.ctime_hash() == exp_ch
-            };
-            if !meta_ok {
-                return false;
-            }
-            *max_sec = (*max_sec).max(exp_sec);
-            if !is_racy_stamp(exp_sec, exp_ns, start_sec, start_ns, finish_sec, finish_ns) {
-                return true;
-            }
-            *saw_racy = true;
-            if racy_tag == crate::git::RACY_TAG_UNVERIFIED {
-                return false;
-            }
-            if racy_tag == crate::git::RACY_TAG_STAT_ONLY {
-                return true;
-            }
-            let item_max_bytes =
-                if i >= dir_cnt + file_cnt { 1 << 20 } else { sys::MAX_SOURCE_FILE_BYTES };
-            if i < dir_cnt {
-                crate::git::compute_dir_listing_tag(&root_h, &ws.root, rel, &m).ok()
-                    == Some(racy_tag)
-            } else if racy_tag == crate::git::RACY_TAG_UNREADABLE {
-                matches!(
-                    root_h.read_rel_bounded_with_meta(rel, item_max_bytes, racy_buf),
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            io::ErrorKind::PermissionDenied
-                                | io::ErrorKind::InvalidData
-                                | io::ErrorKind::InvalidInput
-                        )
-                )
-            } else {
-                let Ok((pre, post)) =
-                    root_h.read_rel_bounded_with_meta(rel, item_max_bytes, racy_buf)
-                else {
-                    return false;
-                };
-                if !post.same_version_as(&pre)
-                    || pre.mtime_sec != exp_sec
-                    || pre.mtime_nsec != exp_ns
-                    || pre.size != f_sz
-                {
-                    return false;
-                }
-                let cur_tag = if (racy_tag & 0x8000_0000) != 0 {
-                    git_oid_racy_tag(&crate::auth::git_blob_sha1(racy_buf))
-                } else {
-                    content_racy_tag(racy_buf)
-                };
-                cur_tag == racy_tag
-            }
+    let check_item = |i: usize,
+                      dir_cache: &mut sys::ParentDirFdCache,
+                      racy_buf: &mut Vec<u8>,
+                      saw_racy: &mut bool,
+                      max_sec: &mut i64|
+     -> bool {
+        let p = i * STAMP_REC_BYTES;
+        let exp_sec = i64::from_le_bytes(recs[p..p + 8].try_into().unwrap());
+        let exp_ns = u32::from_le_bytes(recs[p + 8..p + 12].try_into().unwrap());
+        let f_sz = u32::from_le_bytes(recs[p + 12..p + 16].try_into().unwrap()) as u64;
+        let f_ino = u32::from_le_bytes(recs[p + 16..p + 20].try_into().unwrap());
+        let exp_ch = u32::from_le_bytes(recs[p + 20..p + 24].try_into().unwrap());
+        let racy_tag = u32::from_le_bytes(recs[p + 24..p + 28].try_into().unwrap());
+        let parent_id = u32::from_le_bytes(recs[p + 28..p + 32].try_into().unwrap());
+        let off = u32::from_le_bytes(recs[p + 32..p + 36].try_into().unwrap()) as usize;
+        let len = u16::from_le_bytes(recs[p + 36..p + 38].try_into().unwrap()) as usize;
+        let Some(end_str) = off.checked_add(len) else {
+            return false;
         };
+        if end_str >= str_arena.len() || str_arena[end_str] != 0 {
+            return false;
+        }
+        if i >= dir_cnt && len == 0 {
+            return false;
+        }
+        let nul_str = &str_arena[off..=end_str];
+        let dir_nul_opt: Option<&[u8]> = if i >= dir_cnt && parent_id != u32::MAX {
+            let did = parent_id as usize;
+            if did >= dir_cnt {
+                return false;
+            }
+            let dp = did * STAMP_REC_BYTES;
+            let d_off = u32::from_le_bytes(recs[dp + 32..dp + 36].try_into().unwrap()) as usize;
+            let d_len = u16::from_le_bytes(recs[dp + 36..dp + 38].try_into().unwrap()) as usize;
+            let Some(d_end) = d_off.checked_add(d_len) else {
+                return false;
+            };
+            if d_end >= str_arena.len() || str_arena[d_end] != 0 {
+                return false;
+            }
+            Some(&str_arena[d_off..=d_end])
+        } else {
+            None
+        };
+        let Ok(m) = (if let Some(dir_nul) = dir_nul_opt {
+            dir_cache.stat_by_dir_id(&root_h, parent_id, dir_nul, nul_str)
+        } else {
+            dir_cache.stat_trusted_nul_rel(&root_h, nul_str)
+        }) else {
+            return false;
+        };
+        let ino_ok = f_ino == 0 || m.ino == 0 || (m.ino as u32) == f_ino;
+        let meta_ok = if i < dir_cnt {
+            m.is_dir
+                && m.mtime_sec == exp_sec
+                && m.mtime_nsec == exp_ns
+                && ino_ok
+                && m.ctime_hash() == exp_ch
+        } else {
+            let cmp_sz = if i >= dir_cnt + file_cnt {
+                m.size.min((u32::MAX - 1) as u64)
+            } else {
+                m.size
+            };
+            m.is_reg
+                && m.mtime_sec == exp_sec
+                && m.mtime_nsec == exp_ns
+                && cmp_sz == f_sz
+                && ino_ok
+                && m.ctime_hash() == exp_ch
+        };
+        if !meta_ok {
+            return false;
+        }
+        *max_sec = (*max_sec).max(exp_sec);
+        if !is_racy_stamp(exp_sec, exp_ns, start_sec, start_ns, finish_sec, finish_ns) {
+            return true;
+        }
+        *saw_racy = true;
+        if racy_tag == crate::git::RACY_TAG_UNVERIFIED {
+            return false;
+        }
+        if racy_tag == crate::git::RACY_TAG_STAT_ONLY {
+            return true;
+        }
+        let Ok(str_part) = std::str::from_utf8(&str_arena[off..end_str]) else {
+            return false;
+        };
+        let joined_rel: String;
+        let rel: &str = if let Some(dir_nul) = dir_nul_opt {
+            let Ok(d_str) = std::str::from_utf8(&dir_nul[..dir_nul.len() - 1]) else {
+                return false;
+            };
+            if d_str.is_empty() {
+                str_part
+            } else {
+                joined_rel = format!("{d_str}/{str_part}");
+                &joined_rel
+            }
+        } else {
+            str_part
+        };
+        let item_max_bytes =
+            if i >= dir_cnt + file_cnt { 1 << 20 } else { sys::MAX_SOURCE_FILE_BYTES };
+        if i < dir_cnt {
+            crate::git::compute_dir_listing_tag(&root_h, &ws.root, rel, &m).ok() == Some(racy_tag)
+        } else if racy_tag == crate::git::RACY_TAG_UNREADABLE {
+            matches!(
+                dir_cache.read_rel_with_hint(&root_h, rel, None, item_max_bytes, racy_buf),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::PermissionDenied
+                            | io::ErrorKind::InvalidData
+                            | io::ErrorKind::InvalidInput
+                    )
+            )
+        } else {
+            let Ok((pre, post)) =
+                dir_cache.read_rel_with_hint(&root_h, rel, Some(&m), item_max_bytes, racy_buf)
+            else {
+                return false;
+            };
+            let cmp_pre_sz = if i >= dir_cnt + file_cnt {
+                pre.size.min((u32::MAX - 1) as u64)
+            } else {
+                pre.size
+            };
+            if !post.same_version_as(&pre)
+                || pre.mtime_sec != exp_sec
+                || pre.mtime_nsec != exp_ns
+                || cmp_pre_sz != f_sz
+            {
+                return false;
+            }
+            let cur_tag = if (racy_tag & 0x8000_0000) != 0 {
+                git_oid_racy_tag(&crate::auth::git_blob_sha1(racy_buf))
+            } else {
+                content_racy_tag(racy_buf)
+            };
+            cur_tag == racy_tag
+        }
+    };
 
-    let (fresh, had_racy, max_sec) = if total <= 2048 {
+    let (fresh, had_racy, max_sec) = if total <= 1024 {
+        let mut dir_cache = sys::ParentDirFdCache::new();
         let mut racy_buf = Vec::new();
         let mut saw_racy = had_racy_excl;
         let mut max_s = max_excl_sec;
         let mut ok = true;
         for i in 0..total {
-            if !check_item(i, &mut racy_buf, &mut saw_racy, &mut max_s) {
+            if !check_item(i, &mut dir_cache, &mut racy_buf, &mut saw_racy, &mut max_s) {
                 ok = false;
                 break;
             }
@@ -529,24 +637,31 @@ pub fn is_index_fresh(
         (ok, saw_racy, max_s)
     } else {
         use std::sync::atomic::AtomicI64;
-        let helpers = sys::worker_threads().min(6).min(total.div_ceil(2048)).saturating_sub(1);
+        let helpers = sys::worker_threads().min(16).min(total.div_ceil(512)).saturating_sub(1);
         let next = AtomicUsize::new(0);
         let stale = AtomicBool::new(false);
         let any_racy = AtomicBool::new(had_racy_excl);
         let global_max = AtomicI64::new(max_excl_sec);
 
         let worker = || {
+            let mut dir_cache = sys::ParentDirFdCache::new();
             let mut racy_buf = Vec::new();
             let mut local_racy = false;
             let mut local_max = i64::MIN;
             while !stale.load(Ordering::Relaxed) {
-                let base = next.fetch_add(1024, Ordering::Relaxed);
+                let base = next.fetch_add(512, Ordering::Relaxed);
                 if base >= total {
                     break;
                 }
-                let end = (base + 1024).min(total);
+                let end = (base + 512).min(total);
                 for i in base..end {
-                    if !check_item(i, &mut racy_buf, &mut local_racy, &mut local_max) {
+                    if !check_item(
+                        i,
+                        &mut dir_cache,
+                        &mut racy_buf,
+                        &mut local_racy,
+                        &mut local_max,
+                    ) {
                         stale.store(true, Ordering::Relaxed);
                         return;
                     }
@@ -575,13 +690,10 @@ pub fn is_index_fresh(
     if fresh && had_racy {
         let now_sec = sys::unix_now_secs() as i64;
         let hi_win = finish_sec.max(start_sec);
-        // Once wall clock has advanced > 2s past `[start .. finish]` AND > 2s past every verified
-        // entry's `mtime_sec`, re-stamp `.dirs` header window so subsequent warm queries never
-        // re-read or re-hash those files again (0 file reads, pure `statx` metadata)!
         if now_sec > hi_win.saturating_add(2) && max_sec < now_sec.saturating_sub(2) {
             let lock_path = dirs_path.with_extension("lock");
             if let Ok(lf) = sys::open_private_rw(&lock_path, false)
-                && lf.try_lock().is_ok()
+                && sys::try_lock_exclusive(&lf).is_ok()
                 && stat_nofollow(dirs_path).is_ok_and(|cur_m| cur_m.same_version_as(&meta))
             {
                 let mut updated = mmap.to_vec();
@@ -603,9 +715,6 @@ pub fn is_index_fresh(
 
 /// Opens a fresh authenticated `MappedIndex` for `target_dir`, building or rebuilding under a
 /// singleflight `flock` if missing, stale, or MAC-corrupted.
-///
-/// Refuses to scan broad umbrella directories (`/`, `/home`, `/home/pedro`, `~/Desktop`, etc.) with
-/// `io::ErrorKind::PermissionDenied` (mapped to exit code `2` in CLI).
 pub fn open_or_build_index(target_dir: &Path, force_rebuild: bool) -> io::Result<OpenIndexResult> {
     open_or_build_index_in(target_dir, force_rebuild, None)
 }
@@ -641,7 +750,6 @@ pub fn open_or_build_index_in(
     let cp = cache_paths_for_in(&ws, cache_override)?;
     let auth_key = load_or_create_auth_key(&cp.cache_dir)?;
 
-    // Fast lock-free warm open when index exists and passes MAC + freshness check
     let mut prev_tag: Option<u64> = None;
     if !force_rebuild && let Ok(idx) = MappedIndex::open(&cp.index_path, &auth_key) {
         prev_tag = Some(idx.trailer.file_id_tag);
@@ -657,13 +765,9 @@ pub fn open_or_build_index_in(
         }
     }
 
-    // Acquire singleflight lock so 100 concurrent agents in the same worktree build ONCE!
+    // Acquire singleflight lock so 100–500 concurrent agents in the same worktree build ONCE!
     let mut lock = sys::acquire_exclusive_lock(&cp.lock_path)?;
 
-    // Bounded singleflight loop: if a peer just built a brand-new `file_id_tag`, release `lock`
-    // IMMEDIATELY so all queued swarm agents wake up in microseconds and run `is_index_fresh`
-    // concurrently; if an edit landed mid-build, re-lock AND re-check `MappedIndex::open` so only
-    // ONE waiter rebuilds while the other 98 reuse that waiter's new index!
     if !force_rebuild {
         for attempt in 0..3 {
             if let Ok(idx) = MappedIndex::open(&cp.index_path, &auth_key) {
@@ -703,8 +807,6 @@ pub fn open_or_build_index_in(
 }
 
 /// Forces an immediate singleflight rebuild after a lazy 4-KiB page MAC failure mid-query (`fail-closed`).
-/// Callers MUST drop their corrupted `MappedIndex` BEFORE calling this so Windows never enters
-/// `DELETE_PENDING`. Double-checks `corrupt_file_id_tag` in a parallel-wakeup singleflight loop!
 pub fn rebuild_after_corruption(
     ws: &WorkspaceInfo,
     corrupt_file_id_tag: u64,
@@ -764,7 +866,6 @@ fn build_locked(
     auth_key: &AuthKey,
     bypass_pool_read: bool,
 ) -> io::Result<OpenIndexResult> {
-    // Probabilistic 1-in-16 lazy cache GC on cold/stale rebuilds only (zero overhead on warm queries)
     if (sys::unix_now_secs() & 15) == 0 {
         let _ = prune_cache_dir(&cp.cache_dir, CachePruneMode::PruneExpired);
     }
@@ -822,9 +923,6 @@ fn is_managed_zmap_cache_file(name: &str) -> bool {
         || name.starts_with("zmap.retire.")
 }
 
-/// Unlinks `p` ONLY if no concurrent builder currently holds the stem's `.lock` file (`ws_*.lock`
-/// or `wtpool_*.lock`). Prevents `--cache clear` from unlinking a `.zmi` mid-`build_locked` AND
-/// safely reaps idle `.lock` files with post-lock inode verification so zero lock inodes leak!
 fn remove_managed_cache_file(cache_dir: &Path, name: &str, p: &Path, mode: CachePruneMode) -> bool {
     if (name.starts_with("ws_") || name.starts_with("wtpool_"))
         && !name.contains(".tmp.")
@@ -832,48 +930,48 @@ fn remove_managed_cache_file(cache_dir: &Path, name: &str, p: &Path, mode: Cache
     {
         let stem = name.split('.').next().unwrap_or("");
         let lock_path = cache_dir.join(format!("{stem}.lock"));
-        let mut lock_guard = None;
-        if lock_path.exists() {
-            let Ok(lf) = sys::open_private_rw(&lock_path, false) else {
-                return false;
-            };
-            if lf.try_lock().is_err() {
-                return false;
-            }
-            lock_guard = Some(lf);
-        }
-        if name.ends_with(".lock") {
-            let Some(ref lf) = lock_guard else {
-                return false;
-            };
-            // Verify locked fd still matches `p`'s inode on disk and no live artifact uses this stem
-            if let (Ok(fd_m), Ok(path_m)) = (lf.metadata(), stat_nofollow(p))
-                && sys::same_file_identity(&fd_m, &path_m)
-            {
-                if mode != CachePruneMode::ClearAll {
-                    let has_live = if stem.starts_with("ws_") {
-                        cache_dir.join(format!("{stem}.zmi")).exists()
-                            || cache_dir.join(format!("{stem}.dirs")).exists()
-                    } else {
-                        cache_dir.join(format!("{stem}.zmp")).exists()
-                            || cache_dir.join(format!("{stem}.d.zmp")).exists()
-                    };
-                    if has_live {
-                        return false;
-                    }
-                }
-                return fs::remove_file(p).is_ok();
-            }
+        let Ok(lf) = sys::open_private_rw(&lock_path, false) else {
+            return false;
+        };
+        if sys::try_lock_exclusive(&lf).is_err() {
             return false;
         }
+        #[cfg(not(windows))]
+        {
+            let (Ok(fd_m), Ok(path_m)) = (lf.metadata(), stat_nofollow(&lock_path)) else {
+                return false;
+            };
+            if !sys::same_file_identity(&fd_m, &path_m) {
+                return false;
+            }
+        }
+        if name.ends_with(".lock") {
+            if mode != CachePruneMode::ClearAll {
+                let has_live = if stem.starts_with("ws_") {
+                    cache_dir.join(format!("{stem}.zmi")).exists()
+                        || cache_dir.join(format!("{stem}.dirs")).exists()
+                } else {
+                    cache_dir.join(format!("{stem}.zmp")).exists()
+                        || cache_dir.join(format!("{stem}.d.zmp")).exists()
+                };
+                if has_live {
+                    return false;
+                }
+            }
+            let ok = fs::remove_file(p).is_ok();
+            drop(lf);
+            return ok;
+        }
         let ok = fs::remove_file(p).is_ok();
-        drop(lock_guard);
+        if mode == CachePruneMode::ClearAll {
+            let _ = fs::remove_file(&lock_path);
+        }
+        drop(lf);
         return ok;
     }
     fs::remove_file(p).is_ok()
 }
 
-/// Inspects or prunes `~/.cache/zmap/v1` according to `14d` (`1d` scratch) TTL and `512 MiB` LRU cap.
 pub fn prune_cache_dir(cache_dir: &Path, mode: CachePruneMode) -> io::Result<CacheSummary> {
     let mut summary = CacheSummary::default();
     if !cache_dir.exists() {
@@ -890,7 +988,7 @@ pub fn prune_cache_dir(cache_dir: &Path, mode: CachePruneMode) -> io::Result<Cac
             let Ok(f) = sys::open_private_rw(&gc_lock_path, false) else {
                 return Ok(summary);
             };
-            if f.try_lock().is_err() {
+            if sys::try_lock_exclusive(&f).is_err() {
                 return Ok(summary);
             }
             Some(f)
@@ -921,7 +1019,6 @@ pub fn prune_cache_dir(cache_dir: &Path, mode: CachePruneMode) -> io::Result<Cac
         }
         let mtime = (meta.mtime_sec.max(0)) as u64;
         let age = now.saturating_sub(mtime);
-        // Never unlink active `.tmp.` / `.retire.` staging files from in-flight writers unless stale (> 1h)
         if name.contains(".tmp.") || name.contains(".retire.") {
             if age > 3600 && fs::remove_file(&p).is_ok() {
                 summary.removed_files += 1;
@@ -931,7 +1028,6 @@ pub fn prune_cache_dir(cache_dir: &Path, mode: CachePruneMode) -> io::Result<Cac
         }
         let ttl = if name.contains("_tmp_") { SCRATCH_TTL_SECS } else { NORMAL_TTL_SECS };
         if name.ends_with(".lock") {
-            // Defer `.lock` files until after `.zmi`/`.dirs`/`.zmp` are processed!
             live.push((
                 p,
                 meta.size,
@@ -952,7 +1048,6 @@ pub fn prune_cache_dir(cache_dir: &Path, mode: CachePruneMode) -> io::Result<Cac
         }
     }
 
-    // Reap idle expired/cleared `.lock` files AFTER data artifacts have been unlinked
     let mut non_lock_live: Vec<(PathBuf, u64, u64)> = Vec::with_capacity(live.len());
     for (p, sz, mt) in live {
         let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue };
@@ -966,7 +1061,6 @@ pub fn prune_cache_dir(cache_dir: &Path, mode: CachePruneMode) -> io::Result<Cac
     }
 
     if mode != CachePruneMode::StatusOnly && summary.total_bytes > MAX_CACHE_TOTAL_BYTES {
-        // Evict oldest mtime first until <= MAX_CACHE_TOTAL_BYTES
         non_lock_live.sort_unstable_by_key(|&(_, _, mt)| mt);
         for (p, sz, _) in non_lock_live {
             if summary.total_bytes <= MAX_CACHE_TOTAL_BYTES {

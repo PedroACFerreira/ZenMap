@@ -32,7 +32,7 @@
 
 Allocating `Vec` or `String` containers per file or per function creates severe `malloc`/`free` lock contention across threads—especially under static `musl` (`mallocng` global `futex` locks). `zmap` eliminates **all per-file heap allocations** across all 10 language families (Rust, TypeScript/TSX, JavaScript/JSX, Python, Go, C, C++, Java, Solidity, and SQL):
 
-- **Runtime SIMD dispatch (`src/simd.rs`):** Detects `AVX-512BW` and `AVX2` on `x86`/`x86_64` via `is_x86_feature_detected!`, `NEON` on `aarch64`, and falls back to branchless 64-bit SWAR elsewhere. Every SIMD kernel is differential-tested against the scalar oracle across misaligned buffers and chunk boundaries (`16`, `32`, `64` bytes).
+- **5-tier runtime SIMD dispatch (`src/simd.rs`):** Detects `AVX-512BW`, `AVX2`, and `SSE2` on both 64-bit `x86_64` and 32-bit `i686` via `is_x86_feature_detected!`, `NEON` on `aarch64`, and falls back to carry-free lane-isolated 64-bit SWAR elsewhere (RISC-V 64, ARMv7, PowerPC64). Every SIMD/SWAR kernel is differential-tested against the scalar oracle across misaligned buffers, high-bit `0x8A` borrow traps, and chunk boundaries (`16`, `32`, `64` bytes).
 - **Per-worker scratch (`ScannerScratch`):** Each worker thread owns one reusable scratch struct (`symbols`, `refs`, `imports`, `sig_buf`, `doc_buf`), cleared with `.clear()` between files.
 - **Stack-inline `ScopeStack` and `LocalSet` (`src/scan/lang_brace.rs`):**
   - `ScopeStack` keeps `[ScopeFrame; 8]` inline on the stack (covering `>99.9%` of real-world functions/classes with zero heap traffic) and spills to heap only on deeper nesting up to `MAX_NESTING = 512`.
@@ -52,28 +52,27 @@ All cache artifacts live under a private per-user root (`$XDG_CACHE_HOME/zmap/v1
 - **Zero-copy sections:** `FileEntry` table, `SymbolEntry` table (with pre-computed quantized PageRank, line spans, kind, visibility, parent symbol index, and string-table slices), sorted name-hash lookup table, CSR forward/reverse call-edge arrays, and deduplicated UTF-8 string arena (`<= 64B` FNV-1a byte-verified dedup including signatures).
 - **Per-page 4 KiB authentication:** Every 4 KiB page carries an 8-byte `SipHash-2-4` tag keyed by a per-user secret (`~/.cache/zmap/v1/.mac_key`, mode `0600`) mixed with `(header_salt, page_idx)`. Warm queries verify only the header plus the pages they touch; any mismatch triggers an automatic lock-serialized rebuild.
 
-### 3.2 `ZMAPDIR8` Racy-Clean Freshness Stamps
+### 3.2 `ZMAPDIR11` L1-Deduplicated Leaf Freshness Stamps
 
-- Stores sorted directory `(mtime_sec, mtime_nsec, ino, entry_count)` tuples alongside root `.gitignore`/`.ignore` metadata and build timestamp (`built_at_sec`, `built_at_nsec`).
-- **Racy-clean guard:** Any directory or file whose `mtime == index_build_time` (coarse filesystem tick race within the same second/tick) is treated as potentially dirty and re-verified by content hash (`FNV-1a` + byte length) so rapid automated edits immediately after indexing are never missed.
-- Repositories with `>= 64` directories check directory stamps in parallel on the bounded worker pool; single-query warm hits skip redundant tree walks once validated.
+- Stores sorted directory records plus `(parent_dir_id, leaf_cstr)` file/aux records (`-43%` smaller on disk) alongside `.gitignore`/`.ignore`/`.gitattributes` metadata and build timestamps (`build_start`, `build_finish`).
+- **1-hop integer-ID parent FD cache (`ParentDirFdCache`):** Warm queries verify 50,000+ paths via 1-cycle `cur_dir_id == parent_id` lookup + bare leaf `fstatat` (`AT_SYMLINK_NOFOLLOW`), cutting 50,000-file warm freshness + `def` lookup to **`5.6 ms`** at **`3.6–4.8 MiB` RSS**.
+- **Racy-clean guard:** Any directory or file whose timestamp falls inside the coarse kernel timer window around `[build_start .. build_finish]` is verified by content/directory digest (`SHA-1` Git OID tag or fast content tag) so same-millisecond edits immediately after indexing are never missed.
 
-### 3.3 `ZMAPWTP8` Two-Level Multi-Worktree Pool (`src/index/pool.rs`)
+### 3.3 `ZMAPWTP8` Two-Level 64-Worktree / 500-Process Swarm Pool (`src/index/pool.rs`)
 
 Agent swarms routinely fan out across 16 to 64 linked `git worktree` checkouts sharing `>99%` of source blobs:
 
-1. **Reciprocal worktree verification (`src/sys.rs`):** Before trusting a `.git` file's `gitdir:` + `commondir` pointer, `zmap` canonicalizes both sides and verifies `<common_git_dir>/worktrees/<id>/gitdir` points back to the worktree's `.git` path, blocking spoofed cache-poisoning `.git` files in untrusted trees.
-2. **Immutable `.pool.base` + compact `.pool` delta:** Instead of rewriting a multi-megabyte shared pool on every branch tweak, `zmap` memory-maps an immutable `.pool.base` snapshot and writes newly modified blob records into a tiny `.pool` delta file. When `new_records == 0`, pool lock acquisition and disk writes are skipped completely (`O(0)` lock contention across 100 concurrent agents). When the delta reaches `4,096` records or `8 MiB`, it compacts atomically into a fresh `.pool.base`.
+1. **Reciprocal worktree verification (`src/git.rs`):** Before trusting a `.git` file's `gitdir:` + `commondir` pointer, `zmap` canonicalizes both sides and verifies `<common_git_dir>/worktrees/<id>/gitdir` points back to the worktree's `.git` path, blocking spoofed cache-poisoning `.git` files in untrusted trees.
+2. **Immutable `.zmp` base + compact `.d.zmp` delta + in-place `pwrite` telemetry:** Instead of rewriting a multi-megabyte shared pool or churning temp files on every query, `zmap` memory-maps an immutable base pool, writes modified branch blobs into a compact delta overlay (verifying per-entry MACs on compaction), and updates `stats.json` in place via fixed-width `pwrite` under non-blocking `try_lock_exclusive`. Across 500 concurrent invocations on 64 linked worktrees, cold and incremental waves finish in **`~200 ms`** with zero failures or `.tmp` leaks.
 
 ---
 
-## 4. Universal OS & Older-Linux Portability (`src/sys.rs`)
+## 4. Universal 16-Target OS & Legacy-Hardware Portability (`src/sys.rs`)
 
-`zmap` compiles with zero warnings across 10 targets (`x86_64`/`aarch64` Linux `gnu` and static `musl`, `i686` Linux `gnu`, `x86_64`/`aarch64` macOS, `x86_64`/`aarch64` Windows MSVC, and `x86_64` FreeBSD):
+`zmap` compiles with zero `clippy -D warnings` across 16 targets (`x86_64`, `aarch64`, `i686`, `armv7hf`, `riscv64gc`, and `powerpc64le` Linux `musl`/`gnu`; `x86_64`/`aarch64` macOS; `x86_64`/`aarch64` Windows MSVC/MinGW; `x86_64`/`aarch64` FreeBSD; `x86_64` NetBSD; `x86_64` Illumos/Solaris; and `aarch64` Android):
 
-- **Older Debian / RHEL / CentOS / container kernels:**
-  - `openat2(..., RESOLVE_NO_SYMLINKS)` (Linux `5.6+`) automatically falls back on `ENOSYS` or container seccomp `EPERM` (cached in an `AtomicBool`) to component-by-component `openat(..., O_NOFOLLOW | O_CLOEXEC | O_PATH)` traversal with `fstat` mode verification at every hop.
-  - `statx` (Linux `4.11+`) automatically falls back on `ENOSYS`/`EPERM` to POSIX `fstatat(..., AT_SYMLINK_NOFOLLOW)`.
-  - Stack-allocated `256`-byte C-string buffers avoid heap `CString` allocation on metadata calls.
-- **Cgroup CPU-quota awareness:** On Linux containers (Kubernetes, Docker, `systemd-run -p CPUQuota=...`), `zmap` inspects `/sys/fs/cgroup/cpu.max` (cgroup v2) and `cpu.cfs_quota_us` / `cpu.cfs_period_us` (cgroup v1) so its worker thread count matches the actual CPU quota instead of oversubscribing host cores.
-- **Windows lock & replace resilience:** Uses `LockFileEx` (`LOCKFILE_EXCLUSIVE_LOCK` / shared locks) and `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` with bounded backoff when another process transiently holds a mapped view.
+- **Older Debian (9 Stretch `glibc 2.24`+) / RHEL / CentOS / container kernels:**
+  - `openat2(..., RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` (Linux `5.6+`, skipped on Android seccomp) automatically falls back on `ENOSYS` or container seccomp `EPERM` to component-by-component `openat(..., O_NOFOLLOW | O_CLOEXEC | O_DIRECTORY)` traversal.
+  - `statx` (Linux `4.11+`) automatically falls back to POSIX `fstatat(..., AT_SYMLINK_NOFOLLOW)`.
+  - Portable `flock` + `EINTR` retry with automatic `fcntl(F_SETLK / F_SETLKW)` fallback on DragonFlyBSD, Solaris, and network filesystems returning `ENOSYS` / `EOPNOTSUPP`.
+- **Windows native VFS & lock resilience:** Uses `GetFileInformationByHandle` for real 64-bit `(VolumeSerialNumber, FileIndex)` cycle/freshness IDs, `GetFinalPathNameByHandleW` for zero-`canonicalize` reparse-point escape blocking, `K32GetProcessMemoryInfo` for Peak RSS reporting, and `FILE_FLAG_OPEN_REPARSE_POINT` on private cache files.

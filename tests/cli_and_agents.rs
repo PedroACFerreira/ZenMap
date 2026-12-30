@@ -382,5 +382,21 @@ fn doctor_verify_bench_cache_and_redacted_telemetry_ledger() {
                 .unwrap()
                 .contains("zenmap:begin")
         );
+
+        // (4) `outline --depth 0` clamps cleanly to depth 1 and never outputs empty text!
+        let d0_ws = scratch.path().join("d0_ws");
+        fs::create_dir_all(&d0_ws).unwrap();
+        fs::write(d0_ws.join("lib.rs"), "pub fn entry() {}\n").unwrap();
+        let depth0 = Command::new(zmap_bin())
+            .env("ZMAP_CACHE_DIR", &cache)
+            .args(["outline", "--depth", "0"])
+            .arg(&d0_ws)
+            .output()
+            .unwrap();
+        assert!(depth0.status.success());
+        assert!(
+            !String::from_utf8_lossy(&depth0.stdout).trim().is_empty(),
+            "outline --depth 0 must clamp to depth 1 instead of producing blank output"
+        );
     }
 }

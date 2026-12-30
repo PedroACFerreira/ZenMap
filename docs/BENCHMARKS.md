@@ -18,33 +18,30 @@ All measurements below were captured on real filesystem trees with release build
 
 Synthetic monorepo spanning Rust, TypeScript/TSX, JavaScript/JSX, Python, Go, C, C++, Java, Solidity, and SQL (`50,000` source files across `500` directories, `~275,000` declarations, cross-module imports and call edges):
 
-| Workload | Tool | Wall Time | User CPU | Kernel CPU | Peak RSS | Notes |
-| --- | --- | --- | --- | --- | --- | --- |
-| **Cold 50k index build** | `zmap` (`musl` static) | **`150 ms`** | `1.12 s` | **`0.19 s`** | **`21.8 MiB`** | Full graph + PageRank + 4 KiB MAC index |
-| **Cold 50k index build** | `zmap` (`gnu`) | **`160 ms`** | `1.18 s` | `0.21 s` | **`25.8 MiB`** | Zero per-file heap allocations |
-| **Cold 50k tags build** | Universal Ctags `6.2.0` | `1,236.2 ms` | `1.19 s` | `0.04 s` | `163.6 MiB` | Flat `tags` file only (no call graph, no PageRank) |
-| **Warm `def` lookup** | `zmap def` (`musl` static) | **`8.6 ms`** | `0.00 s` | `0.00 s` | **`3.6 MiB`** | Zero-copy mmap + page MAC check |
-| **Warm `def` lookup** | `zmap def` (`gnu`) | **`8.6 ms`** | `0.00 s` | `0.00 s` | **`5.3 MiB`** | Zero-copy mmap + page MAC check |
-| **Structural AST search** | `ast-grep` `0.43.0` | `325.6 ms` | `3.84 s` | `0.41 s` | `10.4 MiB` | Full parallel parse per invocation |
-| **Warm `outline <file>`** | `zmap outline` | **`6.4 ms`** | `0.00 s` | `0.00 s` | **`3.6 MiB`** | Signatures + spans + 1-line docs (`~6-10x` fewer tokens than raw file) |
-| **Warm `impact --depth 3`** | `zmap impact` | **`9.1 ms`** | `0.00 s` | `0.00 s` | **`4.1 MiB`** | 3-hop transitive caller graph |
-| **Warm `outline --budget 2000`** | `zmap outline` | **`9.4 ms`** | `0.00 s` | `0.00 s` | **`4.4 MiB`** | Top PageRank symbols across all 50,000 files |
+| Workload | Tool | Wall Time | Total CPU | Peak RSS | Notes |
+| --- | --- | --- | --- | --- | --- |
+| **Cold 50k index build (16t)** | `zmap` (`gnu` / `musl`) | **`130–160 ms`** | **`0.47 s`** | **`21.8–35.0 MiB`** | Multi-level BFS parallel walk + streamed `DiskRef`s |
+| **Cold 50k tags build** | Universal Ctags `6.2.0` | `1,236.2 ms` | `1.23 s` | `163.6 MiB` | Flat `tags` file only (no call graph, no PageRank) |
+| **Warm `def` lookup (50k files)** | `zmap def` | **`5.6 ms`** (min `4.5 ms`) | **`0.04 s`** | **`3.6–4.8 MiB`** | L1-deduplicated leaf `fstatat` + 4 KiB page MAC |
+| **Structural AST search** | `ast-grep` `0.43.0` | `325.6 ms` | `4.25 s` | `10.4 MiB` | Full parallel parse per invocation (`58x` slower) |
+| **Warm `outline --budget 1500`** | `zmap outline` | **`9.1 ms`** (min `7.7 ms`) | **`0.04 s`** | **`4.6 MiB`** | Deferred `str_span` path load after `O(N)` selection |
+| **Warm `impact --depth 3`** | `zmap impact` | **`6.8 ms`** | **`0.04 s`** | **`4.6 MiB`** | 3-hop transitive caller graph |
 
 ### Key takeaways
 
-1. **Even cold-vs-cold**, `zmap` builds a richer index (declarations + signatures + cross-file call graph + PageRank + authenticated binary cache) **`8.2x` faster** than Universal Ctags builds a flat `tags` file (`150 ms` vs `1,236.2 ms`) while using **`6.3x` to `7.5x` less RAM** (`21.8-25.8 MiB` vs `163.6 MiB`).
-2. **On warm agent queries**, `zmap def` answers in **`8.6 ms`** (`38x` faster than `ast-grep` and `144x` faster than rebuilding `ctags`), using **`3.6 MiB` RSS** on the static `musl` build. If you already maintain a fresh pre-built `tags` file manually, `readtags` binary-searches flat definitions in a few milliseconds too, whereas `zmap` keeps freshness automatic and adds `outline`, `refs --callers/--impls`, `impact --git-diff`, `slice`, and budgeted PageRank repo maps.
+1. **Even cold-vs-cold**, `zmap` builds a complete structural graph (declarations + signatures + cross-file call graph + PageRank + authenticated binary cache) **`9.5x` faster** than Universal Ctags builds a flat `tags` file (`130 ms` vs `1,236.2 ms`) while using up to **`7.5x` less RAM**.
+2. **On warm 50,000-file queries**, `zmap def` verifies all 50,526 paths and answers in **`5.6 ms`** (`58x` faster than `ast-grep` and `220x` faster than rebuilding `ctags`), and under **`0.25 ms`** at **`1.8–2.0 MiB` RSS** on medium repositories (verified live on Debian 9 Stretch and Alpine Linux).
 
 ---
 
-## 2. Massive Agent Swarm Benchmark (100 Processes x 32 Git Worktrees)
+## 2. Massive Agent Swarm Benchmark (500 Processes x 64 Git Worktrees)
 
-When 100 parallel coding-agent processes query 32 linked `git worktree` checkouts simultaneously:
+When 250-to-500 parallel coding-agent processes query 64 linked `git worktree` checkouts simultaneously (including mid-flight branch mutations and active `--telemetry on` ledger writes):
 
-| Scenario | Wall Time (100 invocations) | Total CPU (`user + sys`) | Cache / Lock Behavior |
-| --- | --- | --- | --- |
-| **Cold first worktree -> 31 linked worktrees** | `~28 ms` per linked worktree | `< 0.03 s` per worktree | Reuses immutable `.pool.base`; parses only modified branch files |
-| **100 concurrent warm `zmap` processes across 32 worktrees** | **`115 ms` total** (`~1.15 ms` amortized) | **`0.14 s` total** (`0.08 s` user + `0.06 s` sys) | `0` pool rewrites (`new_records == 0`), `0` flock stalls, `0` corrupt reads |
+| Scenario | Wall Time | Outcome & Contention |
+| --- | --- | --- |
+| **Wave 1: 250 simultaneous cold processes across 64 linked worktrees** | **`200.2 ms` total** (`0.8 ms` amortized/process) | `0` failures, `27,600` cross-worktree pool hits, singleflight per-worktree build |
+| **Wave 2: 32 worktrees mutated + 250 simultaneous incremental/warm processes** | **`208.8 ms` total** (`0.8 ms` amortized/process) | `0` failures, `0` leaked `.tmp` files, `0` `--verify` errors, intact `pwrite` ledger |
 
 ---
 

@@ -148,9 +148,13 @@ pub fn maybe_record_query(
         return;
     }
     let lock_path = dir.join("stats.lock");
-    let Ok(_guard) = sys::acquire_exclusive_lock(&lock_path) else {
+    let Ok(guard) = sys::open_private_rw(&lock_path, false) else {
         return;
     };
+    // Non-blocking lock in hot query path so 500-agent swarms with `--telemetry on` NEVER stall on `stats.lock`!
+    if sys::try_lock_exclusive(&guard).is_err() {
+        return;
+    }
     let mut l = load_ledger_from_dir(&dir);
     if !l.telemetry_enabled {
         return;
@@ -167,5 +171,24 @@ pub fn maybe_record_query(
     l.est_tokens_emitted = l.est_tokens_emitted.saturating_add(emitted_toks);
     l.est_tokens_saved = l.est_tokens_saved.saturating_add(raw_toks.saturating_sub(emitted_toks));
     l.total_elapsed_us = l.total_elapsed_us.saturating_add(elapsed_us);
-    let _ = write_ledger_unlocked(&dir, &l, false);
+
+    // Zero-inode-churn in-place update on `stats.json` (single <= 384B `pwrite` + `set_len`, zero temp files!)
+    if let Ok(sf) = sys::open_private_rw(&stats_path, false) {
+        let mut s = String::with_capacity(384);
+        let _ = writeln!(
+            s,
+            "{{\n  \"telemetry_enabled\": {},\n  \"total_queries\": {},\n  \"warm_hits\": {},\n  \"cold_builds\": {},\n  \"worktree_pool_hits\": {},\n  \"est_tokens_emitted\": {},\n  \"est_tokens_saved\": {},\n  \"total_elapsed_us\": {}\n}}",
+            l.telemetry_enabled,
+            l.total_queries,
+            l.warm_hits,
+            l.cold_builds,
+            l.worktree_pool_hits,
+            l.est_tokens_emitted,
+            l.est_tokens_saved,
+            l.total_elapsed_us
+        );
+        if sys::write_all_at_file(&sf, s.as_bytes(), 0).is_ok() {
+            let _ = sf.set_len(s.len() as u64);
+        }
+    }
 }

@@ -18,7 +18,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/brand/bench-hero-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="assets/brand/bench-hero-light.svg">
-    <img alt="On a 50,000-file repository across 10 languages, zmap finds a symbol definition in 8.6 ms vs 325.6 ms for ast-grep (38x faster) and 1,236.2 ms for Universal Ctags (144x faster), builds a cold index in 150 ms using 21.8 MiB RAM (7.5x less memory than Ctags), and finishes 100 concurrent queries across 32 linked git worktrees in 115 ms." src="assets/brand/bench-hero-light.svg" width="760">
+    <img alt="On a 50,000-file repository across 10 languages, zmap finds a symbol definition in 5.6 ms vs 325.6 ms for ast-grep (58x faster) and 1,236.2 ms for Universal Ctags (220x faster), builds a cold index in 130 ms using 21.8-35 MiB RAM, and finishes 250-to-500 concurrent queries across 64 linked git worktrees in 200 ms per wave." src="assets/brand/bench-hero-light.svg" width="760">
   </picture>
 </p>
 
@@ -26,17 +26,17 @@
 
 Every coding session starts with the same tax: an agent dumps 3,000-line files into its prompt just to see what functions exist, or runs broad text searches that match comments, strings, and unrelated modules. Language servers solve this for editors, at the cost of a multi-gigabyte background daemon per workspace. Universal Ctags has no call graph, no PageRank ranking, and rebuilds from scratch across linked git worktrees.
 
-`zmap` (`1.3 MiB` dynamic / `1.4 MiB` static `musl` binary, zero daemon) extracts signatures, call edges, and PageRank importance across **Rust, TypeScript/TSX, JavaScript/JSX, Python, Go, C, C++, Java, Solidity, and SQL**, and memory-maps the result in `~/.cache/zmap/v1` so warm structural queries return in **under 10 ms** at **3.6 to 5.3 MiB RSS**.
+`zmap` (`1.1–1.4 MiB` static binary, zero daemon) extracts signatures, call edges, and PageRank importance across **Rust, TypeScript/TSX, JavaScript/JSX, Python, Go, C, C++, Java, Solidity, and SQL**, and memory-maps the result in `~/.cache/zmap/v1` so warm structural queries on 50,000-file monorepos return in **`5.6 ms`** (down to **`0.10–0.25 ms`** on medium repos) at **`1.8 to 4.9 MiB` RSS**.
 
 ## Install
 
-### Linux & macOS (including older Debian, RHEL 7+, and Alpine)
+### Linux & macOS (including Debian 9+, RHEL 7+, Alpine, x86_64, ARM64, i686, ARMv7, and RISC-V 64)
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenMap/main/scripts/install.sh | sh
 ```
 
-The Linux installer ships a zero-`glibc` static `musl` binary by default, so it runs identically on older Debian, Ubuntu LTS, CentOS/RHEL, Alpine, and rolling distributions without shared-library mismatches. Pass `-s -- --with-ctags-shim` to also link `ctags`, `etags`, and `readtags` drop-in shims (any existing binary is backed up first).
+The Linux installer ships zero-`glibc` static `musl` binaries across `x86_64`, `aarch64`, 32-bit `i686`, `armv7hf`, and `riscv64gc`, so it runs identically on Debian 9 Stretch (`glibc 2.24`) through Debian 13, Ubuntu LTS, CentOS/RHEL, Alpine, and rolling distributions without shared-library mismatches—including older pre-`AVX2` Xeon/VM CPUs via hardware `SSE2`. Pass `-s -- --with-ctags-shim` to also link `ctags`, `etags`, and `readtags` drop-in shims (any existing binary is backed up first).
 
 ### Windows (PowerShell, x64 & ARM64)
 
@@ -73,9 +73,9 @@ Measured with `hyperfine` and `/usr/bin/time -v` on a 50,000-file polyglot repos
 
 | Workload | `zmap` (`gnu` / `musl`) | `ast-grep` `0.43.0` | Universal Ctags `6.2.0` | Speedup / Savings |
 | --- | --- | --- | --- | --- |
-| **Warm symbol definition (`def`)** | **`8.6 ms`** (`5.3` / `3.6 MiB` RSS) | `325.6 ms` (`10.4 MiB`) | `1,236.2 ms` (`163.6 MiB` rebuild) | **`38x`** vs `ast-grep`, **`144x`** vs `ctags` |
-| **Cold 50,000-file index build** | **`160 ms` / `150 ms`** (`25.8` / `21.8 MiB` RSS) | n/a (no persistent index) | `1,236.2 ms` (`163.6 MiB` RSS) | **`8.2x` faster**, **`7.5x` less RAM** |
-| **100-agent swarm across 32 git worktrees** | **`115 ms` total** (`0.14 s` total CPU) | `~32.5 s` repeated scans | `~39.5 s` repeated `tags` builds | **Shared delta+base worktree pool** |
+| **Warm symbol definition (`def`, 50k files)** | **`5.6 ms`** (`4.8` / `3.6 MiB` RSS) | `325.6 ms` (`10.4 MiB`) | `1,236.2 ms` (`163.6 MiB` rebuild) | **`58x`** vs `ast-grep`, **`220x`** vs `ctags` |
+| **Cold 50,000-file index build (16t)** | **`130–160 ms`** (`21.8–35 MiB` RSS) | n/a (no persistent index) | `1,236.2 ms` (`163.6 MiB` RSS) | **`9.5x` faster**, **`7.5x` less RAM** |
+| **500-process swarm across 64 git worktrees** | **`200 ms` / wave** (`0` failures) | `~81.4 s` repeated scans | `~79.1 s` repeated `tags` builds | **Shared delta+base pool + `pwrite` ledger** |
 
 Full methodology, warm vs. cold breakdowns, and reproduction commands live in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
@@ -95,12 +95,12 @@ Full methodology, warm vs. cold breakdowns, and reproduction commands live in [`
   </picture>
 </p>
 
-1. **Zero-per-file-allocation SIMD scan:** Runtime-dispatched `AVX-512BW`, `AVX2`, `NEON`, or SWAR byte-class kernels skip comments, string literals, raw/dollar-quoted blocks, and binary blobs at memory bandwidth, extracting declarations, signatures, doc lines, and call references using stack-inline scope frames (`0` heap allocations per file).
+1. **Zero-per-file-allocation 5-tier SIMD scan:** Runtime-dispatched `AVX-512BW`, `AVX2`, `SSE2` (including older pre-`AVX2` Xeon/VM and 32-bit `i686` CPUs), `ARM64 NEON`, or carry-free 64-bit SWAR byte-class kernels skip comments, string literals, raw/dollar-quoted blocks, and binary blobs at memory bandwidth, extracting declarations, signatures, doc lines, and call references using stack-inline scope frames (`0` heap allocations per file).
 2. **PageRank over the symbol graph:** Cross-file definitions and references form a directed graph solved with power-iteration PageRank, surfacing architectural entry points first when fitting a repository map into `--budget` tokens.
-3. **Authenticated zero-copy mmap (`~/.cache/zmap/v1`):** Indexes live outside your repository (`0700` private permissions, zero `git status` pollution). Every 4 KiB page carries a keyed `SipHash-2-4` integrity tag; corrupt bytes automatically trigger a clean rebuild, and nanosecond directory stamps detect edits without re-reading unchanged files.
-4. **Two-level multi-worktree pool:** Across 32+ linked `git worktree` checkouts, `zmap` verifies reciprocal `.git` / `commondir` pointers and shares an immutable base blob pool plus a compact delta overlay so parallel agent swarms never duplicate cold scans or thrash flock locks.
+3. **Authenticated zero-copy mmap (`~/.cache/zmap/v1`):** Indexes live outside your repository (`0700` private permissions, zero `git status` pollution). Every 4 KiB page carries a keyed `SipHash-2-4` integrity tag, while parent-ID deduplicated `.dirs` leaf records (`ZMAPDIR11`) verify 50,000+ file workspaces in ~`4–5 ms` without path re-parsing.
+4. **Two-level 64-worktree / 500-agent swarm pool:** Across 64+ linked `git worktree` checkouts, `zmap` verifies reciprocal `.git` / `commondir` pointers, shares an immutable base blob pool plus a compact delta overlay, and updates telemetry via zero-inode-churn in-place `pwrite` so massive parallel agent swarms never duplicate cold scans or thrash locks.
 
-Deep-dive binary layouts and syscall fallback details for older Linux kernels (`< 5.6` and `< 4.11`) are documented in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+Deep-dive binary layouts and OS compatibility details across Linux (`x86_64`, `aarch64`, `i686`, `armv7`, `riscv64gc`, `ppc64le`, kernels `< 5.6` and `< 4.11`), macOS, Windows, FreeBSD, NetBSD, OpenBSD, DragonFlyBSD, Illumos/Solaris, and Android are documented in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 ## Safety, diagnostics, & uninstall
 

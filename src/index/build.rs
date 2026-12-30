@@ -1,9 +1,8 @@
-//! Parallel multi-core index builder with flat per-worker arenas (zero per-file heap fragmentation),
-//! cross-worktree `ZMAPWTP3` pool reuse, non-overlapping memory lifetimes, PageRank scoring, and
-//! streaming 4-KiB-paged `ZMAPIDX1` output.
+//! Parallel multi-core index builder with flat per-worker arenas, 1-hop parent-FD file reads,
+//! flat identity-hashed string interner, streamed `DiskRef` output (`0` `Vec<DiskRef>` RAM),
+//! 2-pass `O(N)` counting-scatter posting tables, PageRank scoring, and `ZMAPIDX1` output.
 
 use std::{
-    collections::HashMap,
     io,
     sync::atomic::{AtomicUsize, Ordering},
 };
@@ -21,7 +20,7 @@ use crate::{
             KEY_CONTENT_FP, KEY_GIT_OID, MappedWorktreePool, PoolKey, encode_batch_slice,
             save_merged_pool_streaming,
         },
-        resolve::{ModuleResolver, compute_pagerank_milli},
+        resolve::{ModuleResolver, U64U32Map, compute_pagerank_milli},
     },
     model::{
         ExtractedImport, ExtractedRef, ExtractedSym, ParsedUnit, RefKind, SYM_FLAG_EXPORTED,
@@ -38,7 +37,6 @@ const SLICE_FLAG_TORN: u8 = 2;
 const SLICE_FLAG_HAS_META: u8 = 8;
 const SLICE_FLAG_GIT_CLEAN: u8 = 16;
 
-/// Compact 40-byte per-file slice descriptor (down from 128 bytes — saves ~4.4 MiB on 50k files).
 #[derive(Clone, Copy, Default)]
 struct BatchSlice {
     worker_id: u16,
@@ -52,17 +50,18 @@ struct BatchSlice {
     ref_len: u32,
     imp_off: u32,
     imp_len: u32,
-    arena_off: u32,
-    arena_len: u32,
 }
 
-#[derive(Default)]
+const WORKER_MEMO_SLOTS: usize = 1024;
+const WORKER_MEMO_MASK: usize = WORKER_MEMO_SLOTS - 1;
+
 struct WorkerBatch {
     files: Vec<(u32, BatchSlice)>,
     syms: Vec<ExtractedSym>,
     refs: Vec<ExtractedRef>,
     imports: Vec<ExtractedImport>,
     arena: Vec<u8>,
+    memo: Vec<(u32, Span32)>,
     new_pool_items: Vec<(u32, PoolKey)>,
     meta_overrides: Vec<(u32, sys::FileMeta)>,
     binary_racy_tags: Vec<(u32, u32)>,
@@ -70,26 +69,60 @@ struct WorkerBatch {
     had_corrupt_pool_hit: bool,
 }
 
-#[inline]
-fn shift_span(sp: Span32, base: u32) -> Span32 {
-    if sp.len == 0 { Span32::default() } else { Span32::new(sp.off + base, sp.len) }
-}
-
 impl WorkerBatch {
     fn with_file_estimate(est_files: usize) -> Self {
         let f = est_files.min(512);
         Self {
             files: Vec::with_capacity(f),
-            syms: Vec::with_capacity(f * 4),
-            refs: Vec::with_capacity(f * 6),
+            syms: Vec::with_capacity(f * 3),
+            refs: Vec::with_capacity(f * 2),
             imports: Vec::with_capacity(f),
-            arena: Vec::with_capacity(f * 128),
+            arena: Vec::with_capacity(f * 32),
+            memo: vec![(0u32, Span32::default()); WORKER_MEMO_SLOTS],
             new_pool_items: Vec::new(),
             meta_overrides: Vec::new(),
             binary_racy_tags: Vec::new(),
             pool_hits: 0,
             had_corrupt_pool_hit: false,
         }
+    }
+
+    #[inline]
+    fn intern_span(&mut self, u_arena: &[u8], sp: Span32, dedup: bool) -> Span32 {
+        if sp.len == 0 {
+            return Span32::default();
+        }
+        let s = &u_arena[sp.off as usize..sp.off as usize + sp.len as usize];
+        if dedup && s.len() <= 64 {
+            let h64 = fnv1a_64(s);
+            let tag = ((h64 >> 32) as u32) ^ (h64 as u32) | 1;
+            let slot = (h64 as usize) & WORKER_MEMO_MASK;
+            let (m_tag, m_sp) = self.memo[slot];
+            if m_tag == tag
+                && (m_sp.len as usize) == s.len()
+                && &self.arena[m_sp.off as usize..m_sp.off as usize + s.len()] == s
+            {
+                return m_sp;
+            }
+            let Some(off) = u32::try_from(self.arena.len()).ok() else {
+                return Span32::default();
+            };
+            if self.arena.len().saturating_add(s.len()) > u32::MAX as usize {
+                return Span32::default();
+            }
+            self.arena.extend_from_slice(s);
+            let out = Span32::new(off, sp.len);
+            self.memo[slot] = (tag, out);
+            return out;
+        }
+        let Some(off) = u32::try_from(self.arena.len()).ok() else {
+            return Span32::default();
+        };
+        if self.arena.len().saturating_add(s.len()) > u32::MAX as usize {
+            return Span32::default();
+        }
+        self.arena.extend_from_slice(s);
+        Span32::new(off, sp.len)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -104,19 +137,21 @@ impl WorkerBatch {
         git_clean: bool,
         racy_tag: u32,
     ) {
-        let arena_off = self.arena.len() as u32;
-        let arena_len = u.arena.len() as u32;
-        self.arena.extend_from_slice(&u.arena);
-
+        let ua = &u.arena[..];
         let sym_off = self.syms.len() as u32;
         self.syms.reserve(u.syms.len());
         for s in &u.syms {
+            let name = self.intern_span(ua, s.name, true);
+            let scope = self.intern_span(ua, s.scope, true);
+            let sig = self.intern_span(ua, s.sig, true);
+            let doc = self.intern_span(ua, s.doc, false);
+            let route = self.intern_span(ua, s.route, true);
             self.syms.push(ExtractedSym {
-                name: shift_span(s.name, arena_off),
-                scope: shift_span(s.scope, arena_off),
-                sig: shift_span(s.sig, arena_off),
-                doc: shift_span(s.doc, arena_off),
-                route: shift_span(s.route, arena_off),
+                name,
+                scope,
+                sig,
+                doc,
+                route,
                 kind: s.kind,
                 flags: s.flags,
                 attr_start_line: s.attr_start_line,
@@ -127,9 +162,11 @@ impl WorkerBatch {
         let ref_off = self.refs.len() as u32;
         self.refs.reserve(u.refs.len());
         for r in &u.refs {
+            let name = self.intern_span(ua, r.name, true);
+            let qualifier = self.intern_span(ua, r.qualifier, true);
             self.refs.push(ExtractedRef {
-                name: shift_span(r.name, arena_off),
-                qualifier: shift_span(r.qualifier, arena_off),
+                name,
+                qualifier,
                 enclosing_sym: r.enclosing_sym,
                 line: r.line,
                 kind: r.kind,
@@ -139,10 +176,13 @@ impl WorkerBatch {
         let imp_off = self.imports.len() as u32;
         self.imports.reserve(u.imports.len());
         for im in &u.imports {
+            let module_spec = self.intern_span(ua, im.module_spec, true);
+            let imported_sym = self.intern_span(ua, im.imported_sym, true);
+            let local_alias = self.intern_span(ua, im.local_alias, true);
             self.imports.push(ExtractedImport {
-                module_spec: shift_span(im.module_spec, arena_off),
-                imported_sym: shift_span(im.imported_sym, arena_off),
-                local_alias: shift_span(im.local_alias, arena_off),
+                module_spec,
+                imported_sym,
+                local_alias,
                 line: im.line,
                 flags: im.flags,
             });
@@ -176,8 +216,6 @@ impl WorkerBatch {
                 ref_len: u.refs.len() as u32,
                 imp_off,
                 imp_len: u.imports.len() as u32,
-                arena_off,
-                arena_len,
             },
         ));
     }
@@ -193,14 +231,79 @@ impl WorkerBatch {
     }
 }
 
+/// Flat open-addressed string deduplication table reusing precomputed `fnv1a_64` hashes
+/// (eliminates 2M+ redundant `SipHash-1-3` hashes during arena interning!).
 struct ArenaInterner {
     buf: Vec<u8>,
-    short_map: HashMap<u64, Span32>,
+    slots: Vec<(u64, Span32)>,
+    mask: usize,
+    count: usize,
 }
 
 impl ArenaInterner {
     fn with_capacity(bytes_cap: usize, sym_cap: usize) -> Self {
-        Self { buf: Vec::with_capacity(bytes_cap), short_map: HashMap::with_capacity(sym_cap) }
+        let cap = (sym_cap.saturating_mul(2)).next_power_of_two().max(64);
+        Self {
+            buf: Vec::with_capacity(bytes_cap),
+            slots: vec![(0u64, Span32::default()); cap],
+            mask: cap - 1,
+            count: 0,
+        }
+    }
+
+    fn clear_table(&mut self) {
+        self.slots = Vec::new();
+        self.mask = 0;
+        self.count = 0;
+    }
+
+    #[inline]
+    fn maybe_grow(&mut self) {
+        if (self.count + 1) * 10 >= self.slots.len() * 7 {
+            let new_cap = (self.slots.len() * 2).max(64);
+            let new_mask = new_cap - 1;
+            let mut next = vec![(0u64, Span32::default()); new_cap];
+            for &(k, sp) in &self.slots {
+                if k != 0 {
+                    let mut idx = (k as usize) & new_mask;
+                    while next[idx].0 != 0 {
+                        idx = (idx + 1) & new_mask;
+                    }
+                    next[idx] = (k, sp);
+                }
+            }
+            self.slots = next;
+            self.mask = new_mask;
+        }
+    }
+
+    #[inline]
+    fn intern_with_hash(&mut self, s: &str, h: u64) -> Span32 {
+        let b = s.as_bytes();
+        if b.is_empty() {
+            return Span32::default();
+        }
+        let b = truncate_utf8_bytes(b, u16::MAX as usize);
+        if b.len() <= 64 && h != 0 {
+            self.maybe_grow();
+            let mut idx = (h as usize) & self.mask;
+            loop {
+                let (k, sp) = self.slots[idx];
+                if k == 0 {
+                    let new_sp = self.push_raw_preclipped(b);
+                    if new_sp.len > 0 {
+                        self.slots[idx] = (h, new_sp);
+                        self.count += 1;
+                    }
+                    return new_sp;
+                }
+                if k == h && &self.buf[sp.off as usize..sp.off as usize + sp.len as usize] == b {
+                    return sp;
+                }
+                idx = (idx + 1) & self.mask;
+            }
+        }
+        self.push_raw_preclipped(b)
     }
 
     #[inline]
@@ -211,22 +314,13 @@ impl ArenaInterner {
         }
         let b = truncate_utf8_bytes(b, u16::MAX as usize);
         if dedup && b.len() <= 64 {
-            let h = fnv1a_64(b);
-            if let Some(&sp) = self.short_map.get(&h)
-                && &self.buf[sp.off as usize..sp.off as usize + sp.len as usize] == b
-            {
-                return sp;
-            }
-            let sp = self.push_raw(b);
-            self.short_map.insert(h, sp);
-            return sp;
+            return self.intern_with_hash(s, fnv1a_64(b));
         }
-        self.push_raw(b)
+        self.push_raw_preclipped(b)
     }
 
     #[inline]
-    fn push_raw(&mut self, b: &[u8]) -> Span32 {
-        let clipped = truncate_utf8_bytes(b, u16::MAX as usize);
+    fn push_raw_preclipped(&mut self, clipped: &[u8]) -> Span32 {
         let Some(off) = u32::try_from(self.buf.len()).ok() else {
             return Span32::default();
         };
@@ -242,7 +336,7 @@ pub fn configured_worker_threads(num_files: usize) -> usize {
     if num_files < 24 {
         return 1;
     }
-    sys::worker_threads().min(8).min(num_files.div_ceil(8)).max(1)
+    sys::worker_threads().min(num_files.div_ceil(16)).max(1)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -253,45 +347,84 @@ pub struct BuildStats {
     pub refs_indexed: usize,
 }
 
+/// 2-pass `O(N)` counting-scatter open-addressed posting table builder!
+/// Eliminates `O(N log N)` random-access `sort_unstable_by` cache misses while preserving
+/// exact ascending `id` order inside every hash bucket.
 fn build_hash_postings(hashes: &[u64]) -> (Vec<HashPostingSlot>, Vec<u32>) {
     if hashes.is_empty() {
         return (Vec::new(), Vec::new());
     }
-    let mut postings: Vec<u32> =
-        (0..(hashes.len() as u32)).filter(|&id| hashes[id as usize] != 0).collect();
-    if postings.is_empty() {
+    let init_cap = (hashes.len() / 2).next_power_of_two().max(16);
+    let mut slots = vec![HashPostingSlot::default(); init_cap];
+    let mut mask = init_cap - 1;
+    let mut distinct = 0usize;
+    let mut valid_total = 0usize;
+
+    // Pass 1: count occurrences per distinct hash key (growing open-addressed `slots` if load > 50%)
+    for &h in hashes {
+        if h == 0 {
+            continue;
+        }
+        valid_total += 1;
+        if (distinct + 1) * 2 > slots.len() {
+            let new_cap = slots.len() * 2;
+            let new_mask = new_cap - 1;
+            let mut next = vec![HashPostingSlot::default(); new_cap];
+            for s in &slots {
+                if s.key_hash != 0 {
+                    let mut idx = (s.key_hash as usize) & new_mask;
+                    while next[idx].key_hash != 0 {
+                        idx = (idx + 1) & new_mask;
+                    }
+                    next[idx] = *s;
+                }
+            }
+            slots = next;
+            mask = new_mask;
+        }
+        let mut idx = (h as usize) & mask;
+        loop {
+            let kh = slots[idx].key_hash;
+            if kh == 0 {
+                slots[idx] = HashPostingSlot { key_hash: h, start: 0, count: 1 };
+                distinct += 1;
+                break;
+            }
+            if kh == h {
+                slots[idx].count += 1;
+                break;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    if valid_total == 0 {
         return (Vec::new(), Vec::new());
     }
-    postings.sort_unstable_by(|&a, &b| {
-        hashes[a as usize].cmp(&hashes[b as usize]).then_with(|| a.cmp(&b))
-    });
 
-    let mut distinct = 0usize;
-    let mut prev = 0u64;
-    for &id in &postings {
-        let h = hashes[id as usize];
-        if h != prev {
-            distinct += 1;
-            prev = h;
+    // Prefix-sum `start` offsets across slots and reset `count` as write cursor
+    let mut cursor = 0u32;
+    for s in &mut slots {
+        if s.key_hash != 0 {
+            s.start = cursor;
+            cursor += s.count;
+            s.count = 0;
         }
     }
-    let table_cap = (distinct * 2).next_power_of_two().max(16);
-    let mask = table_cap - 1;
-    let mut slots = vec![HashPostingSlot::default(); table_cap];
 
-    let mut i = 0usize;
-    while i < postings.len() {
-        let h = hashes[postings[i] as usize];
-        let start = i as u32;
-        while i < postings.len() && hashes[postings[i] as usize] == h {
-            i += 1;
+    // Pass 2: scatter `id`s (`0..hashes.len()`) directly into `postings` in ascending `id` order!
+    let mut postings = vec![0u32; valid_total];
+    for (id, &h) in hashes.iter().enumerate() {
+        if h == 0 {
+            continue;
         }
-        let cnt = (i as u32) - start;
-        let mut slot_idx = (h as usize) & mask;
-        while slots[slot_idx].key_hash != 0 {
-            slot_idx = (slot_idx + 1) & mask;
+        let mut idx = (h as usize) & mask;
+        while slots[idx].key_hash != h {
+            idx = (idx + 1) & mask;
         }
-        slots[slot_idx] = HashPostingSlot { key_hash: h, start, count: cnt };
+        let dst = (slots[idx].start + slots[idx].count) as usize;
+        postings[dst] = id as u32;
+        slots[idx].count += 1;
     }
 
     (slots, postings)
@@ -307,7 +440,6 @@ pub fn build_workspace_index(
     file_id_tag: u64,
 ) -> io::Result<BuildStats> {
     sys::enable_eager_munmap();
-    // Sample high-res build start timestamp BEFORE walking so racy same-tick edits are caught
     let build_start = sys::unix_now_ns();
     let build_start_sec = build_start.0;
     let walked = walk_workspace_tree(ws)?;
@@ -317,8 +449,6 @@ pub fn build_workspace_index(
     let git_exclude_metas = walked.git_exclude_metas;
 
     let num_files = files.len();
-    // Stream `.git/index` directly against sorted `files` into a compact 21-byte/file buffer
-    // (100% exact path match + zero multi-megabyte `HashMap` allocation!).
     let clean_git_oids: Option<(Vec<[u8; 20]>, Vec<u8>)> = ws
         .git_dir
         .as_deref()
@@ -348,51 +478,66 @@ pub fn build_workspace_index(
             let mut scratch = ScannerScratch::default();
             let mut unit = ParsedUnit::default();
             let mut read_buf = Vec::with_capacity(64 * 1024);
+            let mut dir_cache = sys::ParentDirFdCache::new();
+            let min_wall_sec = build_start_sec.min(sys::unix_now_secs() as i64);
 
             loop {
-                let base = next_ref.fetch_add(16, Ordering::Relaxed);
+                let base = next_ref.fetch_add(32, Ordering::Relaxed);
                 if base >= files_ref.len() {
                     break;
                 }
-                let end = (base + 16).min(files_ref.len());
+                let end = (base + 32).min(files_ref.len());
                 for (fid, df) in files_ref.iter().enumerate().take(end).skip(base) {
                     unit.clear();
 
-                    // Fast path 1: Git `.git/index` stat-clean blob OID hit in `ZMAPWTP6` (ZERO file read!)
-                    // Includes `df.meta.size as u32` in `PoolKey` so Git LFS pointer <-> smudged transitions
-                    // with identical Git OIDs never collide or poison sibling worktrees!
                     let mut clean_oid: Option<[u8; 20]> = None;
                     let mut racy_candidate_oid: Option<[u8; 20]> = None;
                     let mut corrupt_pool_hit = false;
                     if let Some((oids, present)) = git_oids_ref {
                         match present[fid] {
-                            crate::git::GIT_OID_CLEAN => {
+                            crate::git::GIT_OID_CLEAN | crate::git::GIT_OID_CLEAN_SHA256 => {
                                 let oid = oids[fid];
                                 clean_oid = Some(oid);
-                                let git_pk = PoolKey::new(
-                                    KEY_GIT_OID,
-                                    df.lang,
-                                    &df.rel_slash,
-                                    df.meta.size as u32,
-                                    oid,
-                                );
-                                if let Some(pool) = pool_ref {
-                                    if pool.get_unit(&git_pk, df.lang, &df.rel_slash, &mut unit) {
-                                        batch.pool_hits += 1;
-                                        batch.append_unit(
-                                            fid as u32,
-                                            wid as u16,
-                                            &unit,
-                                            None,
-                                            None,
-                                            false,
-                                            true,
-                                            super::git_oid_racy_tag(&oid),
-                                        );
-                                        continue;
-                                    } else if pool.contains(&git_pk) {
-                                        corrupt_pool_hit = true;
-                                        batch.had_corrupt_pool_hit = true;
+                                let is_sha256 =
+                                    present[fid] == crate::git::GIT_OID_CLEAN_SHA256;
+                                let safe_for_zero_read = !is_sha256
+                                    || df.meta.mtime_sec < build_start_sec.saturating_sub(2);
+                                if safe_for_zero_read {
+                                    let git_pk = PoolKey::new(
+                                        KEY_GIT_OID,
+                                        df.lang,
+                                        &df.rel_slash,
+                                        df.meta.size as u32,
+                                        oid,
+                                    );
+                                    if let Some(pool) = pool_ref {
+                                        if pool.get_unit(
+                                            &git_pk,
+                                            df.lang,
+                                            &df.rel_slash,
+                                            &mut unit,
+                                        ) {
+                                            batch.pool_hits += 1;
+                                            let rtag = if is_sha256 {
+                                                crate::git::RACY_TAG_STAT_ONLY
+                                            } else {
+                                                super::git_oid_racy_tag(&oid)
+                                            };
+                                            batch.append_unit(
+                                                fid as u32,
+                                                wid as u16,
+                                                &unit,
+                                                None,
+                                                None,
+                                                false,
+                                                true,
+                                                rtag,
+                                            );
+                                            continue;
+                                        } else if pool.contains(&git_pk) {
+                                            corrupt_pool_hit = true;
+                                            batch.had_corrupt_pool_hit = true;
+                                        }
                                     }
                                 }
                             }
@@ -403,16 +548,16 @@ pub fn build_workspace_index(
                         }
                     }
 
-                    // Read file safely via `openat2`/`O_NOFOLLOW` + `pread` with pre/post `fstat`
-                    let (pre_meta, post_meta) = match root_ref.read_rel_bounded_with_meta(
+                    // 1-hop parent-FD-cached `openat` + zero-memset single-`fstat` read!
+                    let (pre_meta, post_meta) = match dir_cache.read_rel_with_hint(
+                        root_ref,
                         &df.rel_slash,
+                        Some(&df.meta),
                         sys::MAX_SOURCE_FILE_BYTES,
                         &mut read_buf,
                     ) {
                         Ok(pair) => pair,
                         Err(e) => {
-                            // Transient FD/IO failures (`EMFILE`/`ENFILE`/`EIO`) must mark `torn`
-                            // (`mtime_sec = -1`) so they are retried instead of cached as 0 symbols!
                             if !matches!(
                                 e.kind(),
                                 io::ErrorKind::PermissionDenied
@@ -447,8 +592,6 @@ pub fn build_workspace_index(
                     } else if let Some(roid) = racy_candidate_oid
                         && crate::auth::git_blob_sha1(&read_buf) == roid
                     {
-                        // Exact Git racy-index resolution (`ce_modified_check_fs`): file matches
-                        // `.git/index` SHA-1 byte-for-byte even inside the same coarse kernel jiffy!
                         clean_oid = Some(roid);
                         let git_pk = PoolKey::new(
                             KEY_GIT_OID,
@@ -479,11 +622,7 @@ pub fn build_workspace_index(
                     }
                     let meta_override = (!unchanged_since_walk && !torn).then_some(post_meta);
                     let is_git_clean = clean_oid.is_some();
-                    // Only run `content_racy_tag` when `eff_meta.mtime_sec` could fall inside
-                    // `is_racy_stamp` (`>= min(build_start_sec, now_sec) - 2`): historical files
-                    // with `mtime_nsec == 0` (tarballs/Docker/Nix/FAT) skip hashing completely!
                     let eff_meta = meta_override.unwrap_or(df.meta);
-                    let min_wall_sec = build_start_sec.min(sys::unix_now_secs() as i64);
                     let buf_racy_tag = if torn {
                         crate::git::RACY_TAG_UNVERIFIED
                     } else if eff_meta.mtime_sec >= min_wall_sec.saturating_sub(2) {
@@ -544,7 +683,6 @@ pub fn build_workspace_index(
                         continue;
                     }
 
-                    // Fast path 2: Content fingerprint hit in `ZMAPWTP6` (handles dirty/untracked identical files)
                     let src_len_u32 = read_buf.len() as u32;
                     let fp_key = if clean_oid.is_none() && !torn && pool_ref.is_some() {
                         Some(PoolKey::new(
@@ -577,7 +715,6 @@ pub fn build_workspace_index(
                         }
                     }
 
-                    // Full SIMD lex + structural parse (binary check already passed above!)
                     scan_source_prechecked(
                         &read_buf,
                         df.lang,
@@ -616,11 +753,15 @@ pub fn build_workspace_index(
                     );
                 }
             }
+            batch.memo = Vec::new();
             #[cfg(not(target_env = "musl"))]
-            if num_files >= 4096 {
+            if num_files >= 2048 {
+                batch.files.shrink_to_fit();
                 batch.syms.shrink_to_fit();
                 batch.refs.shrink_to_fit();
+                batch.imports.shrink_to_fit();
                 batch.arena.shrink_to_fit();
+                batch.new_pool_items.shrink_to_fit();
             }
             batch
         };
@@ -629,7 +770,7 @@ pub fn build_workspace_index(
         let mut handles = Vec::with_capacity(helpers);
         for wid in 1..=helpers {
             if let Ok(h) = std::thread::Builder::new()
-                .stack_size(512 * 1024)
+                .stack_size(384 * 1024)
                 .spawn_scoped(scope, move || run_worker(wid))
             {
                 handles.push(h);
@@ -653,14 +794,15 @@ pub fn build_workspace_index(
         batches
     });
 
-    // Free `clean_git_oids`, `root_h`, and `existing_pool` mmap before merging/building!
     let has_git_index = clean_git_oids.is_some();
     drop(clean_git_oids);
     drop(root_h);
+    if let Some(ep) = &existing_pool {
+        ep.advise_dontneed();
+    }
     drop(existing_pool);
+    sys::release_unused_heap();
 
-    // Stream any newly parsed slices into `ZMAPWTP6` (`delta` or compacted `base`) under
-    // `wtpool.lock` BEFORE allocating `ModuleResolver`, `ArenaInterner`, `disk_syms`, or `disk_refs`!
     let total_new_pool: usize = worker_batches.iter().map(|b| b.new_pool_items.len()).sum();
     let replace_corrupt_pool =
         bypass_pool_read || worker_batches.iter().any(|b| b.had_corrupt_pool_hit);
@@ -673,30 +815,31 @@ pub fn build_workspace_index(
             pool_path,
             auth_key,
             replace_corrupt_pool,
+            total_new_pool,
             |emit| {
-                for wb in &worker_batches {
-                    for &(slice_idx, pk) in &wb.new_pool_items {
+                for wb in &mut worker_batches {
+                    let items = std::mem::take(&mut wb.new_pool_items);
+                    for (slice_idx, pk) in items {
                         let (_, sl) = wb.files[slice_idx as usize];
-                        emit(pk, &mut |enc_buf| {
+                        emit(pk, &mut |enc_buf, local_arena| {
                             encode_batch_slice(
                                 sl.line_count,
                                 &wb.syms[sl.sym_off as usize..(sl.sym_off + sl.sym_len) as usize],
                                 &wb.refs[sl.ref_off as usize..(sl.ref_off + sl.ref_len) as usize],
                                 &wb.imports
                                     [sl.imp_off as usize..(sl.imp_off + sl.imp_len) as usize],
-                                sl.arena_off,
-                                &wb.arena
-                                    [sl.arena_off as usize..(sl.arena_off + sl.arena_len) as usize],
+                                &wb.arena,
                                 enc_buf,
+                                local_arena,
                             );
                         });
                     }
                 }
             },
         );
+        sys::release_unused_heap();
     }
 
-    // Map each `file_id` to `(worker_id, imp_off, imp_len)` for module import resolution
     let mut file_imps = vec![(0u16, 0u32, 0u32); num_files];
     let mut total_syms = 0usize;
     let mut total_refs = 0usize;
@@ -712,11 +855,12 @@ pub fn build_workspace_index(
         }
     }
 
-    // Resolve cross-file module imports, then immediately free `resolver` and `file_imps`
+    // Resolve cross-file module imports with zero per-import heap allocations, then free `resolver`
     let resolver = ModuleResolver::new(&files);
     let mut dep_edges: Vec<DiskDepEdge> = Vec::with_capacity(num_files * 2);
     let mut local_targets: Vec<u32> = Vec::with_capacity(32);
     let mut file_imp_ranges: Vec<(u32, u16)> = vec![(0, 0); num_files];
+    let mut comb_buf = [0u8; 1540];
 
     for (fid, df) in files.iter().enumerate() {
         local_targets.clear();
@@ -737,16 +881,23 @@ pub fn build_workspace_index(
                 if imp.imported_sym.len > 0 && (imp.imported_sym.len as usize) <= 512 {
                     let isym = wb.str_at(imp.imported_sym);
                     let sep = if df.lang == crate::model::Lang::Rust { "::" } else { "." };
-                    let comb = if spec.is_empty() || spec.ends_with('.') || spec.ends_with("::") {
-                        format!("{spec}{isym}")
+                    let mid = if spec.is_empty() || spec.ends_with('.') || spec.ends_with("::") {
+                        ""
                     } else {
-                        format!("{spec}{sep}{isym}")
+                        sep
                     };
-                    if comb.len() <= 1024
-                        && let Some(tf) = resolver.resolve(&df.rel_slash, df.lang, &comb)
-                        && tf != fid as u32
-                    {
-                        local_targets.push(tf);
+                    let tlen = spec.len() + mid.len() + isym.len();
+                    if tlen <= 1024 {
+                        comb_buf[..spec.len()].copy_from_slice(spec.as_bytes());
+                        comb_buf[spec.len()..spec.len() + mid.len()]
+                            .copy_from_slice(mid.as_bytes());
+                        comb_buf[spec.len() + mid.len()..tlen].copy_from_slice(isym.as_bytes());
+                        if let Ok(comb) = std::str::from_utf8(&comb_buf[..tlen])
+                            && let Some(tf) = resolver.resolve(&df.rel_slash, df.lang, comb)
+                            && tf != fid as u32
+                        {
+                            local_targets.push(tf);
+                        }
                     }
                 }
             }
@@ -767,9 +918,6 @@ pub fn build_workspace_index(
         wb.imports = Vec::new();
     }
 
-    // Pre-pack all file paths contiguously at the very start of `arena`; grow `interner.buf` and
-    // `disk_syms`/`disk_refs` incrementally as each `WorkerBatch` is drained and freed so worker
-    // heaps and final tables never double-buffer at 100% simultaneously!
     let n_wb = worker_batches.len().max(1);
     let path_bytes_total: usize = files.iter().map(|f| f.rel_slash.len()).sum();
     let init_intern_bytes =
@@ -807,30 +955,28 @@ pub fn build_workspace_index(
     drop(file_imp_ranges);
     drop(files);
 
+    // Pass A: Drain `wb.syms` first (releasing each worker's `syms` Vec immediately) so
+    // `unique_sym_by_hash` is ready BEFORE we stream `DiskRef`s directly to disk!
     let mut disk_syms: Vec<DiskSym> = Vec::with_capacity(total_syms / n_wb);
-    let mut disk_refs: Vec<DiskRef> = Vec::with_capacity(total_refs / n_wb);
     let mut sym_name_hashes: Vec<u64> = Vec::with_capacity(total_syms / n_wb);
-    let mut ref_name_hashes: Vec<u64> = Vec::with_capacity(total_refs / n_wb);
-
-    // Drain `worker_batches` one worker at a time (`into_iter()`) so each worker's arena is freed
-    // as `interner` and `disk_syms`/`disk_refs` grow (eliminating double-buffering)!
-    for wb in worker_batches {
-        disk_syms.reserve(wb.syms.len());
-        sym_name_hashes.reserve(wb.syms.len());
-        disk_refs.reserve(wb.refs.len());
-        ref_name_hashes.reserve(wb.refs.len());
-        for &(bfid, btag) in &wb.binary_racy_tags {
-            file_racy_tags[bfid as usize] = btag;
-        }
-        let mut meta_cursor = 0usize;
-        for (slice_idx, &(fid, sl)) in wb.files.iter().enumerate() {
-            file_racy_tags[fid as usize] = sl.racy_tag;
+    for wb in &mut worker_batches {
+        let syms_vec = std::mem::take(&mut wb.syms);
+        let wb_arena = &wb.arena[..];
+        let str_in = |sp: Span32| -> &str {
+            if sp.len == 0 {
+                ""
+            } else {
+                std::str::from_utf8(&wb_arena[sp.off as usize..sp.off as usize + sp.len as usize])
+                    .unwrap_or("")
+            }
+        };
+        disk_syms.reserve(syms_vec.len());
+        sym_name_hashes.reserve(syms_vec.len());
+        for &mut (fid, ref mut sl) in &mut wb.files {
             let sym_start = disk_syms.len() as u32;
-            let ref_start = disk_refs.len() as u32;
-
-            let syms = &wb.syms[sl.sym_off as usize..(sl.sym_off + sl.sym_len) as usize];
+            let syms = &syms_vec[sl.sym_off as usize..(sl.sym_off + sl.sym_len) as usize];
             for s in syms {
-                let s_name_str = wb.str_at(s.name);
+                let s_name_str = str_in(s.name);
                 let nh = non_zero_hash(fnv1a_64(s_name_str.as_bytes()));
                 let base_rank_i32 = (s.kind.canonical_rank() as i32) * 10
                     + if (s.flags & SYM_FLAG_EXPORTED) != 0 { 25 } else { 0 }
@@ -840,11 +986,11 @@ pub fn build_workspace_index(
                 let base_rank = base_rank_i32.clamp(1, 30_000) as u16;
 
                 disk_syms.push(DiskSym {
-                    name: interner.intern(s_name_str, true),
-                    scope: interner.intern(wb.str_at(s.scope), true),
-                    sig: interner.intern(wb.str_at(s.sig), true),
-                    doc: interner.intern(wb.str_at(s.doc), false),
-                    route: interner.intern(wb.str_at(s.route), true),
+                    name: interner.intern_with_hash(s_name_str, nh),
+                    scope: interner.intern(str_in(s.scope), true),
+                    sig: interner.intern(str_in(s.sig), true),
+                    doc: interner.intern(str_in(s.doc), false),
+                    route: interner.intern(str_in(s.route), true),
                     file_id: fid,
                     attr_start_line: s.attr_start_line,
                     decl_line: s.decl_line,
@@ -856,178 +1002,209 @@ pub fn build_workspace_index(
                 });
                 sym_name_hashes.push(nh);
             }
-
-            let refs = &wb.refs[sl.ref_off as usize..(sl.ref_off + sl.ref_len) as usize];
-            for r in refs {
-                let r_name_str = wb.str_at(r.name);
-                let rh = non_zero_hash(fnv1a_64(r_name_str.as_bytes()));
-                let global_enclosing = if r.enclosing_sym == u32::MAX {
-                    u32::MAX
-                } else {
-                    sym_start + r.enclosing_sym
-                };
-                disk_refs.push(DiskRef::new(
-                    interner.intern(r_name_str, true),
-                    interner.intern(wb.str_at(r.qualifier), true),
-                    fid,
-                    global_enclosing,
-                    r.line,
-                    r.kind as u8,
-                    r.flags,
-                ));
-                ref_name_hashes.push(rh);
-            }
-
-            let df = &mut disk_files[fid as usize];
-            if (sl.flags & SLICE_FLAG_TORN) != 0 {
-                // Force immediate freshness miss on next query if the file was mutated mid-`pread`
-                df.mtime_sec = -1;
-            } else if (sl.flags & SLICE_FLAG_HAS_META) != 0 {
-                while meta_cursor < wb.meta_overrides.len()
-                    && (wb.meta_overrides[meta_cursor].0 as usize) < slice_idx
-                {
-                    meta_cursor += 1;
-                }
-                if meta_cursor < wb.meta_overrides.len()
-                    && wb.meta_overrides[meta_cursor].0 as usize == slice_idx
-                {
-                    let mo = wb.meta_overrides[meta_cursor].1;
-                    df.mtime_sec = mo.mtime_sec;
-                    df.mtime_nsec = mo.mtime_nsec;
-                    df.size = mo.size as u32;
-                    df.ino_lo = mo.ino as u32;
-                    file_ctime_hashes[fid as usize] = mo.ctime_hash();
-                }
-            }
-            df.sym_start = sym_start;
-            df.sym_count = (disk_syms.len() as u32) - sym_start;
-            df.ref_start = ref_start;
-            df.ref_count = (disk_refs.len() as u32) - ref_start;
-            if (sl.flags & SLICE_FLAG_TEST) != 0 {
-                df.flags |= FILE_FLAG_TEST;
-            }
-            if (sl.flags & SLICE_FLAG_GIT_CLEAN) != 0 {
-                df.flags &= !FILE_FLAG_DIRTY;
-            }
-            if (sl.flags & SLICE_FLAG_HAS_META) != 0 {
-                df.flags |= FILE_FLAG_DIRTY;
-            }
-            df.line_count = sl.line_count;
+            let sym_cnt = (disk_syms.len() as u32) - sym_start;
+            disk_files[fid as usize].sym_start = sym_start;
+            disk_files[fid as usize].sym_count = sym_cnt;
+            // Store global `sym_start` in `sl.sym_off` for `r.enclosing_sym` relocation in Pass B
+            sl.sym_off = sym_start;
         }
-        drop(wb);
+        drop(syms_vec);
     }
-    // Free interner hash table and release worker heaps back to OS before PageRank / hash tables
-    interner.short_map = HashMap::new();
-    sys::release_unused_heap();
 
-    // Count incoming caller fan-in + add unambiguous cross-file symbol edges for PageRank
-    // (built AFTER freeing `worker_batches` + `interner.short_map` so peak RAM never stacks!)
-    let mut pr_edges = dep_edges.clone();
-    let mut sym_in_calls = vec![0u16; disk_syms.len()];
-    if !disk_refs.is_empty() {
-        let mut unique_sym_by_hash: HashMap<u64, u32> =
-            HashMap::with_capacity(disk_syms.len().min(131_072));
+    let mut unique_sym_by_hash = if total_refs > 0 && !disk_syms.is_empty() {
+        let mut map = U64U32Map::with_capacity(disk_syms.len().min(131_072));
         for (sid, s) in disk_syms.iter().enumerate() {
             if (s.flags & (SYM_FLAG_TEST | SYM_FLAG_PROTOTYPE)) == 0 {
-                let nh = sym_name_hashes[sid];
-                unique_sym_by_hash
-                    .entry(nh)
-                    .and_modify(|prev| *prev = u32::MAX)
-                    .or_insert(sid as u32);
+                map.insert_unique_or_mark(sym_name_hashes[sid], sid as u32, u32::MAX);
             }
         }
-        for (rid, r) in disk_refs.iter().enumerate() {
-            let rh = ref_name_hashes[rid];
-            if let Some(&tsid) = unique_sym_by_hash.get(&rh)
-                && tsid != u32::MAX
-            {
-                sym_in_calls[tsid as usize] = sym_in_calls[tsid as usize].saturating_add(1);
-                let tfid = disk_syms[tsid as usize].file_id;
-                if tfid != r.file_id && r.ref_kind() != RefKind::ReExport {
-                    pr_edges.push(DiskDepEdge { from_file: r.file_id, to_file: tfid });
+        Some(map)
+    } else {
+        None
+    };
+
+    let (tmp_file, tmp_path) = sys::create_private_temp_file(&cp.cache_dir, &cp.index_stem)?;
+    let mut staged_dirs_tmp: Option<std::path::PathBuf> = None;
+
+    let mut stats_out = BuildStats::default();
+    let write_res = (|| -> io::Result<()> {
+        let mut pw = PagedIndexWriter::new(tmp_file, *auth_key, file_id_tag)?;
+
+        // Pass B: Stream `DiskRef`s DIRECTLY into `PagedIndexWriter` (`sec_refs`) in 6-KiB chunks
+        // as each `WorkerBatch` is consumed and dropped — eliminating the entire 19+ MiB `Vec<DiskRef>`!
+        let refs_byte_off = pw.align_to(8)?;
+        let mut streamed_refs: u64 = 0;
+        let mut ref_chunk: Vec<DiskRef> = Vec::with_capacity(256);
+        let mut ref_name_hashes: Vec<u64> = Vec::with_capacity(total_refs / n_wb);
+        let mut pr_edges = dep_edges.clone();
+        let mut sym_in_calls = vec![0u16; disk_syms.len()];
+
+        let flush_ref_chunk =
+            |pw: &mut PagedIndexWriter, chunk: &mut Vec<DiskRef>| -> io::Result<()> {
+                if !chunk.is_empty() {
+                    let raw = unsafe {
+                        std::slice::from_raw_parts(
+                            chunk.as_ptr() as *const u8,
+                            chunk.len() * std::mem::size_of::<DiskRef>(),
+                        )
+                    };
+                    pw.write_bytes(raw)?;
+                    chunk.clear();
+                }
+                Ok(())
+            };
+
+        for wb in worker_batches {
+            ref_name_hashes.reserve(wb.refs.len());
+            for &(bfid, btag) in &wb.binary_racy_tags {
+                file_racy_tags[bfid as usize] = btag;
+            }
+            let mut meta_cursor = 0usize;
+            for (slice_idx, &(fid, sl)) in wb.files.iter().enumerate() {
+                file_racy_tags[fid as usize] = sl.racy_tag;
+                let sym_start = sl.sym_off;
+                let ref_start = streamed_refs as u32;
+
+                let refs = &wb.refs[sl.ref_off as usize..(sl.ref_off + sl.ref_len) as usize];
+                for r in refs {
+                    let r_name_str = wb.str_at(r.name);
+                    let rh = non_zero_hash(fnv1a_64(r_name_str.as_bytes()));
+                    if let Some(ref sym_map) = unique_sym_by_hash
+                        && let Some(tsid) = sym_map.get(rh)
+                        && tsid != u32::MAX
+                    {
+                        sym_in_calls[tsid as usize] = sym_in_calls[tsid as usize].saturating_add(1);
+                        let tfid = disk_syms[tsid as usize].file_id;
+                        if tfid != fid && r.kind != RefKind::ReExport {
+                            pr_edges.push(DiskDepEdge { from_file: fid, to_file: tfid });
+                        }
+                    }
+                    let global_enclosing = if r.enclosing_sym == u32::MAX {
+                        u32::MAX
+                    } else {
+                        sym_start + r.enclosing_sym
+                    };
+                    ref_chunk.push(DiskRef::new(
+                        interner.intern_with_hash(r_name_str, rh),
+                        interner.intern(wb.str_at(r.qualifier), true),
+                        fid,
+                        global_enclosing,
+                        r.line,
+                        r.kind as u8,
+                        r.flags,
+                    ));
+                    ref_name_hashes.push(rh);
+                    streamed_refs += 1;
+                    if ref_chunk.len() == 256 {
+                        flush_ref_chunk(&mut pw, &mut ref_chunk)?;
+                    }
+                }
+
+                let df = &mut disk_files[fid as usize];
+                if (sl.flags & SLICE_FLAG_TORN) != 0 {
+                    df.mtime_sec = -1;
+                } else if (sl.flags & SLICE_FLAG_HAS_META) != 0 {
+                    while meta_cursor < wb.meta_overrides.len()
+                        && (wb.meta_overrides[meta_cursor].0 as usize) < slice_idx
+                    {
+                        meta_cursor += 1;
+                    }
+                    if meta_cursor < wb.meta_overrides.len()
+                        && wb.meta_overrides[meta_cursor].0 as usize == slice_idx
+                    {
+                        let mo = wb.meta_overrides[meta_cursor].1;
+                        df.mtime_sec = mo.mtime_sec;
+                        df.mtime_nsec = mo.mtime_nsec;
+                        df.size = mo.size as u32;
+                        df.ino_lo = mo.ino as u32;
+                        file_ctime_hashes[fid as usize] = mo.ctime_hash();
+                    }
+                }
+                df.ref_start = ref_start;
+                df.ref_count = (streamed_refs as u32) - ref_start;
+                if (sl.flags & SLICE_FLAG_TEST) != 0 {
+                    df.flags |= FILE_FLAG_TEST;
+                }
+                if (sl.flags & SLICE_FLAG_GIT_CLEAN) != 0 {
+                    df.flags &= !FILE_FLAG_DIRTY;
+                }
+                if (sl.flags & SLICE_FLAG_HAS_META) != 0 {
+                    df.flags |= FILE_FLAG_DIRTY;
+                }
+                df.line_count = sl.line_count;
+            }
+            drop(wb);
+        }
+        flush_ref_chunk(&mut pw, &mut ref_chunk)?;
+        drop(ref_chunk);
+        drop(unique_sym_by_hash.take());
+        interner.clear_table();
+        sys::release_unused_heap();
+
+        let sec_refs = SectionLoc { byte_off: refs_byte_off, count: streamed_refs };
+
+        pr_edges.sort_unstable_by(|a, b| {
+            a.from_file.cmp(&b.from_file).then_with(|| a.to_file.cmp(&b.to_file))
+        });
+        pr_edges.dedup_by(|a, b| a.from_file == b.from_file && a.to_file == b.to_file);
+
+        let pr_milli = compute_pagerank_milli(num_files, &pr_edges);
+        drop(pr_edges);
+        for (fid, &pr) in pr_milli.iter().enumerate() {
+            disk_files[fid].pagerank_milli = pr;
+        }
+        drop(pr_milli);
+
+        for (sid, s) in disk_syms.iter_mut().enumerate() {
+            let fanin_bonus = (sym_in_calls[sid] as u16).min(500) * 2;
+            let file_pr_bonus =
+                (disk_files[s.file_id as usize].pagerank_milli / 250).min(400) as u16;
+            s.rank_score = s.rank_score.saturating_add(fanin_bonus).saturating_add(file_pr_bonus);
+        }
+        drop(sym_in_calls);
+
+        stats_out = BuildStats {
+            files_indexed: disk_files.len(),
+            pool_hits: total_pool_hits,
+            syms_indexed: disk_syms.len(),
+            refs_indexed: streamed_refs as usize,
+        };
+
+        // Write & drop `disk_syms` (10+ MiB on 50k files) BEFORE staging `.dirs` and hash tables!
+        let sec_syms = pw.write_pod_slice(&disk_syms)?;
+        drop(disk_syms);
+        sys::release_unused_heap();
+
+        let build_finish = sys::unix_now_ns();
+        if build_finish.0 < build_start.0 {
+            let lo_f = build_finish.0.saturating_sub(2);
+            for (fid, tag) in file_racy_tags.iter_mut().enumerate() {
+                if *tag == crate::git::RACY_TAG_STAT_ONLY && disk_files[fid].mtime_sec >= lo_f {
+                    *tag = crate::git::RACY_TAG_UNVERIFIED;
                 }
             }
         }
-    }
+        staged_dirs_tmp = super::stage_watched_dirs_snapshot(
+            &visited_dirs,
+            &aux_files,
+            &git_exclude_metas,
+            build_start,
+            build_finish,
+            &disk_files,
+            &file_ctime_hashes,
+            &file_racy_tags,
+            &interner.buf,
+            &cp.dirs_path,
+            auth_key,
+            file_id_tag,
+        );
+        drop(visited_dirs);
+        drop(aux_files);
+        drop(file_ctime_hashes);
+        drop(file_racy_tags);
 
-    pr_edges.sort_unstable_by(|a, b| {
-        a.from_file.cmp(&b.from_file).then_with(|| a.to_file.cmp(&b.to_file))
-    });
-    pr_edges.dedup_by(|a, b| a.from_file == b.from_file && a.to_file == b.to_file);
-
-    let pr_milli = compute_pagerank_milli(num_files, &pr_edges);
-    drop(pr_edges);
-    for (fid, &pr) in pr_milli.iter().enumerate() {
-        disk_files[fid].pagerank_milli = pr;
-    }
-    drop(pr_milli);
-
-    for (sid, s) in disk_syms.iter_mut().enumerate() {
-        let fanin_bonus = (sym_in_calls[sid] as u16).min(500) * 2;
-        let file_pr_bonus = (disk_files[s.file_id as usize].pagerank_milli / 250).min(400) as u16;
-        s.rank_score = s.rank_score.saturating_add(fanin_bonus).saturating_add(file_pr_bonus);
-    }
-    drop(sym_in_calls);
-
-    let stats = BuildStats {
-        files_indexed: disk_files.len(),
-        pool_hits: total_pool_hits,
-        syms_indexed: disk_syms.len(),
-        refs_indexed: disk_refs.len(),
-    };
-
-    // Stage `.dirs` freshness snapshot (`ZMAPDIR8`) to a temp file BEFORE freeing `disk_files` &
-    // `interner.buf`, then atomically publish `.zmi` FIRST and `.dirs` SECOND so lock-free readers
-    // never observe a new `.dirs` paired with an older `.zmi`.
-    let build_finish = sys::unix_now_ns();
-    // Guard against backward NTP wall-clock step mid-build (`build_finish.0 < build_start.0`):
-    // any `RACY_TAG_STAT_ONLY` file whose `mtime_sec >= build_finish.0 - 2` fails closed!
-    if build_finish.0 < build_start.0 {
-        let lo_f = build_finish.0.saturating_sub(2);
-        for (fid, tag) in file_racy_tags.iter_mut().enumerate() {
-            if *tag == crate::git::RACY_TAG_STAT_ONLY && disk_files[fid].mtime_sec >= lo_f {
-                *tag = crate::git::RACY_TAG_UNVERIFIED;
-            }
-        }
-    }
-    let staged_dirs_tmp = super::stage_watched_dirs_snapshot(
-        &visited_dirs,
-        &aux_files,
-        &git_exclude_metas,
-        build_start,
-        build_finish,
-        &disk_files,
-        &file_ctime_hashes,
-        &file_racy_tags,
-        &interner.buf,
-        &cp.dirs_path,
-        auth_key,
-        file_id_tag,
-    );
-    drop(visited_dirs);
-    drop(aux_files);
-    drop(file_ctime_hashes);
-    drop(file_racy_tags);
-
-    // Stream `disk_files`, `disk_syms`, `disk_refs`, and `interner.buf` out to `ZMAPIDX1` FIRST
-    // and return their RAM to the OS BEFORE constructing `sym_slots`/`ref_slots` hash tables!
-    let (tmp_file, tmp_path) = match sys::create_private_temp_file(&cp.cache_dir, &cp.index_stem) {
-        Ok(pair) => pair,
-        Err(e) => {
-            if let Some(dt) = staged_dirs_tmp {
-                let _ = std::fs::remove_file(&dt);
-            }
-            return Err(e);
-        }
-    };
-    let write_res = (|| -> io::Result<()> {
-        let mut pw = PagedIndexWriter::new(tmp_file, *auth_key, file_id_tag)?;
         let sec_files = pw.write_pod_slice(&disk_files)?;
         drop(disk_files);
-        let sec_syms = pw.write_pod_slice(&disk_syms)?;
-        drop(disk_syms);
-        let sec_refs = pw.write_pod_slice(&disk_refs)?;
-        drop(disk_refs);
         let arena_off = pw.align_to(8)?;
         let arena_len = interner.buf.len() as u64;
         pw.write_bytes(&interner.buf)?;
@@ -1049,7 +1226,6 @@ pub fn build_workspace_index(
         drop(ref_postings);
 
         let sec_deps = pw.write_pod_slice(&dep_edges)?;
-        // Sort `dep_edges` in place for `sec_revs` instead of cloning `rev_edges` (`-8B * E` peak RAM)!
         dep_edges.sort_unstable_by(|a, b| {
             a.to_file.cmp(&b.to_file).then_with(|| a.from_file.cmp(&b.from_file))
         });
@@ -1102,5 +1278,6 @@ pub fn build_workspace_index(
         let _ = std::fs::remove_file(&dt);
     }
 
-    Ok(stats)
+    sys::release_unused_heap();
+    Ok(stats_out)
 }

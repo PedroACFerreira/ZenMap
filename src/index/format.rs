@@ -21,6 +21,8 @@ pub const PAGE_SIZE: usize = 4096;
 
 #[cfg(target_endian = "little")]
 pub const ARCH_TAG: u32 = 0x4C45_0001 | ((std::mem::size_of::<usize>() as u32) << 8);
+#[cfg(target_endian = "big")]
+pub const ARCH_TAG: u32 = 0x4245_0001 | ((std::mem::size_of::<usize>() as u32) << 8);
 
 /// 64-byte per-file record stored in `Files` section (aligned to 8 bytes; 64 divides 4096 cleanly!).
 #[repr(C)]

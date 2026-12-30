@@ -375,14 +375,14 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                             eprintln!("zmap outline: --depth requires a non-negative integer");
                             return 2;
                         };
-                        max_depth = Some(n);
+                        max_depth = Some(n.max(1));
                     }
                     s if s.starts_with("--depth=") => {
                         let Ok(n) = s["--depth=".len()..].parse::<usize>() else {
                             eprintln!("zmap outline: --depth requires a non-negative integer");
                             return 2;
                         };
-                        max_depth = Some(n);
+                        max_depth = Some(n.max(1));
                     }
                     "--budget" | "-b" => {
                         k += 1;

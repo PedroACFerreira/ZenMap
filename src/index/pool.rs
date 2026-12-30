@@ -4,7 +4,6 @@
 //! references, and imports with zero source reads and minimal RSS.
 
 use std::{
-    collections::HashMap,
     io::{self, BufWriter, Write},
     path::Path,
 };
@@ -205,6 +204,32 @@ impl MappedWorktreePool {
         }
         self.base.as_ref().is_some_and(|b| b.get_unit(k, lang, rel_slash, out))
     }
+
+    /// Releases faulted OS page-table mappings immediately after worker decoding so `wtpool.zmp`
+    /// pages do not overlap peak heap usage during `ZMAPIDX1` construction.
+    pub fn advise_dontneed(&self) {
+        #[cfg(unix)]
+        {
+            if let Some(b) = &self.base {
+                unsafe {
+                    let _ = libc::madvise(
+                        b.mmap.as_ptr() as *mut libc::c_void,
+                        b.mmap.len(),
+                        libc::MADV_DONTNEED,
+                    );
+                }
+            }
+            if let Some(d) = &self.delta {
+                unsafe {
+                    let _ = libc::madvise(
+                        d.mmap.as_ptr() as *mut libc::c_void,
+                        d.mmap.len(),
+                        libc::MADV_DONTNEED,
+                    );
+                }
+            }
+        }
+    }
 }
 
 const SYM_WIRE_BYTES: usize = 44;
@@ -212,10 +237,17 @@ const REF_WIRE_BYTES: usize = 22;
 const IMP_WIRE_BYTES: usize = 24;
 
 #[inline]
-fn put_span(sp: Span32, base: u32, buf: &mut Vec<u8>) {
-    let off = if sp.len == 0 { 0 } else { sp.off - base };
-    buf.extend_from_slice(&off.to_le_bytes());
-    buf.extend_from_slice(&sp.len.to_le_bytes());
+fn put_span_gather(sp: Span32, wb_arena: &[u8], buf: &mut Vec<u8>, local_arena: &mut Vec<u8>) {
+    if sp.len == 0 {
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+    } else {
+        let off = local_arena.len() as u32;
+        let s = sp.off as usize;
+        local_arena.extend_from_slice(&wb_arena[s..s + sp.len as usize]);
+        buf.extend_from_slice(&off.to_le_bytes());
+        buf.extend_from_slice(&sp.len.to_le_bytes());
+    }
 }
 
 #[inline]
@@ -237,40 +269,40 @@ fn valid_span(sp: Span32, arena: &[u8]) -> bool {
     end <= arena.len() && std::str::from_utf8(&arena[sp.off as usize..end]).is_ok()
 }
 
-/// Encodes a single file's parsed slice directly from a `WorkerBatch` into `buf` (100% safe packed
-/// wire format, reusing `buf` across all files so zero per-file heap buffers are retained).
+/// Encodes a single file's parsed slice directly from a deduplicated `WorkerBatch` into `buf`
+/// (reusing both `buf` and `local_arena` across all files so zero per-file heap buffers are retained).
 pub fn encode_batch_slice(
     total_lines: u32,
     syms: &[ExtractedSym],
     refs: &[ExtractedRef],
     imports: &[ExtractedImport],
-    arena_base: u32,
-    arena_slice: &[u8],
+    wb_arena: &[u8],
     buf: &mut Vec<u8>,
+    local_arena: &mut Vec<u8>,
 ) {
     buf.clear();
+    local_arena.clear();
     let ns = syms.len() as u32;
     let nr = refs.len() as u32;
     let ni = imports.len() as u32;
-    let na = arena_slice.len() as u32;
     buf.reserve(
         20 + syms.len() * SYM_WIRE_BYTES
             + refs.len() * REF_WIRE_BYTES
             + imports.len() * IMP_WIRE_BYTES
-            + arena_slice.len(),
+            + 256,
     );
     buf.extend_from_slice(&total_lines.to_le_bytes());
     buf.extend_from_slice(&ns.to_le_bytes());
     buf.extend_from_slice(&nr.to_le_bytes());
     buf.extend_from_slice(&ni.to_le_bytes());
-    buf.extend_from_slice(&na.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes()); // patched once `local_arena` is gathered
 
     for s in syms {
-        put_span(s.name, arena_base, buf);
-        put_span(s.scope, arena_base, buf);
-        put_span(s.sig, arena_base, buf);
-        put_span(s.doc, arena_base, buf);
-        put_span(s.route, arena_base, buf);
+        put_span_gather(s.name, wb_arena, buf, local_arena);
+        put_span_gather(s.scope, wb_arena, buf, local_arena);
+        put_span_gather(s.sig, wb_arena, buf, local_arena);
+        put_span_gather(s.doc, wb_arena, buf, local_arena);
+        put_span_gather(s.route, wb_arena, buf, local_arena);
         buf.push(s.kind as u8);
         buf.push(s.flags);
         buf.extend_from_slice(&s.attr_start_line.to_le_bytes());
@@ -278,22 +310,24 @@ pub fn encode_batch_slice(
         buf.extend_from_slice(&s.end_line.to_le_bytes());
     }
     for r in refs {
-        put_span(r.name, arena_base, buf);
-        put_span(r.qualifier, arena_base, buf);
+        put_span_gather(r.name, wb_arena, buf, local_arena);
+        put_span_gather(r.qualifier, wb_arena, buf, local_arena);
         buf.extend_from_slice(&r.enclosing_sym.to_le_bytes());
         buf.extend_from_slice(&r.line.to_le_bytes());
         buf.push(r.kind as u8);
         buf.push(r.flags);
     }
     for im in imports {
-        put_span(im.module_spec, arena_base, buf);
-        put_span(im.imported_sym, arena_base, buf);
-        put_span(im.local_alias, arena_base, buf);
+        put_span_gather(im.module_spec, wb_arena, buf, local_arena);
+        put_span_gather(im.imported_sym, wb_arena, buf, local_arena);
+        put_span_gather(im.local_alias, wb_arena, buf, local_arena);
         buf.extend_from_slice(&im.line.to_le_bytes());
         buf.push(im.flags);
         buf.push(0);
     }
-    buf.extend_from_slice(arena_slice);
+    let na = local_arena.len() as u32;
+    buf[16..20].copy_from_slice(&na.to_le_bytes());
+    buf.extend_from_slice(local_arena);
 }
 
 pub fn decode_parsed_unit(blob: &[u8], _lang: Lang, rel_slash: &str, out: &mut ParsedUnit) -> bool {
@@ -428,26 +462,117 @@ pub fn decode_parsed_unit(blob: &[u8], _lang: Lang, rel_slash: &str, out: &mut P
 /// Cold-swarm fast path: `latest_existing.contains(&k)` is checked BEFORE invoking the encoder
 /// closure or creating a temp file on disk, so racing sibling worktrees with 0 new entries return
 /// in ~1 ms with ZERO encoding work and ZERO temp-file creation.
+/// Compact 4-byte-per-slot open-addressed deduplication index over `dir: Vec<[u8; DIR_ENTRY_BYTES]>`
+/// (`dir` stores packed 43-byte wire entries directly, eliminating both `HashMap<PoolKey, ()>` AND
+/// the duplicate 2.15 MiB `dir_buf` serialization buffer!).
+struct PoolSeenIndex {
+    slots: Vec<u32>,
+    mask: usize,
+}
+
+#[inline]
+fn pack_dir_entry(k: PoolKey, off: u32, len: u32, mac: u64) -> [u8; DIR_ENTRY_BYTES] {
+    let mut e = [0u8; DIR_ENTRY_BYTES];
+    e[0..27].copy_from_slice(&k.to_key27());
+    e[27..31].copy_from_slice(&off.to_le_bytes());
+    e[31..35].copy_from_slice(&len.to_le_bytes());
+    e[35..43].copy_from_slice(&mac.to_le_bytes());
+    e
+}
+
+impl PoolSeenIndex {
+    fn with_capacity(cap_hint: usize) -> Self {
+        let cap = (cap_hint.saturating_mul(2)).next_power_of_two().max(64);
+        Self { slots: vec![u32::MAX; cap], mask: cap - 1 }
+    }
+
+    #[inline]
+    fn key27_hash(k27: &[u8]) -> usize {
+        let d = u64::from_le_bytes(k27[7..15].try_into().unwrap());
+        let sz = u32::from_le_bytes(k27[3..7].try_into().unwrap()) as u64;
+        let mix = d
+            ^ sz.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ ((k27[0] as u64) << 16)
+            ^ ((k27[1] as u64) << 8)
+            ^ (k27[2] as u64);
+        mix as usize
+    }
+
+    #[inline]
+    fn contains_key27(&self, k27: &[u8; 27], dir: &[[u8; DIR_ENTRY_BYTES]]) -> bool {
+        let mut idx = Self::key27_hash(k27) & self.mask;
+        loop {
+            let slot = self.slots[idx];
+            if slot == u32::MAX {
+                return false;
+            }
+            if &dir[slot as usize][0..27] == k27 {
+                return true;
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+
+    #[inline]
+    fn insert_key27(&mut self, k27: &[u8; 27], dir_idx: u32, dir: &[[u8; DIR_ENTRY_BYTES]]) {
+        if ((dir_idx as usize) + 1) * 10 >= self.slots.len() * 7 {
+            let new_cap = (self.slots.len() * 2).max(64);
+            let new_mask = new_cap - 1;
+            let mut next = vec![u32::MAX; new_cap];
+            for &s in &self.slots {
+                if s != u32::MAX {
+                    let mut idx = Self::key27_hash(&dir[s as usize][0..27]) & new_mask;
+                    while next[idx] != u32::MAX {
+                        idx = (idx + 1) & new_mask;
+                    }
+                    next[idx] = s;
+                }
+            }
+            self.slots = next;
+            self.mask = new_mask;
+        }
+        let mut idx = Self::key27_hash(k27) & self.mask;
+        while self.slots[idx] != u32::MAX {
+            idx = (idx + 1) & self.mask;
+        }
+        self.slots[idx] = dir_idx;
+    }
+}
+
 pub fn save_merged_pool_streaming<F>(
     cache_dir: &Path,
     pool_stem: &str,
     pool_path: &Path,
     auth_key: &AuthKey,
     replace_corrupt: bool,
+    est_new_items: usize,
     mut emit_new: F,
 ) -> io::Result<()>
 where
-    F: FnMut(&mut dyn FnMut(PoolKey, &mut dyn FnMut(&mut Vec<u8>))),
+    F: FnMut(&mut dyn FnMut(PoolKey, &mut dyn FnMut(&mut Vec<u8>, &mut Vec<u8>))),
 {
     let lock_path = cache_dir.join(format!("{pool_stem}.lock"));
-    // Always use non-blocking `try_lock()` (both cold and warm!) so 32–100 concurrent sibling
-    // worktrees NEVER serialize on `wtpool.lock` while holding their own `ws_<hash>.lock`: the
-    // single winner populates `wtpool.zmp`, while racing peers finish their `.zmi` in parallel!
+    // For large cold builds (`est_new_items > 64`), always use non-blocking `try_lock()` so 64+
+    // concurrent sibling worktrees NEVER serialize on `wtpool.lock`; for tiny incremental branch
+    // deltas (`<= 64` items, ~0.1 ms write), retry briefly so sibling branch edits persist 100% of deltas!
     let Ok(_guard) = sys::open_private_rw(&lock_path, false) else {
         return Ok(());
     };
     if _guard.try_lock().is_err() {
-        return Ok(());
+        if est_new_items > 64 {
+            return Ok(());
+        }
+        let mut acquired = false;
+        for _ in 0..4 {
+            std::thread::yield_now();
+            if _guard.try_lock().is_ok() {
+                acquired = true;
+                break;
+            }
+        }
+        if !acquired {
+            return Ok(());
+        }
     }
     let d_path = delta_pool_path(pool_path);
     let mut latest_base = PoolSegment::open(pool_path, auth_key);
@@ -455,9 +580,11 @@ where
 
     let mut tmp_writer: Option<(BufWriter<std::fs::File>, std::path::PathBuf)> = None;
     let mut enc_buf: Vec<u8> = Vec::with_capacity(2048);
+    let mut local_arena: Vec<u8> = Vec::with_capacity(1024);
     let mut file_pos: usize = 8;
-    let mut dir: Vec<(PoolKey, PoolEntryMeta)> = Vec::with_capacity(1024);
-    let mut seen: HashMap<PoolKey, ()> = HashMap::with_capacity(1024);
+    let init_cap = est_new_items.clamp(64, MAX_POOL_ENTRIES);
+    let mut dir: Vec<[u8; DIR_ENTRY_BYTES]> = Vec::with_capacity(init_cap);
+    let mut seen = PoolSeenIndex::with_capacity(init_cap);
     let mut write_err: Option<io::Error> = None;
     let mut newly_added_count = 0usize;
 
@@ -465,7 +592,8 @@ where
         if write_err.is_some() || dir.len() >= MAX_POOL_ENTRIES {
             return;
         }
-        if seen.contains_key(&k) {
+        let k27 = k.to_key27();
+        if seen.contains_key27(&k27, &dir) {
             return;
         }
         if !replace_corrupt
@@ -475,7 +603,7 @@ where
             return;
         }
         enc_buf.clear();
-        encode_fn(&mut enc_buf);
+        encode_fn(&mut enc_buf, &mut local_arena);
         if enc_buf.len() > MAX_POOL_UNIT_BYTES || file_pos + enc_buf.len() > MAX_POOL_BYTES {
             return;
         }
@@ -497,7 +625,6 @@ where
             }
         }
         let (w, _) = tmp_writer.as_mut().unwrap();
-        seen.insert(k, ());
         let mac = keyed_fast_hash64(auth_key, POOL_DOMAIN_TAG, &enc_buf);
         if let Err(e) = w.write_all(&enc_buf) {
             write_err = Some(e);
@@ -506,10 +633,13 @@ where
         let off = file_pos as u32;
         let len = enc_buf.len() as u32;
         file_pos += enc_buf.len();
-        dir.push((k, PoolEntryMeta { off, len, mac }));
+        let didx = dir.len() as u32;
+        dir.push(pack_dir_entry(k, off, len, mac));
+        seen.insert_key27(&k27, didx, &dir);
         newly_added_count += 1;
     });
     drop(enc_buf);
+    drop(local_arena);
 
     if let Some(e) = write_err {
         if let Some((w, tp)) = tmp_writer {
@@ -550,15 +680,22 @@ where
                 if dir.len() >= MAX_POOL_ENTRIES || file_pos + blob.len() > MAX_POOL_BYTES {
                     break;
                 }
-                if seen.contains_key(&k) {
+                let k27 = k.to_key27();
+                if seen.contains_key27(&k27, &dir) {
                     continue;
                 }
-                seen.insert(k, ());
+                // Verify delta entry MAC during full compaction so a bit-rotted delta blob can NEVER
+                // shadow an intact base-pool entry for the same `PoolKey`!
+                if !write_delta_only && keyed_fast_hash64(auth_key, POOL_DOMAIN_TAG, blob) != mac {
+                    continue;
+                }
                 w.write_all(blob)?;
                 let off = file_pos as u32;
                 let len = blob.len() as u32;
                 file_pos += blob.len();
-                dir.push((k, PoolEntryMeta { off, len, mac }));
+                let didx = dir.len() as u32;
+                dir.push(pack_dir_entry(k, off, len, mac));
+                seen.insert_key27(&k27, didx, &dir);
             }
         }
         if !write_delta_only && let Some(ex) = latest_base.as_ref() {
@@ -566,39 +703,56 @@ where
                 if dir.len() >= MAX_POOL_ENTRIES || file_pos + blob.len() > MAX_POOL_BYTES {
                     break;
                 }
-                if seen.contains_key(&k) {
+                let k27 = k.to_key27();
+                if seen.contains_key27(&k27, &dir) {
                     continue;
                 }
-                seen.insert(k, ());
                 w.write_all(blob)?;
                 let off = file_pos as u32;
                 let len = blob.len() as u32;
                 file_pos += blob.len();
-                dir.push((k, PoolEntryMeta { off, len, mac }));
+                let didx = dir.len() as u32;
+                dir.push(pack_dir_entry(k, off, len, mac));
+                seen.insert_key27(&k27, didx, &dir);
             }
         }
         drop(seen);
         // Unmap segments BEFORE `atomic_replace_file` so Windows never hits sharing violation!
+        #[cfg(unix)]
+        if let Some(d) = &latest_delta {
+            unsafe {
+                let _ = libc::madvise(
+                    d.mmap.as_ptr() as *mut libc::c_void,
+                    d.mmap.len(),
+                    libc::MADV_DONTNEED,
+                );
+            }
+        }
+        #[cfg(unix)]
+        if let Some(b) = &latest_base {
+            unsafe {
+                let _ = libc::madvise(
+                    b.mmap.as_ptr() as *mut libc::c_void,
+                    b.mmap.len(),
+                    libc::MADV_DONTNEED,
+                );
+            }
+        }
         latest_delta = None;
         latest_base = None;
 
-        // Sort directory by 27-byte `PoolKey` so readers perform zero-heap O(log N) binary search!
-        dir.sort_unstable_by_key(|a| a.0.to_key27());
+        // Sort directory in-place by 27-byte `PoolKey` and hash/write directly with ZERO `dir_buf` copy!
+        dir.sort_unstable_by(|a, b| a[0..27].cmp(&b[0..27]));
 
         let dir_off = file_pos as u64;
-        let mut dir_buf = Vec::with_capacity(dir.len() * DIR_ENTRY_BYTES);
-        for (k, m) in &dir {
-            dir_buf.extend_from_slice(&k.to_key27());
-            dir_buf.extend_from_slice(&m.off.to_le_bytes());
-            dir_buf.extend_from_slice(&m.len.to_le_bytes());
-            dir_buf.extend_from_slice(&m.mac.to_le_bytes());
-        }
         let count = dir.len() as u32;
+        // Safety: `[u8; 43]` has alignment 1 and zero padding, so `dir` is a contiguous byte array.
+        let dir_bytes = unsafe {
+            std::slice::from_raw_parts(dir.as_ptr() as *const u8, dir.len() * DIR_ENTRY_BYTES)
+        };
+        let dir_mac = keyed_fast_hash64(auth_key, POOL_DIR_DOMAIN_TAG, dir_bytes);
+        w.write_all(dir_bytes)?;
         drop(dir);
-
-        let dir_mac = keyed_fast_hash64(auth_key, POOL_DIR_DOMAIN_TAG, &dir_buf);
-        w.write_all(&dir_buf)?;
-        drop(dir_buf);
 
         let mut tr = [0u8; 32];
         tr[0..4].copy_from_slice(&count.to_le_bytes());

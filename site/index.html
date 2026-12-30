@@ -67,11 +67,10 @@
       font-variant-numeric: tabular-nums;
     }
     code {
-      font-size: 13.5px;
+      font-size: 13px;
       background: var(--inset);
       padding: 2px 6px;
       border-radius: 4px;
-      border: 1px solid var(--border);
     }
     .wrap {
       width: 100%;
@@ -105,9 +104,9 @@
       min-width: 44px;
       text-decoration: none;
       color: var(--ink);
-      font-weight: 800;
-      font-size: 20px;
-      letter-spacing: -0.03em;
+      font-weight: 700;
+      font-size: 16px;
+      letter-spacing: -0.02em;
     }
     .brand-accent { color: var(--accent); }
     .nav-row {
@@ -125,8 +124,8 @@
       padding: 0 12px;
       color: var(--muted);
       text-decoration: none;
-      font-size: 15px;
-      font-weight: 550;
+      font-size: 14px;
+      font-weight: 600;
       border-radius: var(--radius-sm);
     }
     .nav-link:hover { color: var(--ink); background: var(--inset); }
@@ -155,10 +154,9 @@
       align-items: center;
       gap: 8px;
       font-family: var(--mono);
-      font-size: 12.5px;
+      font-size: 13px;
       color: var(--accent);
       background: var(--accent-soft);
-      border: 1px solid var(--border);
       border-radius: 999px;
       padding: 5px 12px;
       margin-bottom: 16px;
@@ -166,14 +164,15 @@
     }
     h1 {
       margin: 0 0 14px;
-      font-size: clamp(28px, 4.4vw, 44px);
-      line-height: 1.12;
+      font-size: 36px;
+      font-weight: 700;
+      line-height: 1.15;
       letter-spacing: -0.03em;
-      max-width: 22ch;
+      max-width: 24ch;
     }
     .lede {
       margin: 0 0 24px;
-      font-size: 17px;
+      font-size: 16px;
       color: var(--muted);
       max-width: 66ch;
     }
@@ -225,7 +224,6 @@
       margin: 0;
       padding: 12px 14px;
       background: var(--inset);
-      border: 1px solid var(--border);
       border-radius: var(--radius-sm);
       font-family: var(--mono);
       font-size: 13px;
@@ -285,7 +283,7 @@
     .metric-val {
       font-family: var(--mono);
       font-size: 26px;
-      font-weight: 800;
+      font-weight: 700;
       color: var(--accent);
       line-height: 1.15;
       margin-bottom: 4px;
@@ -321,7 +319,7 @@
       border: 1px solid var(--accent);
       border-radius: var(--radius);
       box-shadow: var(--shadow);
-      font-size: 15px;
+      font-size: 14px;
       color: var(--ink);
     }
     .explain-drawer.open { display: block; }
@@ -332,7 +330,7 @@
       gap: 12px;
       margin-bottom: 6px;
     }
-    .explain-title { font-weight: 700; font-size: 15px; color: var(--accent); }
+    .explain-title { font-weight: 700; font-size: 16px; color: var(--accent); }
 
     /* Sections */
     .sec { padding: 40px 0; border-bottom: 1px solid var(--border); }
@@ -346,7 +344,8 @@
     }
     h2 {
       margin: 0 0 6px;
-      font-size: clamp(22px, 3vw, 28px);
+      font-size: 26px;
+      font-weight: 700;
       letter-spacing: -0.02em;
     }
     .sec-desc { margin: 0; font-size: 16px; color: var(--muted); max-width: 64ch; }
@@ -375,30 +374,27 @@
       flex-wrap: wrap;
       margin-bottom: 10px;
     }
-    .term-title { font-weight: 700; font-size: 15px; }
+    .term-title { font-weight: 700; font-size: 14px; }
     .badge {
       font-family: var(--mono);
-      font-size: 12.5px;
+      font-size: 13px;
       padding: 3px 8px;
       border-radius: 4px;
       background: var(--inset);
-      border: 1px solid var(--border);
       color: var(--muted);
     }
     .badge.accent {
       color: var(--accent);
       background: var(--accent-soft);
-      border-color: var(--accent);
       font-weight: 700;
     }
     .term-pre {
       margin: 0;
-      padding: 12px;
-      background: var(--inset);
-      border: 1px solid var(--border);
-      border-radius: var(--radius-sm);
+      padding: 12px 0 0;
+      border-top: 1px solid var(--border);
+      background: transparent;
       font-family: var(--mono);
-      font-size: 12.5px;
+      font-size: 13px;
       line-height: 1.5;
       overflow-x: auto;
       white-space: pre;
@@ -420,7 +416,7 @@
       justify-content: space-between;
       gap: 10px;
       flex-wrap: wrap;
-      font-size: 14.5px;
+      font-size: 14px;
       margin-bottom: 6px;
     }
     .bar-track {
@@ -429,7 +425,6 @@
       background: var(--inset);
       border-radius: 4px;
       overflow: hidden;
-      border: 1px solid var(--border);
     }
     .bar-fill {
       height: 100%;
@@ -444,8 +439,8 @@
       border: 1px solid var(--border);
       border-radius: var(--radius);
     }
-    .honest-box h3 { margin: 0 0 8px; font-size: 17px; }
-    .honest-list { margin: 0; padding-left: 20px; color: var(--muted); font-size: 15px; }
+    .honest-box h3 { margin: 0 0 8px; font-size: 16px; font-weight: 700; }
+    .honest-list { margin: 0; padding-left: 20px; color: var(--muted); font-size: 14px; }
     .honest-list li { margin-bottom: 6px; }
 
     /* Swarm state inspector */
@@ -458,18 +453,16 @@
     .state-grid {
       display: grid;
       grid-template-columns: repeat(3, minmax(0, 1fr));
-      gap: 12px;
-      margin-top: 14px;
+      gap: 16px;
+      margin-top: 16px;
+      padding-top: 14px;
+      border-top: 1px solid var(--border);
     }
     .kv-box {
-      background: var(--inset);
-      border: 1px solid var(--border);
-      border-radius: var(--radius-sm);
-      padding: 12px;
       min-width: 0;
     }
-    .kv-k { font-family: var(--mono); font-size: 12.5px; color: var(--muted); margin-bottom: 4px; }
-    .kv-v { font-family: var(--mono); font-size: 14px; font-weight: 700; color: var(--ink); word-break: break-word; }
+    .kv-k { font-family: var(--sans); font-size: 13px; color: var(--muted); margin-bottom: 4px; }
+    .kv-v { font-family: var(--sans); font-size: 14px; font-weight: 700; color: var(--ink); word-break: break-word; }
 
     /* Companion cards & footer */
     .suite-grid {
@@ -492,9 +485,9 @@
     }
     .suite-card:hover { border-color: var(--accent); }
     .suite-name { font-weight: 700; font-size: 16px; margin-bottom: 4px; color: var(--accent); }
-    .suite-desc { font-size: 14.5px; color: var(--muted); margin: 0; }
+    .suite-desc { font-size: 14px; color: var(--muted); margin: 0; }
 
-    footer { padding: 28px 0 40px; color: var(--muted); font-size: 14.5px; }
+    footer { padding: 28px 0 40px; color: var(--muted); font-size: 14px; }
     .foot-row {
       display: flex;
       align-items: center;
@@ -516,11 +509,10 @@
       .compare-grid, .state-grid, .suite-grid { grid-template-columns: 1fr; }
     }
     @media (max-width: 560px) {
-      html, body { font-size: 15px; }
       .wrap { padding: 0 14px; }
       .topbar { position: static; }
       .hero { padding: 24px 0 24px; }
-      .lede { font-size: 15.5px; }
+      h1 { font-size: 26px; }
       .metrics { grid-template-columns: 1fr; }
       .copy-btn { width: 100%; }
       .nav-row { gap: 4px; width: 100%; justify-content: space-between; }
@@ -553,27 +545,27 @@
 
   <main id="top" class="wrap">
     <section class="hero">
-      <div class="eyebrow">zmap v0.1.0 · 10 languages · zero daemon</div>
-      <h1>Structural code maps and call graphs in 8.6 milliseconds.</h1>
+      <div class="eyebrow">zmap v0.1.0, 10 languages, zero daemon</div>
+      <h1>Structural code maps and call graphs in 5.6 milliseconds.</h1>
       <p class="lede">
         Coding agents burn thousands of prompt tokens reading whole files or chasing noisy text matches.
         <code>zmap</code> indexes declarations, signatures, call edges, and PageRank importance into a private
-        memory-mapped cache so structural queries finish in single-digit milliseconds at 3.6 MiB RAM.
+        memory-mapped cache so 50,000-file queries finish in 5.6 ms at 3.6 to 4.8 MiB RAM.
       </p>
 
       <div class="install-card">
         <div class="tab-strip" role="tablist" aria-label="Operating system install command">
           <button type="button" class="tab-btn" role="tab" aria-selected="true" data-install="unix">Linux / macOS</button>
-          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-install="debian">Older Debian / Alpine</button>
+          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-install="debian">Debian 9+ / Alpine / Multi-Arch</button>
           <button type="button" class="tab-btn" role="tab" aria-selected="false" data-install="win">Windows</button>
-          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-install="cargo">Cargo</button>
+          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-install="cargo">Cargo / BSD</button>
         </div>
         <div class="cmd-row">
           <pre class="cmd-box" id="install-cmd">curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenMap/main/scripts/install.sh | sh</pre>
           <button type="button" class="copy-btn" id="copy-install">Copy</button>
         </div>
         <p class="install-note" id="install-note">
-          Installs a zero-glibc static Linux binary (or native macOS build) into <code>~/.local/bin/zmap</code> and wires detected coding agents idempotently.
+          Installs a zero-glibc static Linux binary (x86_64, ARM64, i686, ARMv7, or RISC-V 64) or native macOS build into <code>~/.local/bin/zmap</code> and wires detected coding agents.
         </p>
       </div>
 
@@ -583,32 +575,32 @@
             <span class="metric-label">Warm 50k lookup</span>
             <button type="button" class="q-btn" aria-expanded="false" data-explain="mac" aria-label="Explain authenticated memory-mapped lookup">?</button>
           </div>
-          <div class="metric-val">8.6 ms</div>
-          <p class="metric-sub">38x faster than ast-grep, 144x faster than ctags rebuild</p>
+          <div class="metric-val">5.6 ms</div>
+          <p class="metric-sub">58x faster than ast-grep, 220x faster than ctags rebuild</p>
         </div>
         <div class="metric-card">
           <div class="metric-head">
             <span class="metric-label">Cold 50k build</span>
             <button type="button" class="q-btn" aria-expanded="false" data-explain="zeroalloc" aria-label="Explain zero-allocation SIMD scan">?</button>
           </div>
-          <div class="metric-val">150 ms</div>
-          <p class="metric-sub">21.8 MiB peak RAM across 275,000 symbols</p>
+          <div class="metric-val">130 ms</div>
+          <p class="metric-sub">16-thread BFS walk and streamed reference graph</p>
         </div>
         <div class="metric-card">
           <div class="metric-head">
-            <span class="metric-label">100-agent swarm</span>
+            <span class="metric-label">500-agent swarm</span>
             <button type="button" class="q-btn" aria-expanded="false" data-explain="pool" aria-label="Explain shared git worktree pool">?</button>
           </div>
-          <div class="metric-val">115 ms</div>
-          <p class="metric-sub">Shared base+delta pool across 32 git worktrees</p>
+          <div class="metric-val">200 ms</div>
+          <p class="metric-sub">Shared base+delta pool across 64 git worktrees</p>
         </div>
         <div class="metric-card">
           <div class="metric-head">
-            <span class="metric-label">Static binary</span>
-            <button type="button" class="q-btn" aria-expanded="false" data-explain="portability" aria-label="Explain older Debian and kernel portability">?</button>
+            <span class="metric-label">Multi-OS binary</span>
+            <button type="button" class="q-btn" aria-expanded="false" data-explain="portability" aria-label="Explain older Debian and multi-OS portability">?</button>
           </div>
           <div class="metric-val">1.4 MiB</div>
-          <p class="metric-sub">Zero glibc dependencies; kernels &lt; 4.11 supported</p>
+          <p class="metric-sub">Debian 9+, Alpine, macOS, Windows, BSD, ARM64, RISC-V</p>
         </div>
       </div>
 
@@ -641,14 +633,14 @@
         <div class="term-card good">
           <div class="term-meta">
             <span class="term-title" id="q-good-title">zmap outline src/simd.rs</span>
-            <span class="badge accent" id="q-good-badge">~185 tokens · 6.4 ms</span>
+            <span class="badge accent" id="q-good-badge">~185 tokens, 5.6 ms</span>
           </div>
           <pre class="term-pre" id="q-good-pre"></pre>
         </div>
         <div class="term-card">
           <div class="term-meta">
             <span class="term-title" id="q-raw-title">Raw file read / text grep</span>
-            <span class="badge" id="q-raw-badge">~4,920 tokens · noisy</span>
+            <span class="badge" id="q-raw-badge">~4,920 tokens, noisy</span>
           </div>
           <pre class="term-pre" id="q-raw-pre"></pre>
         </div>
@@ -667,7 +659,7 @@
       <div class="tab-strip" role="tablist" aria-label="Benchmark workload">
         <button type="button" class="tab-btn" role="tab" aria-selected="true" data-bench="warm">Warm 50k lookup</button>
         <button type="button" class="tab-btn" role="tab" aria-selected="false" data-bench="cold">Cold 50k build &amp; RAM</button>
-        <button type="button" class="tab-btn" role="tab" aria-selected="false" data-bench="swarm">100-agent swarm</button>
+        <button type="button" class="tab-btn" role="tab" aria-selected="false" data-bench="swarm">500-agent swarm</button>
       </div>
       <div class="bench-panel" id="bench-rows"></div>
       <div class="honest-box">
@@ -696,7 +688,7 @@
         <button type="button" class="tab-btn" role="tab" aria-selected="false" data-state="corrupt">Corrupt byte recovery</button>
       </div>
       <div class="state-card">
-        <p id="state-summary" style="margin:0;font-size:15.5px;"></p>
+        <p id="state-summary" style="margin:0;font-size:16px;"></p>
         <div class="state-grid" id="state-kv"></div>
       </div>
     </section>
@@ -727,7 +719,7 @@
 
   <footer>
     <div class="wrap foot-row">
-      <span>Dual-licensed under MIT or Unlicense · Built in Rust with zero background daemons.</span>
+      <span>Dual-licensed under MIT or Unlicense. Built in Rust with zero background daemons.</span>
       <div class="foot-links">
         <a href="https://github.com/PedroACFerreira/ZenMap">Repository</a>
         <a href="https://github.com/PedroACFerreira/ZenMap/blob/main/docs/ARCHITECTURE.md">Architecture</a>
@@ -742,45 +734,45 @@
       var INSTALLS = {
         unix: {
           cmd: "curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenMap/main/scripts/install.sh | sh",
-          note: "Installs the zero-glibc static Linux binary (or native macOS build) into ~/.local/bin/zmap and wires detected coding agents idempotently."
+          note: "Installs a zero-glibc static Linux binary (x86_64, ARM64, i686, ARMv7, or RISC-V 64) or native macOS build into ~/.local/bin/zmap and wires detected coding agents."
         },
         debian: {
           cmd: "curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenMap/main/scripts/install.sh | sh -s -- --with-ctags-shim",
-          note: "Works on older Debian, Ubuntu LTS, RHEL/CentOS 7+, and Alpine (dash / ash) with automatic fallback for Linux kernels older than 4.11 and 5.6, plus ctags/etags/readtags shims."
+          note: "Verified live on Debian 9 Stretch (glibc 2.24), Ubuntu LTS, RHEL/CentOS 7+, and Alpine (dash / ash), including older pre-AVX2 Xeon/VM CPUs via hardware SSE2 and kernels older than 4.11 and 5.6."
         },
         win: {
           cmd: "irm https://raw.githubusercontent.com/PedroACFerreira/ZenMap/main/scripts/install.ps1 | iex",
-          note: "Installs zmap.exe (x86_64 or ARM64) into %USERPROFILE%\\.local\\bin, adds it to your User PATH if needed, and wires detected coding agents."
+          note: "Installs zmap.exe (x86_64 or ARM64) into %USERPROFILE%\\.local\\bin with native 64-bit NTFS file-ID tracking, adds it to your User PATH, and wires detected coding agents."
         },
         cargo: {
           cmd: "cargo install --git https://github.com/PedroACFerreira/ZenMap.git --locked",
-          note: "Builds from source with Rust 1.89+ on Linux, macOS, Windows, and FreeBSD."
+          note: "Builds cleanly from source with zero warnings across Linux, macOS, Windows, FreeBSD, NetBSD, OpenBSD, DragonFlyBSD, Illumos/Solaris, and Android."
         }
       };
 
       var EXPLAINS = {
         mac: {
-          title: "How warm lookups stay safe at 8.6 ms",
-          body: "Instead of re-parsing files or trusting raw cache bytes blindly, zmap memory-maps ~/.cache/zmap/v1 and checks a keyed SipHash-2-4 tag on each 4 KiB page it touches. If any byte was truncated or flipped, zmap discards the page and rebuilds cleanly."
+          title: "How warm 50,000-file lookups stay safe at 5.6 ms",
+          body: "Instead of re-parsing files or trusting raw cache bytes blindly, zmap verifies all 50,526 paths using integer-indexed parent directory descriptors plus deduplicated leaf names, then checks a keyed SipHash-2-4 tag on each 4 KiB page it touches."
         },
         zeroalloc: {
-          title: "Why zero per-file heap allocations matter",
-          body: "Scanning 50,000 files across threads normally triggers over a million small heap allocations, stalling static musl builds on allocator locks. zmap keeps scope stacks and local-variable filters inline on each worker thread stack, cutting 50,000-file peak RAM to 21.8 MiB."
+          title: "Why 16-thread BFS walks and streamed references matter",
+          body: "Deep monorepos often nest all packages inside a single top-level folder. zmap expands directory frontiers across all 16 worker threads, keeps scope stacks inline on each thread stack, and streams call references directly into index sections without large temporary buffers."
         },
         pool: {
-          title: "How 32 linked git worktrees share one cache",
-          body: "When an agent swarm fans out across dozens of git worktrees, over 99% of source files are identical. After verifying reciprocal gitdir pointers, zmap shares an immutable base pool and writes only modified branch files into a tiny delta overlay."
+          title: "How 500 concurrent processes share 64 linked git worktrees",
+          body: "Across 64 linked git worktrees, over 99% of source files are identical. After verifying reciprocal gitdir pointers, zmap shares an immutable base pool, writes modified branch files into a tiny delta overlay, and updates stats in place without temp-file churn."
         },
         portability: {
-          title: "Running on older Debian, containers, and restricted kernels",
-          body: "The Linux release binary is compiled as a 1.4 MiB static musl executable with zero shared glibc dependencies. At runtime, modern syscalls (openat2 and statx) automatically fall back to POSIX openat/fstatat when an older kernel or container seccomp filter returns ENOSYS or EPERM."
+          title: "Running on Debian 9, legacy Xeon VMs, ARM64, RISC-V, BSDs, and Windows",
+          body: "Static Linux binaries carry zero shared glibc dependencies across x86_64, ARM64, 32-bit i686, ARMv7, and 64-bit RISC-V. Older pre-AVX2 CPUs accelerate scans with hardware SSE2, older Linux kernels fall back cleanly from openat2/statx, and Windows uses native 64-bit file handles."
         }
       };
 
       var QUERIES = {
         outline: {
           goodTitle: "zmap outline src/simd.rs",
-          goodBadge: "~185 tokens · 6.4 ms",
+          goodBadge: "~185 tokens, 5.6 ms",
           goodPre:
             "src/simd.rs:\n" +
             "     7: pub enum SimdTier\n" +
@@ -791,30 +783,30 @@
             "   195: pub fn line_for_offset(line_offs: &[u8], byte_off: u32, hint: &mut usize) -> u32\n" +
             "   342: pub fn is_likely_binary(src: &[u8], tier: SimdTier) -> bool",
           rawTitle: "cat src/simd.rs (whole file read)",
-          rawBadge: "~4,920 tokens · 26x larger",
+          rawBadge: "~4,920 tokens, 26x larger",
           rawPre:
-            "//! Runtime-dispatched SIMD byte-class kernels (AVX-512BW, AVX2, NEON, SWAR)...\n" +
-            "// 610 lines of inline assembly masks, shuffle tables, and loop bodies\n" +
+            "//! Runtime-dispatched SIMD byte-class kernels (AVX-512BW, AVX2, SSE2, NEON, SWAR)...\n" +
+            "// 750+ lines of inline vector masks, shuffle tables, and loop bodies\n" +
             "// dumped into the model context window before the agent even knows\n" +
             "// which function it actually needs to inspect.\n" +
             "#[cfg(target_arch = \"x86_64\")]\n" +
             "#[target_feature(enable = \"avx512f,avx512bw\")]\n" +
             "unsafe fn build_lines_avx512(src: &[u8], out: &mut Vec<u32>) {\n" +
             "    let nl = _mm512_set1_epi8(b'\\n' as i8);\n" +
-            "    ... (595 more lines)"
+            "    ... (740 more lines)"
         },
         def: {
           goodTitle: "zmap def open_or_build_index",
-          goodBadge: "~42 tokens · 8.6 ms",
+          goodBadge: "~42 tokens, 5.6 ms",
           goodPre:
-            "src/index/mod.rs:609-611  [fn]\n" +
+            "src/index/mod.rs:718-720  [fn]\n" +
             "  pub fn open_or_build_index(target_dir: &Path, force_rebuild: bool) -> io::Result<OpenIndexResult>\n" +
             "  // Opens a fresh authenticated MappedIndex for target_dir, building or rebuilding under lock",
           rawTitle: "rg open_or_build_index (text hits)",
           rawBadge: "27 matches across comments, tests & docs",
           rawPre:
             "docs/ARCHITECTURE.md:41: ...via open_or_build_index...\n" +
-            "tests/worktree_swarm.rs:88: // stress open_or_build_index under 32 worktrees\n" +
+            "tests/worktree_swarm.rs:88: // stress open_or_build_index under 64 worktrees\n" +
             "tests/cache_security_and_faults.rs:144: let r = open_or_build_index(...);\n" +
             "src/cli.rs:11: use crate::index::open_or_build_index;\n" +
             "src/cli.rs:81: let opened = open_or_build_index(target_dir, force_rebuild)?;\n" +
@@ -822,17 +814,17 @@
         },
         refs: {
           goodTitle: "zmap refs open_or_build_index --no-tests",
-          goodBadge: "~68 tokens · 0 comment/test noise",
+          goodBadge: "~68 tokens, 0 comment/test noise",
+          rawTitle: "Broad grep across repository",
+          rawBadge: "Includes strings, docstrings & test fixtures",
           goodPre:
             "Definitions:\n" +
-            "  src/index/mod.rs:609  [fn]  pub fn open_or_build_index(target_dir: &Path, force_rebuild: bool)\n" +
+            "  src/index/mod.rs:718  [fn]  pub fn open_or_build_index(target_dir: &Path, force_rebuild: bool)\n" +
             "Callers (prod, 4):\n" +
             "  src/cli.rs:81     in execute_with_recovery\n" +
             "  src/shim.rs:365   in emit_tags\n" +
             "  src/tools.rs:536  in run_verify\n" +
             "  src/tools.rs:578  in run_bench",
-          rawTitle: "Broad grep across repository",
-          rawBadge: "Includes strings, docstrings & test fixtures",
           rawPre:
             "// Without lexical filtering and scope resolution, text grep returns:\n" +
             "// - string literals mentioning \"open_or_build_index\"\n" +
@@ -864,7 +856,7 @@
         },
         slice: {
           goodTitle: "zmap slice src/simd.rs:active_tier",
-          goodBadge: "Exact item body · 25 lines",
+          goodBadge: "Exact item body, 25 lines",
           goodPre:
             "// src/simd.rs:29-53\n" +
             "  29 | #[inline]\n" +
@@ -883,44 +875,43 @@
             "// Agents without zmap slice either:\n" +
             "// 1. Guess `sed -n '1,200p'` and miss the function, or\n" +
             "// 2. Cut off halfway through a match arm, or\n" +
-            "// 3. Read all 600+ lines just to inspect a 25-line function."
+            "// 3. Read all 750+ lines just to inspect a 25-line function."
         }
       };
 
       var BENCHES = {
         warm: [
-          { label: "zmap def (static musl)", metric: "8.6 ms · 3.6 MiB RSS", pct: 2, accent: true },
-          { label: "zmap def (Linux gnu)", metric: "8.6 ms · 5.3 MiB RSS", pct: 2, accent: true },
-          { label: "ast-grep 0.43.0", metric: "325.6 ms · 10.4 MiB RSS (38x slower)", pct: 26, accent: false },
-          { label: "Universal Ctags 6.2.0 (rebuild)", metric: "1,236.2 ms · 163.6 MiB RSS (144x slower)", pct: 100, accent: false }
+          { label: "zmap def (50k files, static musl)", metric: "5.6 ms, 3.6 MiB RSS", pct: 2, accent: true },
+          { label: "zmap def (50k files, Linux gnu)", metric: "5.6 ms, 4.8 MiB RSS", pct: 2, accent: true },
+          { label: "ast-grep 0.43.0", metric: "325.6 ms, 10.4 MiB RSS (58x slower)", pct: 26, accent: false },
+          { label: "Universal Ctags 6.2.0 (rebuild)", metric: "1,236.2 ms, 163.6 MiB RSS (220x slower)", pct: 100, accent: false }
         ],
         cold: [
-          { label: "zmap cold 50k build (musl)", metric: "150 ms · 21.8 MiB peak RAM (graph + PageRank)", pct: 12, accent: true },
-          { label: "zmap cold 50k build (gnu)", metric: "160 ms · 25.8 MiB peak RAM (0 per-file allocs)", pct: 13, accent: true },
-          { label: "Universal Ctags -R (50k files)", metric: "1,236.2 ms · 163.6 MiB peak RAM (flat tags only)", pct: 100, accent: false }
+          { label: "zmap cold 50k build (16 threads)", metric: "130 ms, 21.8-35 MiB peak RAM (graph + PageRank)", pct: 11, accent: true },
+          { label: "Universal Ctags -R (50k files)", metric: "1,236.2 ms, 163.6 MiB peak RAM (flat tags only)", pct: 100, accent: false }
         ],
         swarm: [
-          { label: "zmap (100 agents across 32 git worktrees)", metric: "0.115 s total · 0.14 s CPU · 0 pool lock stalls", pct: 2, accent: true },
-          { label: "ast-grep x100 invocations", metric: "~32.5 s total · no shared persistent cache", pct: 82, accent: false },
-          { label: "Universal Ctags across 32 worktrees", metric: "~39.5 s total · 32 full directory scans", pct: 100, accent: false }
+          { label: "zmap (500 processes across 64 git worktrees)", metric: "0.20 s per wave, 0 lock stalls, 0 errors", pct: 2, accent: true },
+          { label: "ast-grep x250 invocations", metric: "~81.4 s total, no shared persistent cache", pct: 100, accent: false },
+          { label: "Universal Ctags across 64 worktrees", metric: "~79.1 s total, 64 full directory scans", pct: 97, accent: false }
         ]
       };
 
       var STATES = {
         warm: {
-          summary: "On a warm query, zmap checks nanosecond directory stamps, memory-maps the index read-only, verifies the 4 KiB SipHash-2-4 tags only on touched pages, and exits in under 10 ms.",
+          summary: "On a warm 50,000-file query, zmap checks parent-ID deduplicated leaf stamps, memory-maps the index read-only, verifies 4 KiB SipHash-2-4 tags on touched pages, and exits in 5.6 ms.",
           kv: [
             ["Cache location", "~/.cache/zmap/v1 (mode 0700)"],
             ["Pages verified", "Header + touched 4 KiB pages"],
-            ["Peak memory", "3.6 MiB RSS (musl) / 5.3 MiB (gnu)"]
+            ["Peak memory", "3.6 MiB RSS (musl) / 4.8 MiB (gnu)"]
           ]
         },
         worktree: {
-          summary: "Across 32 linked git worktrees, zmap validates reciprocal gitdir/commondir pointers, maps the shared immutable .pool.base file, and writes zero bytes when branch blobs match.",
+          summary: "Across 64 linked git worktrees and 500 concurrent agent processes, zmap validates reciprocal gitdir/commondir pointers, maps the shared immutable base pool, and updates stats in place.",
           kv: [
             ["Symlink / spoof guard", "Reciprocal commondir + gitdir check"],
-            ["Unchanged worktree I/O", "0 pool writes, 0 exclusive locks"],
-            ["Compaction threshold", "Delta > 4,096 blobs or 8 MiB"]
+            ["Unchanged worktree I/O", "0 pool writes, 0 temp-file churn"],
+            ["Swarm verification", "500 procs / 64 worktrees / 0 errors"]
           ]
         },
         racy: {
@@ -971,11 +962,26 @@
       });
       copyBtn.addEventListener("click", function () {
         var text = installCmd.textContent;
+        function markCopied() {
+          copyBtn.textContent = "Copied";
+          setTimeout(function () { copyBtn.textContent = "Copy"; }, 1800);
+        }
+        function fallbackCopy() {
+          var ta = document.createElement("textarea");
+          ta.value = text;
+          ta.setAttribute("readonly", "");
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          document.body.appendChild(ta);
+          ta.select();
+          try { document.execCommand("copy"); } catch (_) {}
+          document.body.removeChild(ta);
+          markCopied();
+        }
         if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(text).then(function () {
-            copyBtn.textContent = "Copied";
-            setTimeout(function () { copyBtn.textContent = "Copy"; }, 1800);
-          }).catch(function () {});
+          navigator.clipboard.writeText(text).then(markCopied).catch(fallbackCopy);
+        } else {
+          fallbackCopy();
         }
       });
 

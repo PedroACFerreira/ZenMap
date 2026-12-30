@@ -1,5 +1,6 @@
-//! Pure-Rust Git worktree & `.git/index` (`DIRC` v2/v3/v4) discovery, hierarchical `.gitignore`
-//! matching, and `SYMLOOP_MAX`-safe source tree walking.
+//! Pure-Rust Git worktree & `.git/index` (`DIRC` v2/v3/v4, SHA-1 & SHA-256) discovery,
+//! hierarchical `.gitignore` matching, multi-level work-stealing parallel tree walking,
+//! and 1-hop `openat`/`fstatat` VFS traversal.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -32,6 +33,7 @@ pub struct GitIndexEntry {
     pub ino: u32,
     pub size: u32,
     pub oid: [u8; 20],
+    pub is_sha256: bool,
 }
 
 pub struct GitIndexMap {
@@ -43,7 +45,7 @@ pub struct GitIndexMap {
 #[inline]
 fn is_racy_against_git_index(mtime_sec: i64, mtime_nsec: u32, idx_sec: i64, idx_nsec: u32) -> bool {
     if idx_sec <= 0 {
-        return false;
+        return true;
     }
     if mtime_nsec != 0 && idx_nsec != 0 {
         (mtime_sec, mtime_nsec) >= (idx_sec, idx_nsec)
@@ -53,7 +55,7 @@ fn is_racy_against_git_index(mtime_sec: i64, mtime_nsec: u32, idx_sec: i64, idx_
 }
 
 impl GitIndexMap {
-    /// Returns the 20-byte Git blob OID if `meta` is provably stat-clean (matching Git's own
+    /// Returns the 20-byte Git blob OID key if `meta` is provably stat-clean (matching Git's own
     /// `mtime` + `ctime` + `ino` + `size` + nanosecond racy-git checks).
     #[inline]
     pub fn clean_blob_oid(&self, rel_slash: &[u8], meta: &FileMeta) -> Option<[u8; 20]> {
@@ -88,10 +90,11 @@ impl GitIndexMap {
     }
 }
 
-/// `.git/index` OID match state: `1` = provably stat-clean (zero file read needed),
-/// `2` = stat fields match `.git/index` inside the coarse kernel racy-git jiffy (verify SHA-1 on read!).
+/// `.git/index` OID match state: `1` = provably stat-clean SHA-1, `2` = racy-git SHA-1,
+/// `3` = provably stat-clean SHA-256 (`RACY_TAG_STAT_ONLY` when older than `build_start - 2s`).
 pub const GIT_OID_CLEAN: u8 = 1;
 pub const GIT_OID_RACY: u8 = 2;
+pub const GIT_OID_CLEAN_SHA256: u8 = 3;
 
 #[inline]
 fn entry_oid_state(
@@ -126,9 +129,16 @@ fn entry_oid_state(
     }
     let eff_nsec = if e.mtime_nsec == 0 { 0 } else { meta.mtime_nsec };
     if is_racy_against_git_index(meta.mtime_sec, eff_nsec, idx_sec, idx_nsec) {
+        if e.is_sha256 {
+            return None;
+        }
         return Some((e.oid, GIT_OID_RACY));
     }
-    Some((e.oid, GIT_OID_CLEAN))
+    if e.is_sha256 {
+        Some((e.oid, GIT_OID_CLEAN_SHA256))
+    } else {
+        Some((e.oid, GIT_OID_CLEAN))
+    }
 }
 
 #[inline]
@@ -139,7 +149,7 @@ fn entry_clean_oid(
     idx_nsec: u32,
 ) -> Option<[u8; 20]> {
     match entry_oid_state(e, meta, idx_sec, idx_nsec) {
-        Some((oid, GIT_OID_CLEAN)) => Some(oid),
+        Some((oid, GIT_OID_CLEAN | GIT_OID_CLEAN_SHA256)) => Some(oid),
         _ => None,
     }
 }
@@ -177,12 +187,6 @@ pub fn discover_workspace(start: &Path) -> io::Result<WorkspaceInfo> {
             } else if md.is_file()
                 && let Some(git_dir) = parse_dot_git_file(&dot_git, cur)
             {
-                // Security: when `.git` is a file pointing outside `cur`, require either:
-                // (a) reciprocal `resolve_commondir` proof (`<commondir>/worktrees/<wt>` == `git_dir`
-                //     and its `gitdir` points back to `dot_git`), OR
-                // (b) a verified `<git_dir>/gitdir` back-pointer to `dot_git` (submodules /
-                //     `--separate-git-dir`) without an unverified `commondir`, OR
-                // (c) `git_dir` physically inside `cur` without an unverified `commondir`.
                 let has_commondir_file = fs::symlink_metadata(git_dir.join("commondir")).is_ok();
                 let verified_common = resolve_commondir(&git_dir, &dot_git);
                 let trusted_standalone = !has_commondir_file
@@ -220,7 +224,6 @@ fn parse_dot_git_file(dot_git_file: &Path, worktree_root: &Path) -> Option<PathB
     let p = Path::new(rel);
     let resolved = if p.is_absolute() { p.to_path_buf() } else { worktree_root.join(p) };
     let canon = fs::canonicalize(&resolved).ok()?;
-    // Validate that `gitdir` actually looks like a Git worktree dir (`HEAD` exists)
     if !stat_nofollow(&canon.join("HEAD")).is_ok_and(|m| m.is_reg) {
         return None;
     }
@@ -257,8 +260,6 @@ fn resolve_commondir(git_dir: &Path, expected_dot_git: &Path) -> Option<PathBuf>
     let cd_file = git_dir.join("commondir");
     let raw_bytes = read_source_bounded(&cd_file, 64 * 1024).ok()?;
     let raw = std::str::from_utf8(&raw_bytes).ok()?;
-    // Exact Git `commondir` semantics: strip trailing CR/LF only (preserving intentional leading/trailing
-    // spaces in directory names) and reject multi-line or NUL-injected payloads!
     let rel = raw.trim_end_matches(['\r', '\n']);
     if rel.is_empty() || rel.contains('\n') || rel.contains('\r') || rel.contains('\0') {
         return None;
@@ -266,8 +267,6 @@ fn resolve_commondir(git_dir: &Path, expected_dot_git: &Path) -> Option<PathBuf>
     let joined = git_dir.join(rel);
     let canon = fs::canonicalize(&joined).ok()?;
     if canon != git_dir {
-        // Verify `git_dir` literally IS `<commondir>/worktrees/<wt_name>` AND its `gitdir`
-        // points back to THIS exact worktree's `.git` entry!
         let wt_name = git_dir.file_name()?;
         let wt_entry_dir = canon.join("worktrees").join(wt_name);
         if fs::canonicalize(&wt_entry_dir).ok().as_deref() != Some(git_dir) {
@@ -280,11 +279,63 @@ fn resolve_commondir(git_dir: &Path, expected_dot_git: &Path) -> Option<PathBuf>
     Some(canon)
 }
 
+/// Section-aware raw-byte check for `[extensions] objectformat = sha256` (handles UTF-8 BOM,
+/// non-UTF-8 comments/user names, and single-line `[extensions] objectformat = sha256`).
 fn has_sha256_object_format(dir: &Path) -> bool {
-    read_source_bounded(&dir.join("config"), 256 * 1024)
-        .ok()
-        .and_then(|cfg| String::from_utf8(cfg).ok())
-        .is_some_and(|s| s.to_ascii_lowercase().contains("sha256"))
+    let Ok(cfg) = read_source_bounded(&dir.join("config"), 256 * 1024) else {
+        return false;
+    };
+    let body = cfg.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&cfg);
+    let mut in_extensions = false;
+    for raw_line in body.split(|&b| b == b'\n') {
+        let mut line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let mut cut = line.len();
+        let mut in_quote = false;
+        let mut escaped = false;
+        for (i, &c) in line.iter().enumerate() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if c == b'\\' {
+                escaped = true;
+                continue;
+            }
+            if c == b'"' {
+                in_quote = !in_quote;
+            } else if !in_quote && (c == b'#' || c == b';') {
+                cut = i;
+                break;
+            }
+        }
+        line = line[..cut].trim_ascii();
+        if line.is_empty() {
+            continue;
+        }
+        if line[0] == b'['
+            && let Some(close) = line.iter().position(|&b| b == b']')
+        {
+            let sec = line[1..close].trim_ascii();
+            in_extensions = sec.eq_ignore_ascii_case(b"extensions");
+            line = line[close + 1..].trim_ascii();
+            if line.is_empty() {
+                continue;
+            }
+        }
+        if in_extensions
+            && let Some(eq) = line.iter().position(|&b| b == b'=')
+        {
+            let k = line[..eq].trim_ascii();
+            let mut v = line[eq + 1..].trim_ascii();
+            if v.len() >= 2 && v[0] == b'"' && v[v.len() - 1] == b'"' {
+                v = &v[1..v.len() - 1];
+            }
+            if k.eq_ignore_ascii_case(b"objectformat") && v.eq_ignore_ascii_case(b"sha256") {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn visit_git_index_entries<F>(
@@ -297,7 +348,11 @@ where
 {
     let idx_path = git_dir.join("index");
     let (data, stamp) = crate::sys::read_bounded_file_with_stamp(&idx_path, 256 << 20).ok()?;
-    if stamp.size < 32 || data.len() < 32 || &data[0..4] != b"DIRC" {
+    let is_sha256 = has_sha256_object_format(git_dir)
+        || common_git_dir.is_some_and(|cd| cd != git_dir && has_sha256_object_format(cd));
+    let oid_bytes = if is_sha256 { 32usize } else { 20usize };
+    let min_file_len = 12 + oid_bytes;
+    if stamp.size < min_file_len as u64 || data.len() < min_file_len || &data[0..4] != b"DIRC" {
         return None;
     }
     let meta = FileMeta {
@@ -314,17 +369,13 @@ where
     if count > 1_000_000 {
         return None;
     }
-    if has_sha256_object_format(git_dir)
-        || common_git_dir.is_some_and(|cd| cd != git_dir && has_sha256_object_format(cd))
-    {
-        return None;
-    }
-    let body_end = data.len().saturating_sub(20);
+    let body_end = data.len().checked_sub(oid_bytes)?;
     let mut pos = 12usize;
     let mut prev_path: Vec<u8> = Vec::with_capacity(256);
+    let base_hdr = 40 + oid_bytes + 2; // 62 for SHA-1, 74 for SHA-256
 
     for _ in 0..count {
-        if pos + 62 > body_end {
+        if pos + base_hdr > body_end {
             return None;
         }
         let ctime_sec = u32::from_be_bytes(data[pos..pos + 4].try_into().ok()?);
@@ -334,10 +385,18 @@ where
         let ino = u32::from_be_bytes(data[pos + 20..pos + 24].try_into().ok()?);
         let size = u32::from_be_bytes(data[pos + 36..pos + 40].try_into().ok()?);
         let mut oid = [0u8; 20];
-        oid.copy_from_slice(&data[pos + 40..pos + 60]);
-        let flags = u16::from_be_bytes(data[pos + 60..pos + 62].try_into().ok()?);
+        if is_sha256 {
+            let full = &data[pos + 40..pos + 72];
+            for k in 0..20 {
+                oid[k] = full[k] ^ full[12 + k].rotate_left(3) ^ 0xA5;
+            }
+        } else {
+            oid.copy_from_slice(&data[pos + 40..pos + 60]);
+        }
+        let flags_off = pos + 40 + oid_bytes;
+        let flags = u16::from_be_bytes(data[flags_off..flags_off + 2].try_into().ok()?);
         let extended = version >= 3 && (flags & 0x4000) != 0;
-        let hdr_len = if extended { 64 } else { 62 };
+        let hdr_len = if extended { base_hdr + 2 } else { base_hdr };
         if pos + hdr_len > body_end {
             return None;
         }
@@ -356,16 +415,25 @@ where
                 if (b & 0x80) == 0 {
                     break;
                 }
-                strip_len = strip_len.checked_add(1)?.checked_shl(7)?;
+                if strip_len > (usize::MAX >> 7) - 1 {
+                    return None;
+                }
+                strip_len = (strip_len + 1) << 7;
             }
             let nul_rel = data[pos..body_end].iter().position(|&b| b == 0)?;
             let suffix = &data[pos..pos + nul_rel];
             pos += nul_rel + 1;
             let keep = prev_path.len().checked_sub(strip_len)?;
+            if keep.saturating_add(suffix.len()) > 4096 {
+                return None;
+            }
             prev_path.truncate(keep);
             prev_path.extend_from_slice(suffix);
         } else {
             let nul_rel = data[pos..body_end].iter().position(|&b| b == 0)?;
+            if nul_rel > 4096 {
+                return None;
+            }
             let path_slice = &data[pos..pos + nul_rel];
             prev_path.clear();
             prev_path.extend_from_slice(path_slice);
@@ -381,7 +449,16 @@ where
         if stage == 0 && Lang::from_path_bytes(&prev_path).is_some() {
             on_entry(
                 &prev_path,
-                GitIndexEntry { ctime_sec, ctime_nsec, mtime_sec, mtime_nsec, ino, size, oid },
+                GitIndexEntry {
+                    ctime_sec,
+                    ctime_nsec,
+                    mtime_sec,
+                    mtime_nsec,
+                    ino,
+                    size,
+                    oid,
+                    is_sha256,
+                },
                 meta.mtime_sec,
                 meta.mtime_nsec,
             );
@@ -401,7 +478,7 @@ where
     Some((meta.mtime_sec, meta.mtime_nsec, count))
 }
 
-/// Pure-Rust parser for `.git/index` (`DIRC` v2, v3, and v4 prefix-compressed SHA-1 paths).
+/// Pure-Rust parser for `.git/index` (`DIRC` v2, v3, and v4 prefix-compressed SHA-1 & SHA-256 paths).
 pub fn parse_git_index(git_dir: &Path, common_git_dir: Option<&Path>) -> Option<GitIndexMap> {
     let mut entries = HashMap::new();
     let (index_mtime_sec, index_mtime_nsec, _) =
@@ -456,7 +533,7 @@ struct IgnoreRule {
     negated: bool,
     dir_only: bool,
     anchored: bool,
-    base_prefix: Box<[u8]>, // e.g. b"" for root or b"packages/web/"
+    base_prefix: Box<[u8]>,
     pattern: Box<[u8]>,
 }
 
@@ -511,7 +588,6 @@ fn glob_match_bounded(
             return true;
         }
         if at_seg_start && let Some(mut after) = pat.strip_prefix(b"**/") {
-            // Collapse redundant consecutive `**/` segments so `/**/**/.../x` runs in O(N) at depth 1!
             while let Some(rest) = after.strip_prefix(b"**/") {
                 after = rest;
             }
@@ -644,7 +720,14 @@ fn is_skippable_walk_err(e: &io::Error) -> bool {
     );
     #[cfg(unix)]
     {
+        #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
+        let bsd_nosym = matches!(e.raw_os_error(), Some(libc::EMLINK));
+        #[cfg(target_os = "netbsd")]
+        let bsd_nosym = matches!(e.raw_os_error(), Some(libc::EFTYPE));
+        #[cfg(not(any(target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd")))]
+        let bsd_nosym = false;
         kind_skip
+            || bsd_nosym
             || matches!(
                 e.raw_os_error(),
                 Some(libc::ELOOP | libc::ENOTDIR | libc::ENOENT | libc::EACCES)
@@ -665,21 +748,12 @@ fn content_racy_tag31(bytes: &[u8]) -> u32 {
     crate::auth::fast_racy_hash31(bytes)
 }
 
-fn load_ignore_file(
-    path: &Path,
-    base_prefix: &[u8],
-    rules: &mut Vec<IgnoreRule>,
-) -> io::Result<u32> {
-    let raw = match read_source_bounded(path, 1 << 20) {
-        Ok(b) => b,
-        Err(e) if is_skippable_walk_err(&e) => return Ok(RACY_TAG_UNREADABLE),
-        Err(e) => return Err(e),
-    };
-    let tag = content_racy_tag31(&raw);
+fn parse_ignore_bytes(raw: &[u8], base_prefix: &[u8], rules: &mut Vec<IgnoreRule>) -> u32 {
+    let tag = content_racy_tag31(raw);
     if rules.len() >= MAX_IGNORE_RULES {
-        return Ok(tag);
+        return tag;
     }
-    let body = raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&raw);
+    let body = raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(raw);
     for line in body.split(|&b| b == b'\n') {
         if rules.len() >= MAX_IGNORE_RULES {
             break;
@@ -695,7 +769,6 @@ fn load_ignore_file(
         if negated {
             s = &s[1..];
         }
-        // Trim unescaped trailing spaces
         while s.ends_with(b" ") && !s.ends_with(b"\\ ") {
             s = &s[..s.len() - 1];
         }
@@ -719,9 +792,24 @@ fn load_ignore_file(
             pattern: s.into(),
         });
     }
-    Ok(tag)
+    tag
 }
 
+fn load_ignore_rel(
+    root_h: &crate::sys::RootDirHandle,
+    rel: &str,
+    base_prefix: &[u8],
+    rules: &mut Vec<IgnoreRule>,
+) -> io::Result<u32> {
+    let mut raw = Vec::new();
+    match root_h.read_rel_bounded_into(rel, 1 << 20, &mut raw) {
+        Ok(()) => Ok(parse_ignore_bytes(&raw, base_prefix, rules)),
+        Err(e) if is_skippable_walk_err(&e) => Ok(RACY_TAG_UNREADABLE),
+        Err(e) => Err(e),
+    }
+}
+
+#[inline]
 fn is_always_skipped_dir(name: &[u8]) -> bool {
     matches!(
         name,
@@ -755,6 +843,21 @@ pub struct DiscoveredFile {
     pub meta: FileMeta,
 }
 
+#[allow(dead_code)]
+#[inline]
+fn dir_entry_mix64_bytes(bytes: &[u8], kind_b: u8) -> u64 {
+    let mut h = 0xcbf29ce484222325u64 ^ (kind_b as u64);
+    h = h.wrapping_mul(0x100000001b3);
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    let mut x = h;
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+    x ^ (x >> 31)
+}
+
 #[inline]
 fn dir_entry_mix64(fname: &std::ffi::OsStr, ft: &fs::FileType) -> u64 {
     let kind_b: u8 = if ft.is_dir() {
@@ -764,37 +867,31 @@ fn dir_entry_mix64(fname: &std::ffi::OsStr, ft: &fs::FileType) -> u64 {
     } else {
         0
     };
-    let mut h = 0xcbf29ce484222325u64 ^ (kind_b as u64);
-    h = h.wrapping_mul(0x100000001b3);
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
-        for &b in fname.as_bytes() {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x100000001b3);
-        }
+        dir_entry_mix64_bytes(fname.as_bytes(), kind_b)
     }
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
+        let mut h = 0xcbf29ce484222325u64 ^ (kind_b as u64);
+        h = h.wrapping_mul(0x100000001b3);
         for u in fname.encode_wide() {
             for b in u.to_le_bytes() {
                 h ^= b as u64;
                 h = h.wrapping_mul(0x100000001b3);
             }
         }
+        let mut x = h;
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+        x ^ (x >> 31)
     }
     #[cfg(not(any(unix, windows)))]
     {
-        for &b in fname.to_string_lossy().as_bytes() {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x100000001b3);
-        }
+        dir_entry_mix64_bytes(fname.to_string_lossy().as_bytes(), kind_b)
     }
-    let mut x = h;
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
-    x ^ (x >> 31)
 }
 
 pub const RACY_TAG_UNVERIFIED: u32 = u32::MAX;
@@ -816,8 +913,10 @@ pub fn compute_dir_listing_tag(
     expected: &FileMeta,
 ) -> io::Result<u32> {
     let abs_dir = if rel.is_empty() { ws_root.to_path_buf() } else { ws_root.join(rel) };
-    let leaf_meta = stat_nofollow(&abs_dir)?;
-    if !leaf_meta.is_dir || leaf_meta.dev != expected.dev || leaf_meta.ino != expected.ino {
+    let leaf_meta = root_h.stat_rel_nofollow(rel)?;
+    if !leaf_meta.is_dir
+        || (expected.ino != 0 && (leaf_meta.dev != expected.dev || leaf_meta.ino != expected.ino))
+    {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "directory inode mismatch"));
     }
     let rd = match fs::read_dir(&abs_dir) {
@@ -858,6 +957,586 @@ pub fn walk_workspace_files(ws: &WorkspaceInfo) -> io::Result<Vec<DiscoveredFile
     Ok(walk_workspace_tree(ws)?.files)
 }
 
+#[inline]
+fn is_ignored_by(rules: &[IgnoreRule], rel_slash: &[u8], is_dir: bool) -> bool {
+    for r in rules.iter().rev() {
+        if r.matches(rel_slash, is_dir) {
+            return !r.negated;
+        }
+    }
+    false
+}
+
+struct ChildDirWork {
+    abs_dir: PathBuf,
+    rel: String,
+    meta: FileMeta,
+    key: (u64, u64),
+    depth: usize,
+}
+
+struct FrontierTask {
+    dir: ChildDirWork,
+    rules: Vec<IgnoreRule>,
+    ancestors: HashSet<(u64, u64)>,
+}
+
+/// Reusable per-worker scratch buffers so scanning 50,000 files allocates ZERO per-entry `OsString`s.
+#[derive(Default)]
+#[allow(dead_code)]
+struct DirScratch {
+    names: Vec<u8>,
+    items: Vec<(u32, u16, u8, Option<FileMeta>)>,
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+))]
+const HAS_FAST_UNIX_DTYPE: bool = true;
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+)))]
+#[allow(dead_code)]
+const HAS_FAST_UNIX_DTYPE: bool = false;
+
+/// Scans a single directory into `out`, `visited_dirs`, `aux_files`, and `child_dirs`, appending
+/// any `.gitignore` / `.ignore` rules found in `self_rel` onto `rules` and returning `(saved_rules_len, open_dir_file)`.
+#[allow(clippy::too_many_arguments, unused_variables)]
+fn scan_single_dir(
+    root_h: &crate::sys::RootDirHandle,
+    #[cfg(unix)] parent_dir_fd: Option<libc::c_int>,
+    abs_dir: &Path,
+    self_rel: String,
+    self_meta: FileMeta,
+    depth: usize,
+    rules: &mut Vec<IgnoreRule>,
+    ancestors: &HashSet<(u64, u64)>,
+    scratch: &mut DirScratch,
+    out: &mut Vec<DiscoveredFile>,
+    visited_dirs: &mut Vec<(String, FileMeta, u32)>,
+    aux_files: &mut Vec<(String, FileMeta, u32)>,
+    child_dirs: &mut Vec<ChildDirWork>,
+) -> io::Result<(usize, Option<fs::File>)> {
+    let saved_rules_len = rules.len();
+    if depth > 40 {
+        visited_dirs.push((self_rel, self_meta, RACY_TAG_STAT_ONLY));
+        return Ok((saved_rules_len, None));
+    }
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
+    if HAS_FAST_UNIX_DTYPE
+        && let Some(root_fd) = root_h.raw_dir_fd()
+    {
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+        let dir_file_res: io::Result<fs::File> = if self_rel.is_empty() {
+            let dup = unsafe { libc::fcntl(root_fd, libc::F_DUPFD_CLOEXEC, 0) };
+            if dup >= 0 {
+                Ok(unsafe { fs::File::from_raw_fd(dup) })
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        } else if let Some(pfd) = parent_dir_fd {
+            let leaf = self_rel.rsplit('/').next().unwrap_or(&self_rel);
+            if leaf.len() < 511 {
+                let mut lbuf: std::mem::MaybeUninit<[u8; 512]> = std::mem::MaybeUninit::uninit();
+                let ptr = lbuf.as_mut_ptr() as *mut u8;
+                let fd = unsafe {
+                    std::ptr::copy_nonoverlapping(leaf.as_ptr(), ptr, leaf.len());
+                    *ptr.add(leaf.len()) = 0;
+                    libc::openat(
+                        pfd,
+                        ptr as *const libc::c_char,
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                    )
+                };
+                if fd >= 0 {
+                    Ok(unsafe { fs::File::from_raw_fd(fd) })
+                } else {
+                    Err(io::Error::last_os_error())
+                }
+            } else {
+                crate::sys::open_rel_nosym_unix(root_fd, self_rel.as_bytes(), true)
+            }
+        } else {
+            crate::sys::open_rel_nosym_unix(root_fd, self_rel.as_bytes(), true)
+        };
+
+        let dir_file = match dir_file_res {
+            Ok(f) => f,
+            Err(e) if is_skippable_walk_err(&e) => {
+                visited_dirs.push((self_rel, self_meta, RACY_TAG_UNREADABLE));
+                return Ok((saved_rules_len, None));
+            }
+            Err(e) => return Err(e),
+        };
+        let dir_fd = dir_file.as_raw_fd();
+        let dup_for_dir = unsafe { libc::fcntl(dir_fd, libc::F_DUPFD_CLOEXEC, 0) };
+        if dup_for_dir >= 0 {
+            let dirp = unsafe { libc::fdopendir(dup_for_dir) };
+            if !dirp.is_null() {
+                scratch.names.clear();
+                scratch.items.clear();
+                let mut has_gitignore = false;
+                let mut has_ignore = false;
+                let mut dir_acc = 0u64;
+
+                let mut readdir_failed: Option<io::Error> = None;
+                loop {
+                    crate::sys::clear_errno();
+                    #[cfg(all(
+                        target_os = "linux",
+                        target_env = "gnu",
+                        target_pointer_width = "32"
+                    ))]
+                    let dent = unsafe { libc::readdir64(dirp) };
+                    #[cfg(not(all(
+                        target_os = "linux",
+                        target_env = "gnu",
+                        target_pointer_width = "32"
+                    )))]
+                    let dent = unsafe { libc::readdir(dirp) };
+
+                    if dent.is_null() {
+                        let last = io::Error::last_os_error();
+                        if last.raw_os_error().is_some_and(|e| e != 0) {
+                            readdir_failed = Some(last);
+                        }
+                        break;
+                    }
+                    let c_name = unsafe { (&raw const (*dent).d_name).cast::<libc::c_char>() };
+                    let name_b = unsafe { std::ffi::CStr::from_ptr(c_name).to_bytes() };
+                    if name_b.is_empty() || name_b == b"." || name_b == b".." {
+                        continue;
+                    }
+                    let dtype = unsafe { (*dent).d_type };
+                    let (kind_b, cached_meta) = match dtype {
+                        libc::DT_LNK => continue,
+                        libc::DT_DIR => (1u8, None),
+                        libc::DT_REG => (2u8, None),
+                        libc::DT_UNKNOWN => {
+                            let Ok(m) = crate::sys::fstatat_raw_fd(dir_fd, c_name) else {
+                                continue;
+                            };
+                            if m.is_symlink {
+                                continue;
+                            }
+                            let kb = if m.is_dir {
+                                1
+                            } else if m.is_reg {
+                                2
+                            } else {
+                                0
+                            };
+                            (kb, Some(m))
+                        }
+                        _ => (0u8, None),
+                    };
+
+                    dir_acc = dir_acc.wrapping_add(dir_entry_mix64_bytes(name_b, kind_b));
+
+                    if kind_b == 2 {
+                        if !self_rel.is_empty() {
+                            if name_b == b".gitignore" {
+                                has_gitignore = true;
+                                continue;
+                            }
+                            if name_b == b".ignore" {
+                                has_ignore = true;
+                                continue;
+                            }
+                        }
+                        if name_b.ends_with(b".min.js")
+                            || name_b.ends_with(b".bundle.js")
+                            || Lang::from_path_bytes(name_b).is_none()
+                        {
+                            continue;
+                        }
+                    } else if kind_b == 1 {
+                        if is_always_skipped_dir(name_b)
+                            || (name_b[0] == b'.' && name_b != b".github")
+                        {
+                            continue;
+                        }
+                    } else {
+                        continue;
+                    }
+
+                    if name_b.len() <= u16::MAX as usize
+                        && std::str::from_utf8(name_b).is_ok()
+                        && scratch.names.len() + name_b.len() < u32::MAX as usize
+                    {
+                        let off = scratch.names.len() as u32;
+                        scratch.names.extend_from_slice(name_b);
+                        scratch.names.push(0);
+                        scratch.items.push((off, name_b.len() as u16, kind_b, cached_meta));
+                    }
+                }
+                // Release glibc/libc `DIR*` buffer immediately BEFORE any child recursion!
+                unsafe {
+                    libc::closedir(dirp);
+                }
+                if let Some(e) = readdir_failed {
+                    if is_skippable_walk_err(&e) {
+                        visited_dirs.push((self_rel, self_meta, RACY_TAG_UNREADABLE));
+                        return Ok((saved_rules_len, None));
+                    }
+                    return Err(e);
+                }
+
+                let rel_prefix = if self_rel.is_empty() {
+                    String::new()
+                } else {
+                    format!("{self_rel}/")
+                };
+                visited_dirs.push((self_rel, self_meta, fold_dir_acc_to_tag(dir_acc)));
+
+                if has_gitignore {
+                    let ign_rel = format!("{rel_prefix}.gitignore");
+                    if let Some(m) = crate::sys::fstatat_raw_fd(dir_fd, c".gitignore".as_ptr())
+                        .ok()
+                        .filter(|m| m.is_reg)
+                    {
+                        let tag = match load_ignore_rel(
+                            root_h,
+                            &ign_rel,
+                            rel_prefix.as_bytes(),
+                            rules,
+                        ) {
+                            Ok(t) => t,
+                            Err(e) => {
+                                rules.truncate(saved_rules_len);
+                                return Err(e);
+                            }
+                        };
+                        aux_files.push((ign_rel, m, tag));
+                    }
+                }
+                if has_ignore {
+                    let ign_rel = format!("{rel_prefix}.ignore");
+                    if let Some(m) = crate::sys::fstatat_raw_fd(dir_fd, c".ignore".as_ptr())
+                        .ok()
+                        .filter(|m| m.is_reg)
+                    {
+                        let tag =
+                            match load_ignore_rel(root_h, &ign_rel, rel_prefix.as_bytes(), rules) {
+                                Ok(t) => t,
+                                Err(e) => {
+                                    rules.truncate(saved_rules_len);
+                                    return Err(e);
+                                }
+                            };
+                        aux_files.push((ign_rel, m, tag));
+                    }
+                }
+
+                for &(off, nlen, kind_b, cached_meta) in &scratch.items {
+                    let start = off as usize;
+                    let name_b = &scratch.names[start..start + nlen as usize];
+                    let name_str = unsafe { std::str::from_utf8_unchecked(name_b) };
+                    let c_name = unsafe { scratch.names.as_ptr().add(start) as *const libc::c_char };
+
+                    if kind_b == 1 {
+                        let mut child_rel =
+                            String::with_capacity(rel_prefix.len() + name_str.len());
+                        child_rel.push_str(&rel_prefix);
+                        child_rel.push_str(name_str);
+                        if is_ignored_by(rules, child_rel.as_bytes(), true) {
+                            continue;
+                        }
+                        let Some(meta) = cached_meta
+                            .or_else(|| crate::sys::fstatat_raw_fd(dir_fd, c_name).ok())
+                        else {
+                            continue;
+                        };
+                        if meta.is_symlink || !meta.is_dir {
+                            continue;
+                        }
+                        let key = (meta.dev, meta.ino);
+                        if meta.ino != 0 && ancestors.contains(&key) {
+                            visited_dirs.push((child_rel, meta, RACY_TAG_STAT_ONLY));
+                            continue;
+                        }
+                        child_dirs.push(ChildDirWork {
+                            abs_dir: abs_dir.join(name_str),
+                            rel: child_rel,
+                            meta,
+                            key,
+                            depth: depth + 1,
+                        });
+                    } else if kind_b == 2 {
+                        let Some(lang) = Lang::from_path_bytes(name_b) else { continue };
+                        let mut child_rel =
+                            String::with_capacity(rel_prefix.len() + name_str.len());
+                        child_rel.push_str(&rel_prefix);
+                        child_rel.push_str(name_str);
+                        if is_ignored_by(rules, child_rel.as_bytes(), false) {
+                            continue;
+                        }
+                        let Some(meta) = cached_meta
+                            .or_else(|| crate::sys::fstatat_raw_fd(dir_fd, c_name).ok())
+                        else {
+                            continue;
+                        };
+                        if meta.is_reg {
+                            if meta.size <= crate::sys::MAX_SOURCE_FILE_BYTES as u64 {
+                                out.push(DiscoveredFile { rel_slash: child_rel, lang, meta });
+                            } else {
+                                aux_files.push((child_rel, meta, RACY_TAG_STAT_ONLY));
+                            }
+                        }
+                    }
+                }
+
+                // Keep `dir_file` open up to depth 12 so child `openat`s run in 1 VFS hop while
+                // bounding total open FDs across 16 workers to <= 192!
+                let keep_fd = if depth <= 12 && !child_dirs.is_empty() {
+                    Some(dir_file)
+                } else {
+                    None
+                };
+                return Ok((saved_rules_len, keep_fd));
+            } else {
+                unsafe {
+                    libc::close(dup_for_dir);
+                }
+            }
+        }
+    }
+
+    // Portable multi-OS fallback (Windows `FindNextFileW` zero-extra-syscall `entry.metadata()`,
+    // Illumos/Solaris, and any non-`RootDirHandle` environment)
+    let rd = match fs::read_dir(abs_dir) {
+        Ok(r) => r,
+        Err(e) if is_skippable_walk_err(&e) => {
+            visited_dirs.push((self_rel, self_meta, RACY_TAG_UNREADABLE));
+            return Ok((saved_rules_len, None));
+        }
+        Err(e) => return Err(e),
+    };
+
+    let mut entries: Vec<(std::ffi::OsString, fs::FileType, Option<FileMeta>)> =
+        Vec::with_capacity(16);
+    let mut has_gitignore = false;
+    let mut has_ignore = false;
+    let mut dir_acc = 0u64;
+    for entry_res in rd {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(e) if is_skippable_walk_err(&e) => continue,
+            Err(e) => return Err(e),
+        };
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_symlink() {
+            continue;
+        }
+        let fname = entry.file_name();
+        dir_acc = dir_acc.wrapping_add(dir_entry_mix64(&fname, &ft));
+        if !self_rel.is_empty() && ft.is_file() {
+            if fname == ".gitignore" {
+                has_gitignore = true;
+                continue;
+            }
+            if fname == ".ignore" {
+                has_ignore = true;
+                continue;
+            }
+        }
+        #[cfg(not(unix))]
+        let inline_meta = entry
+            .metadata()
+            .ok()
+            .map(|m| crate::sys::file_meta_from_std_meta_non_unix(&m));
+        #[cfg(unix)]
+        let inline_meta = None;
+        entries.push((fname, ft, inline_meta));
+    }
+
+    let rel_prefix = if self_rel.is_empty() { String::new() } else { format!("{self_rel}/") };
+    visited_dirs.push((self_rel, self_meta, fold_dir_acc_to_tag(dir_acc)));
+
+    if has_gitignore {
+        let ign_rel = format!("{rel_prefix}.gitignore");
+        if let Some(m) = root_h.stat_rel_nofollow(&ign_rel).ok().filter(|m| m.is_reg) {
+            let tag = match load_ignore_rel(root_h, &ign_rel, rel_prefix.as_bytes(), rules) {
+                Ok(t) => t,
+                Err(e) => {
+                    rules.truncate(saved_rules_len);
+                    return Err(e);
+                }
+            };
+            aux_files.push((ign_rel, m, tag));
+        }
+    }
+    if has_ignore {
+        let ign_rel = format!("{rel_prefix}.ignore");
+        if let Some(m) = root_h.stat_rel_nofollow(&ign_rel).ok().filter(|m| m.is_reg) {
+            let tag = match load_ignore_rel(root_h, &ign_rel, rel_prefix.as_bytes(), rules) {
+                Ok(t) => t,
+                Err(e) => {
+                    rules.truncate(saved_rules_len);
+                    return Err(e);
+                }
+            };
+            aux_files.push((ign_rel, m, tag));
+        }
+    }
+
+    for (fname, ft, inline_meta) in entries {
+        let Some(name_str) = fname.to_str() else { continue };
+        let name_b = name_str.as_bytes();
+        if name_b.is_empty() {
+            continue;
+        }
+        if ft.is_dir() {
+            if is_always_skipped_dir(name_b) || (name_b[0] == b'.' && name_b != b".github") {
+                continue;
+            }
+            let mut child_rel = String::with_capacity(rel_prefix.len() + name_str.len());
+            child_rel.push_str(&rel_prefix);
+            child_rel.push_str(name_str);
+            if is_ignored_by(rules, child_rel.as_bytes(), true) {
+                continue;
+            }
+            #[allow(unused_mut)]
+            let Some(mut meta) =
+                inline_meta.or_else(|| root_h.stat_rel_nofollow(&child_rel).ok())
+            else {
+                continue;
+            };
+            if meta.is_symlink || !meta.is_dir {
+                continue;
+            }
+            let child_abs = abs_dir.join(name_str);
+            #[cfg(windows)]
+            crate::sys::enrich_dir_identity_win(&child_abs, &mut meta);
+            let key = (meta.dev, meta.ino);
+            if meta.ino != 0 && ancestors.contains(&key) {
+                visited_dirs.push((child_rel, meta, RACY_TAG_STAT_ONLY));
+                continue;
+            }
+            child_dirs.push(ChildDirWork {
+                abs_dir: child_abs,
+                rel: child_rel,
+                meta,
+                key,
+                depth: depth + 1,
+            });
+        } else if ft.is_file() {
+            if name_str.ends_with(".min.js") || name_str.ends_with(".bundle.js") {
+                continue;
+            }
+            let Some(lang) = Lang::from_path_bytes(name_b) else { continue };
+            let mut child_rel = String::with_capacity(rel_prefix.len() + name_str.len());
+            child_rel.push_str(&rel_prefix);
+            child_rel.push_str(name_str);
+            if is_ignored_by(rules, child_rel.as_bytes(), false) {
+                continue;
+            }
+            let Some(meta) = inline_meta.or_else(|| root_h.stat_rel_nofollow(&child_rel).ok())
+            else {
+                continue;
+            };
+            if meta.is_reg {
+                if meta.size <= crate::sys::MAX_SOURCE_FILE_BYTES as u64 {
+                    out.push(DiscoveredFile { rel_slash: child_rel, lang, meta });
+                } else {
+                    aux_files.push((child_rel, meta, RACY_TAG_STAT_ONLY));
+                }
+            }
+        }
+    }
+
+    Ok((saved_rules_len, None))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_dir_rec(
+    root_h: &crate::sys::RootDirHandle,
+    #[cfg(unix)] parent_dir_fd: Option<libc::c_int>,
+    work: ChildDirWork,
+    rules: &mut Vec<IgnoreRule>,
+    ancestors: &mut HashSet<(u64, u64)>,
+    scratch: &mut DirScratch,
+    out: &mut Vec<DiscoveredFile>,
+    visited_dirs: &mut Vec<(String, FileMeta, u32)>,
+    aux_files: &mut Vec<(String, FileMeta, u32)>,
+) -> io::Result<()> {
+    let inserted = work.key.1 != 0 && ancestors.insert(work.key);
+    let mut children = Vec::new();
+    let (saved_rules_len, open_dir_file) = scan_single_dir(
+        root_h,
+        #[cfg(unix)]
+        parent_dir_fd,
+        &work.abs_dir,
+        work.rel,
+        work.meta,
+        work.depth,
+        rules,
+        ancestors,
+        scratch,
+        out,
+        visited_dirs,
+        aux_files,
+        &mut children,
+    )?;
+
+    #[cfg(unix)]
+    let cur_fd = {
+        use std::os::unix::io::AsRawFd;
+        open_dir_file.as_ref().map(|f| f.as_raw_fd())
+    };
+    #[cfg(not(unix))]
+    let _ = &open_dir_file;
+
+    for child in children {
+        if let Err(e) = walk_dir_rec(
+            root_h,
+            #[cfg(unix)]
+            cur_fd,
+            child,
+            rules,
+            ancestors,
+            scratch,
+            out,
+            visited_dirs,
+            aux_files,
+        ) {
+            rules.truncate(saved_rules_len);
+            if inserted {
+                ancestors.remove(&work.key);
+            }
+            return Err(e);
+        }
+    }
+
+    drop(open_dir_file);
+    rules.truncate(saved_rules_len);
+    if inserted {
+        ancestors.remove(&work.key);
+    }
+    Ok(())
+}
+
 /// Walks `ws.root` returning discovered source files, all visited relative directories with their
 /// pre-`read_dir` `FileMeta` stamps + order-independent `dir_listing_tag`, and all ignore stamps.
 pub fn walk_workspace_tree(ws: &WorkspaceInfo) -> io::Result<WalkedWorkspace> {
@@ -868,7 +1547,11 @@ pub fn walk_workspace_tree(ws: &WorkspaceInfo) -> io::Result<WalkedWorkspace> {
         if let Ok(m) = stat_nofollow(&excl)
             && m.is_reg
         {
-            let tag = load_ignore_file(&excl, b"", &mut rules)?;
+            let tag = match read_source_bounded(&excl, 1 << 20) {
+                Ok(b) => parse_ignore_bytes(&b, b"", &mut rules),
+                Err(e) if is_skippable_walk_err(&e) => RACY_TAG_UNREADABLE,
+                Err(e) => return Err(e),
+            };
             git_exclude_metas[0] = Some((m, tag));
         }
     }
@@ -879,7 +1562,11 @@ pub fn walk_workspace_tree(ws: &WorkspaceInfo) -> io::Result<WalkedWorkspace> {
         if let Ok(m) = stat_nofollow(&excl)
             && m.is_reg
         {
-            let tag = load_ignore_file(&excl, b"", &mut rules)?;
+            let tag = match read_source_bounded(&excl, 1 << 20) {
+                Ok(b) => parse_ignore_bytes(&b, b"", &mut rules),
+                Err(e) if is_skippable_walk_err(&e) => RACY_TAG_UNREADABLE,
+                Err(e) => return Err(e),
+            };
             git_exclude_metas[1] = Some((m, tag));
         }
     }
@@ -894,139 +1581,162 @@ pub fn walk_workspace_tree(ws: &WorkspaceInfo) -> io::Result<WalkedWorkspace> {
         if let Ok(m) = root_h.stat_rel_nofollow(root_ign)
             && m.is_reg
         {
-            let tag = load_ignore_file(&ws.root.join(root_ign), b"", &mut rules)?;
+            let tag = load_ignore_rel(&root_h, root_ign, b"", &mut rules)?;
             aux_files.push((root_ign.to_string(), m, tag));
         }
     }
     if let Ok(m) = root_h.stat_rel_nofollow(".gitattributes")
         && m.is_reg
     {
-        let tag = read_source_bounded(&ws.root.join(".gitattributes"), 1 << 20)
-            .map(|b| content_racy_tag31(&b))
+        let mut raw = Vec::new();
+        let tag = root_h
+            .read_rel_bounded_into(".gitattributes", 1 << 20, &mut raw)
+            .map(|()| content_racy_tag31(&raw))
             .unwrap_or(RACY_TAG_UNREADABLE);
         aux_files.push((".gitattributes".to_string(), m, tag));
     }
 
-    // Capture root directory stamp BEFORE `fs::read_dir(&ws.root)`!
-    let root_meta = root_h.stat_rel_nofollow("")?;
-    root_ancestors.insert((root_meta.dev, root_meta.ino));
+    #[allow(unused_mut)]
+    let mut root_meta = root_h.stat_rel_nofollow("")?;
+    #[cfg(windows)]
+    crate::sys::enrich_dir_identity_win(&ws.root, &mut root_meta);
+    if root_meta.ino != 0 {
+        root_ancestors.insert((root_meta.dev, root_meta.ino));
+    }
 
-    let mut top_subdirs: Vec<(PathBuf, String, FileMeta, (u64, u64))> = Vec::new();
-    let rd = fs::read_dir(&ws.root)?;
-    let mut root_dir_acc = 0u64;
-    for entry_res in rd {
-        let entry = match entry_res {
-            Ok(e) => e,
-            Err(e) if is_skippable_walk_err(&e) => continue,
-            Err(e) => return Err(e),
-        };
-        let Ok(ft) = entry.file_type() else { continue };
-        if ft.is_symlink() {
-            continue;
-        }
-        let fname = entry.file_name();
-        root_dir_acc = root_dir_acc.wrapping_add(dir_entry_mix64(&fname, &ft));
-        let Some(name_str) = fname.to_str() else { continue };
-        let name_b = name_str.as_bytes();
-        if name_b.is_empty() {
-            continue;
-        }
-        if ft.is_dir() {
-            if is_always_skipped_dir(name_b) || (name_b[0] == b'.' && name_b != b".github") {
-                continue;
+    let mut scratch = DirScratch::default();
+    let mut root_children = Vec::new();
+    let (_, root_open_fd) = scan_single_dir(
+        &root_h,
+        #[cfg(unix)]
+        None,
+        &ws.root,
+        String::new(),
+        root_meta,
+        0,
+        &mut rules,
+        &root_ancestors,
+        &mut scratch,
+        &mut out,
+        &mut visited_dirs,
+        &mut aux_files,
+        &mut root_children,
+    )?;
+    drop(root_open_fd);
+
+    let target_threads = crate::sys::worker_threads();
+    let target_frontier = (target_threads * 3).max(8);
+
+    let mut frontier: Vec<FrontierTask> = root_children
+        .into_iter()
+        .map(|dir| FrontierTask {
+            dir,
+            rules: rules.clone(),
+            ancestors: root_ancestors.clone(),
+        })
+        .collect();
+
+    // Multi-level BFS frontier expansion: when a repository nests everything inside a single
+    // `src/`, `packages/`, or `crates/` directory (`frontier.len() == 1`), expand up to 4 levels
+    // until `frontier.len() >= target_threads * 3` so ALL CPU cores walk subtrees in parallel!
+    if target_threads > 1 {
+        for _bfs_level in 0..4 {
+            if frontier.is_empty() || frontier.len() >= target_frontier {
+                break;
             }
-            if is_ignored_by(&rules, name_b, true) {
-                continue;
-            }
-            let Ok(meta) = root_h.stat_rel_nofollow(name_str) else { continue };
-            if meta.is_symlink || !meta.is_dir {
-                continue;
-            }
-            let key = (meta.dev, meta.ino);
-            if key == (0, 0) || !root_ancestors.contains(&key) {
-                top_subdirs.push((entry.path(), name_str.to_string(), meta, key));
-            } else {
-                visited_dirs.push((name_str.to_string(), meta, RACY_TAG_STAT_ONLY));
-            }
-        } else if ft.is_file() {
-            if name_str.ends_with(".min.js") || name_str.ends_with(".bundle.js") {
-                continue;
-            }
-            let Some(lang) = Lang::from_path_bytes(name_b) else { continue };
-            if is_ignored_by(&rules, name_b, false) {
-                continue;
-            }
-            let Ok(meta) = root_h.stat_rel_nofollow(name_str) else { continue };
-            if meta.is_reg {
-                if meta.size <= crate::sys::MAX_SOURCE_FILE_BYTES as u64 {
-                    out.push(DiscoveredFile { rel_slash: name_str.to_string(), lang, meta });
-                } else {
-                    aux_files.push((name_str.to_string(), meta, RACY_TAG_STAT_ONLY));
+            let mut next_frontier = Vec::with_capacity(frontier.len() * 4);
+            for mut task in frontier {
+                if task.dir.key.1 != 0 {
+                    task.ancestors.insert(task.dir.key);
+                }
+                let mut kids = Vec::new();
+                let (_, open_f) = scan_single_dir(
+                    &root_h,
+                    #[cfg(unix)]
+                    None,
+                    &task.dir.abs_dir,
+                    task.dir.rel,
+                    task.dir.meta,
+                    task.dir.depth,
+                    &mut task.rules,
+                    &task.ancestors,
+                    &mut scratch,
+                    &mut out,
+                    &mut visited_dirs,
+                    &mut aux_files,
+                    &mut kids,
+                )?;
+                drop(open_f);
+                let klen = kids.len();
+                for (idx, kid) in kids.into_iter().enumerate() {
+                    if idx + 1 == klen {
+                        next_frontier.push(FrontierTask {
+                            dir: kid,
+                            rules: std::mem::take(&mut task.rules),
+                            ancestors: std::mem::take(&mut task.ancestors),
+                        });
+                    } else {
+                        next_frontier.push(FrontierTask {
+                            dir: kid,
+                            rules: task.rules.clone(),
+                            ancestors: task.ancestors.clone(),
+                        });
+                    }
                 }
             }
+            frontier = next_frontier;
         }
     }
-    visited_dirs.push((String::new(), root_meta, fold_dir_acc_to_tag(root_dir_acc)));
 
-    if top_subdirs.len() <= 1 {
-        for (sub_abs, sub_name, sub_meta, key) in top_subdirs {
-            let mut anc = root_ancestors.clone();
-            if key != (0, 0) {
-                anc.insert(key);
-            }
-            let mut r = rules.clone();
-            let sub_prefix = format!("{sub_name}/");
+    if frontier.len() <= 1 || target_threads <= 1 {
+        for mut task in frontier {
             walk_dir_rec(
                 &root_h,
-                &sub_abs,
-                sub_name,
-                sub_meta,
-                &sub_prefix,
-                1,
-                &mut r,
-                &mut anc,
+                #[cfg(unix)]
+                None,
+                task.dir,
+                &mut task.rules,
+                &mut task.ancestors,
+                &mut scratch,
                 &mut out,
                 &mut visited_dirs,
                 &mut aux_files,
             )?;
         }
     } else {
-        let helpers = crate::sys::worker_threads().min(top_subdirs.len()).saturating_sub(1);
+        let helpers = target_threads.min(frontier.len()).saturating_sub(1);
         let next = std::sync::atomic::AtomicUsize::new(0);
-        let base_rules = &rules;
-        let base_anc = &root_ancestors;
-        let subs_ref = &top_subdirs;
+        let frontier_slots: Vec<std::sync::Mutex<Option<FrontierTask>>> =
+            frontier.into_iter().map(|t| std::sync::Mutex::new(Some(t))).collect();
+        let slots_ref = &frontier_slots;
         let root_ref = &root_h;
+
         type SubWalkPart = io::Result<(
             Vec<DiscoveredFile>,
             Vec<(String, FileMeta, u32)>,
             Vec<(String, FileMeta, u32)>,
         )>;
         let run_walk_worker = || -> SubWalkPart {
-            let mut f_out = Vec::new();
-            let mut d_out = Vec::new();
+            let mut f_out = Vec::with_capacity(256);
+            let mut d_out = Vec::with_capacity(32);
             let mut a_out = Vec::new();
+            let mut w_scratch = DirScratch::default();
             loop {
                 let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if idx >= subs_ref.len() {
+                if idx >= slots_ref.len() {
                     break;
                 }
-                let (sub_abs, sub_name, sub_meta, key) = &subs_ref[idx];
-                let mut anc = base_anc.clone();
-                if *key != (0, 0) {
-                    anc.insert(*key);
-                }
-                let mut r = base_rules.clone();
-                let sub_prefix = format!("{sub_name}/");
+                let Some(mut task) = slots_ref[idx].lock().ok().and_then(|mut g| g.take()) else {
+                    continue;
+                };
                 walk_dir_rec(
                     root_ref,
-                    sub_abs,
-                    sub_name.clone(),
-                    *sub_meta,
-                    &sub_prefix,
-                    1,
-                    &mut r,
-                    &mut anc,
+                    #[cfg(unix)]
+                    None,
+                    task.dir,
+                    &mut task.rules,
+                    &mut task.ancestors,
+                    &mut w_scratch,
                     &mut f_out,
                     &mut d_out,
                     &mut a_out,
@@ -1071,181 +1781,11 @@ pub fn walk_workspace_tree(ws: &WorkspaceInfo) -> io::Result<WalkedWorkspace> {
     Ok(WalkedWorkspace { files: out, dirs: visited_dirs, aux_files, git_exclude_metas })
 }
 
-#[inline]
-fn is_ignored_by(rules: &[IgnoreRule], rel_slash: &[u8], is_dir: bool) -> bool {
-    for r in rules.iter().rev() {
-        if r.matches(rel_slash, is_dir) {
-            return !r.negated;
-        }
-    }
-    false
-}
-
-#[allow(clippy::too_many_arguments)]
-fn walk_dir_rec(
-    root_h: &crate::sys::RootDirHandle,
-    abs_dir: &Path,
-    self_rel: String,
-    self_meta: FileMeta,
-    rel_prefix: &str,
-    depth: usize,
-    rules: &mut Vec<IgnoreRule>,
-    ancestors: &mut HashSet<(u64, u64)>,
-    out: &mut Vec<DiscoveredFile>,
-    visited_dirs: &mut Vec<(String, FileMeta, u32)>,
-    aux_files: &mut Vec<(String, FileMeta, u32)>,
-) -> io::Result<()> {
-    if depth > 40 {
-        visited_dirs.push((self_rel, self_meta, RACY_TAG_STAT_ONLY));
-        return Ok(());
-    }
-    let rd = match fs::read_dir(abs_dir) {
-        Ok(r) => r,
-        Err(e) if is_skippable_walk_err(&e) => {
-            visited_dirs.push((self_rel, self_meta, RACY_TAG_UNREADABLE));
-            return Ok(());
-        }
-        Err(e) => return Err(e),
-    };
-
-    // Single `getdents64` pass: detect `.gitignore`/`.ignore` via free `d_type` without speculative failed opens!
-    let mut entries: Vec<(std::ffi::OsString, fs::FileType)> = Vec::with_capacity(16);
-    let mut has_gitignore = false;
-    let mut has_ignore = false;
-    let mut dir_acc = 0u64;
-    for entry_res in rd {
-        let entry = match entry_res {
-            Ok(e) => e,
-            Err(e) if is_skippable_walk_err(&e) => continue,
-            Err(e) => return Err(e),
-        };
-        let Ok(ft) = entry.file_type() else { continue };
-        if ft.is_symlink() {
-            continue;
-        }
-        let fname = entry.file_name();
-        dir_acc = dir_acc.wrapping_add(dir_entry_mix64(&fname, &ft));
-        if ft.is_file() {
-            if fname == ".gitignore" {
-                has_gitignore = true;
-                continue;
-            }
-            if fname == ".ignore" {
-                has_ignore = true;
-                continue;
-            }
-        }
-        entries.push((fname, ft));
-    }
-    visited_dirs.push((self_rel, self_meta, fold_dir_acc_to_tag(dir_acc)));
-
-    let saved_rules_len = rules.len();
-    if has_gitignore {
-        let ign_rel = format!("{rel_prefix}.gitignore");
-        let ign_meta = root_h.stat_rel_nofollow(&ign_rel).ok().filter(|m| m.is_reg);
-        let tag = match load_ignore_file(&abs_dir.join(".gitignore"), rel_prefix.as_bytes(), rules)
-        {
-            Ok(t) => t,
-            Err(e) => {
-                rules.truncate(saved_rules_len);
-                return Err(e);
-            }
-        };
-        if let Some(m) = ign_meta {
-            aux_files.push((ign_rel, m, tag));
-        }
-    }
-    if has_ignore {
-        let ign_rel = format!("{rel_prefix}.ignore");
-        let ign_meta = root_h.stat_rel_nofollow(&ign_rel).ok().filter(|m| m.is_reg);
-        let tag = match load_ignore_file(&abs_dir.join(".ignore"), rel_prefix.as_bytes(), rules) {
-            Ok(t) => t,
-            Err(e) => {
-                rules.truncate(saved_rules_len);
-                return Err(e);
-            }
-        };
-        if let Some(m) = ign_meta {
-            aux_files.push((ign_rel, m, tag));
-        }
-    }
-
-    for (fname, ft) in entries {
-        let Some(name_str) = fname.to_str() else { continue };
-        let name_b = name_str.as_bytes();
-        if name_b.is_empty() {
-            continue;
-        }
-        if ft.is_dir() {
-            if is_always_skipped_dir(name_b) || (name_b[0] == b'.' && name_b != b".github") {
-                continue;
-            }
-            let mut child_rel = String::with_capacity(rel_prefix.len() + name_str.len() + 1);
-            child_rel.push_str(rel_prefix);
-            child_rel.push_str(name_str);
-            if is_ignored_by(rules, child_rel.as_bytes(), true) {
-                continue;
-            }
-            // Capture directory stamp BEFORE `walk_dir_rec` calls `fs::read_dir`!
-            let Ok(meta) = root_h.stat_rel_nofollow(&child_rel) else { continue };
-            if meta.is_symlink || !meta.is_dir {
-                continue;
-            }
-            let key = (meta.dev, meta.ino);
-            if key != (0, 0) && !ancestors.insert(key) {
-                visited_dirs.push((child_rel, meta, RACY_TAG_STAT_ONLY));
-                continue;
-            }
-            let child_self_rel = child_rel.clone();
-            child_rel.push('/');
-            walk_dir_rec(
-                root_h,
-                &abs_dir.join(name_str),
-                child_self_rel,
-                meta,
-                &child_rel,
-                depth + 1,
-                rules,
-                ancestors,
-                out,
-                visited_dirs,
-                aux_files,
-            )?;
-            if key != (0, 0) {
-                ancestors.remove(&key);
-            }
-        } else if ft.is_file() {
-            if name_str.ends_with(".min.js") || name_str.ends_with(".bundle.js") {
-                continue;
-            }
-            let Some(lang) = Lang::from_path_bytes(name_b) else { continue };
-            let mut child_rel = String::with_capacity(rel_prefix.len() + name_str.len());
-            child_rel.push_str(rel_prefix);
-            child_rel.push_str(name_str);
-            if is_ignored_by(rules, child_rel.as_bytes(), false) {
-                continue;
-            }
-            let Ok(meta) = root_h.stat_rel_nofollow(&child_rel) else { continue };
-            if meta.is_reg {
-                if meta.size <= crate::sys::MAX_SOURCE_FILE_BYTES as u64 {
-                    out.push(DiscoveredFile { rel_slash: child_rel, lang, meta });
-                } else {
-                    aux_files.push((child_rel, meta, RACY_TAG_STAT_ONLY));
-                }
-            }
-        }
-    }
-
-    rules.truncate(saved_rules_len);
-    Ok(())
-}
-
 fn config_has_untrusted_exec_hooks(dir: &Path) -> bool {
     for name in ["config", "config.worktree"] {
         let cfg = match read_source_bounded(&dir.join(name), 256 * 1024) {
             Ok(b) => b,
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            // Fail closed on symlinks (`ELOOP`), `> 256 KiB` configs, or unreadable permissions!
             Err(_) => return true,
         };
         let lower: Vec<u8> = cfg.iter().map(|b| b.to_ascii_lowercase()).collect();
@@ -1287,8 +1827,6 @@ pub fn git_dirty_paths(ws: &WorkspaceInfo) -> HashSet<String> {
     let Some(gd) = &ws.git_dir else {
         return dirty;
     };
-    // Security: ONLY spawn `git` when BOTH `gd` and `common_git_dir` are verified Git directories
-    // owned by the current user and free of arbitrary-exec config hooks (`filter`, `include`, `promisor`, etc.)!
     if let Some(cd) = ws.common_git_dir.as_deref()
         && stat_nofollow(&gd.join("HEAD")).is_ok_and(|m| m.is_reg)
         && cd.join("objects").is_dir()
@@ -1298,8 +1836,6 @@ pub fn git_dirty_paths(ws: &WorkspaceInfo) -> HashSet<String> {
         && !config_has_untrusted_exec_hooks(gd)
         && !config_has_untrusted_exec_hooks(cd)
     {
-        // Sanitize inherited Git hook environment variables (`GIT_INDEX_FILE`, `GIT_DIR`, etc.)
-        // when targeting a different repository so pre-commit hooks never cross-contaminate!
         let keep_index_env = std::env::var_os("GIT_INDEX_FILE").is_some_and(|idx_os| {
             let p = Path::new(&idx_os);
             let full = if p.is_absolute() { p.to_path_buf() } else { ws.root.join(p) };
@@ -1323,7 +1859,7 @@ pub fn git_dirty_paths(ws: &WorkspaceInfo) -> HashSet<String> {
             .env("GIT_COMMON_DIR", cd)
             .env("GIT_NO_LAZY_FETCH", "1")
             .env("GIT_TERMINAL_PROMPT", "0")
-            .args(["-c", "core.fsmonitor=false", "--no-optional-locks", "--git-dir"])
+            .args(["-c", "core.fsmonitor=", "--no-optional-locks", "--git-dir"])
             .arg(gd)
             .arg("--work-tree")
             .arg(&ws.root)
@@ -1341,7 +1877,6 @@ pub fn git_dirty_paths(ws: &WorkspaceInfo) -> HashSet<String> {
                 if let Ok(s) = std::str::from_utf8(path_bytes) {
                     dirty.insert(s.replace('\\', "/"));
                 }
-                // In `-z` format, `R` (rename) and `C` (copy) follow with a second NUL-terminated `orig_path`
                 if (matches!(xy[0], b'R' | b'C') || matches!(xy[1], b'R' | b'C'))
                     && let Some(orig) = fields.next()
                     && !orig.is_empty()
@@ -1354,7 +1889,6 @@ pub fn git_dirty_paths(ws: &WorkspaceInfo) -> HashSet<String> {
         }
     }
 
-    // Pure-Rust fallback if `git` binary is unavailable or repository config is untrusted
     if let Some(gi) = parse_git_index(gd, ws.common_git_dir.as_deref())
         && let Ok(files) = walk_workspace_files(ws)
     {

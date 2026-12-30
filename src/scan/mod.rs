@@ -1,6 +1,7 @@
 //! Multi-language SIMD structural scanner entrypoint and reusable per-worker scratch state.
 
 pub mod lang_brace;
+pub mod lang_cpp;
 pub mod lang_py_sql;
 pub mod lang_ts_jvm;
 pub mod lex;

@@ -131,13 +131,11 @@ TARGET=""
 case "${OS}" in
   Linux)
     case "${ARCH}" in
-      x86_64|amd64)       TARGET="x86_64-unknown-linux-musl" ;;
-      aarch64|arm64)      TARGET="aarch64-unknown-linux-musl" ;;
-      i686|i586|i386|x86)
-        if ! (ldd --version 2>&1 | grep -qi musl) && [ ! -e /lib/ld-musl-i386.so.1 ]; then
-          TARGET="i686-unknown-linux-gnu"
-        fi
-        ;;
+      x86_64|amd64)              TARGET="x86_64-unknown-linux-musl" ;;
+      aarch64|arm64)             TARGET="aarch64-unknown-linux-musl" ;;
+      i686|i586|i386|x86)        TARGET="i686-unknown-linux-musl" ;;
+      armv7l|armv7hf|armhf)      TARGET="armv7-unknown-linux-musleabihf" ;;
+      riscv64)                   TARGET="riscv64gc-unknown-linux-musl" ;;
     esac
     ;;
   Darwin)
