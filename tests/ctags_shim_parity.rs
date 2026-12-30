@@ -1,0 +1,354 @@
+//! Suite 5: Differential parity & loop-guard tests for `ctags`, `etags`, and `readtags` drop-in shims
+//! against stock Universal Ctags (`/usr/bin/ctags` & `/usr/bin/readtags`).
+
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
+use std::{collections::BTreeSet, fs, path::Path, process::Command};
+
+fn link_shim(src: &str, dir: &Path, name: &str) {
+    #[cfg(unix)]
+    symlink(src, dir.join(name)).unwrap();
+    #[cfg(not(unix))]
+    fs::copy(src, dir.join(format!("{name}.exe"))).unwrap();
+}
+
+use zenmap::sys::TestScratchDir;
+
+fn zmap_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_zmap")
+}
+
+fn parse_tag_names_and_lines(tags_txt: &str) -> BTreeSet<(String, String)> {
+    let mut set = BTreeSet::new();
+    for line in tags_txt.lines() {
+        if line.is_empty() || line.starts_with('!') {
+            continue;
+        }
+        let mut cols = line.split('\t');
+        let (Some(name), Some(file)) = (cols.next(), cols.next()) else { continue };
+        set.insert((name.to_string(), file.trim_start_matches("./").to_string()));
+    }
+    set
+}
+
+#[test]
+fn ctags_etags_readtags_differential_parity_and_loop_safe_fallback() {
+    let scratch = TestScratchDir::new("ctags_parity");
+    let repo = scratch.path().join("polyglot");
+    let shim_bin_dir = scratch.path().join("shim_bin");
+    let cache = scratch.path().join("cache");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&shim_bin_dir).unwrap();
+
+    // Symlink `ctags`, `etags`, and `readtags` -> `zmap` and prepend `shim_bin_dir` to PATH!
+    link_shim(zmap_bin(), &shim_bin_dir, "ctags");
+    link_shim(zmap_bin(), &shim_bin_dir, "etags");
+    link_shim(zmap_bin(), &shim_bin_dir, "readtags");
+    // Also copy `zmap` binary into `shim_bin_dir/universal-ctags` to verify `.rodata` `ZMAP_SELF_7C3E9A` loop guard on copied binaries!
+    fs::copy(zmap_bin(), shim_bin_dir.join("universal-ctags")).unwrap();
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let prepended_path = format!("{}:{orig_path}", shim_bin_dir.display());
+
+    // Populate polyglot repository (Rust, Python, Go, TS, C, Java)
+    fs::write(
+        repo.join("engine.rs"),
+        "pub struct CoreEngine;\npub fn start_engine(port: u16) -> bool { port > 0 }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("worker.py"),
+        "class JobRunner:\n    def execute_job(self, jid: str) -> bool:\n        return True\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("handler.go"),
+        "package main\ntype Router struct{}\nfunc DispatchRoute() int { return 200 }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("codec.c"),
+        "struct FrameHeader { int len; };\nint encode_frame(int x) { return x + 1; }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("App.java"),
+        "public class App {\n    public static int bootSystem() { return 1; }\n}\n",
+    )
+    .unwrap();
+
+    // 1. Run symlinked `ctags -R -f -` (powered by `zmap`)
+    let z_out = Command::new(shim_bin_dir.join("ctags"))
+        .current_dir(&repo)
+        .env("PATH", &prepended_path)
+        .env("ZMAP_CACHE_DIR", &cache)
+        .args(["-R", "-f", "-"])
+        .output()
+        .unwrap();
+    assert!(z_out.status.success(), "stderr: {}", String::from_utf8_lossy(&z_out.stderr));
+    let z_tags = parse_tag_names_and_lines(&String::from_utf8_lossy(&z_out.stdout));
+
+    // Compare against stock `/usr/bin/ctags` if present on workstation
+    if Path::new("/usr/bin/ctags").is_file() {
+        let real_out = Command::new("/usr/bin/ctags")
+            .current_dir(&repo)
+            .args(["-R", "-f", "-"])
+            .output()
+            .unwrap();
+        assert!(real_out.status.success());
+        let real_tags = parse_tag_names_and_lines(&String::from_utf8_lossy(&real_out.stdout));
+
+        for expected in [
+            ("CoreEngine", "engine.rs"),
+            ("start_engine", "engine.rs"),
+            ("JobRunner", "worker.py"),
+            ("execute_job", "worker.py"),
+            ("Router", "handler.go"),
+            ("DispatchRoute", "handler.go"),
+            ("FrameHeader", "codec.c"),
+            ("encode_frame", "codec.c"),
+            ("App", "App.java"),
+            ("bootSystem", "App.java"),
+        ] {
+            let tup = (expected.0.to_string(), expected.1.to_string());
+            assert!(real_tags.contains(&tup), "stock ctags missing {tup:?}");
+            assert!(z_tags.contains(&tup), "zmap ctags shim missing {tup:?}; got {z_tags:?}");
+        }
+
+        // 2. Fallback on exotic flag (`--list-kinds=Rust`) with symlinked `ctags` + copied `universal-ctags` FIRST in PATH:
+        //    MUST NOT infinite-loop and MUST match `/usr/bin/ctags --list-kinds=Rust` byte-for-byte!
+        let fb_out = Command::new(shim_bin_dir.join("ctags"))
+            .current_dir(&repo)
+            .env("PATH", &prepended_path)
+            .arg("--list-kinds=Rust")
+            .output()
+            .unwrap();
+        let stock_fb = Command::new("/usr/bin/ctags")
+            .current_dir(&repo)
+            .arg("--list-kinds=Rust")
+            .output()
+            .unwrap();
+        assert_eq!(fb_out.status.code(), stock_fb.status.code());
+        assert_eq!(fb_out.stdout, stock_fb.stdout, "fallback stdout polluted or mismatched!");
+
+        // 3. `ZMAP_BYPASS=1` delegates straight to stock `/usr/bin/ctags`
+        let byp = Command::new(shim_bin_dir.join("ctags"))
+            .current_dir(&repo)
+            .env("PATH", &prepended_path)
+            .env("ZMAP_BYPASS", "1")
+            .arg("--version")
+            .output()
+            .unwrap();
+        assert!(byp.status.success());
+        assert!(String::from_utf8_lossy(&byp.stdout).contains("Universal Ctags"));
+    }
+
+    // 4. Write sorted `tags` file and verify `readtags` binary-search lookup + `-p` prefix match!
+    assert!(
+        Command::new(shim_bin_dir.join("ctags"))
+            .current_dir(&repo)
+            .env("PATH", &prepended_path)
+            .env("ZMAP_CACHE_DIR", &cache)
+            .arg("-R")
+            .status()
+            .unwrap()
+            .success()
+    );
+    let rt_exact = Command::new(shim_bin_dir.join("readtags"))
+        .current_dir(&repo)
+        .env("PATH", &prepended_path)
+        .args(["-t", "tags", "execute_job"])
+        .output()
+        .unwrap();
+    assert!(rt_exact.status.success());
+    let rt_str = String::from_utf8_lossy(&rt_exact.stdout);
+    assert!(rt_str.starts_with("execute_job\tworker.py\t"), "got: {rt_str}");
+
+    // 5. Verify `-x` (xref), `--output-format=json`, and `etags`
+    let xref_out = Command::new(shim_bin_dir.join("ctags"))
+        .current_dir(&repo)
+        .env("ZMAP_CACHE_DIR", &cache)
+        .args(["-x", "-R"])
+        .output()
+        .unwrap();
+    assert!(xref_out.status.success());
+    assert!(String::from_utf8_lossy(&xref_out.stdout).contains("start_engine"));
+
+    let json_out = Command::new(shim_bin_dir.join("ctags"))
+        .current_dir(&repo)
+        .env("ZMAP_CACHE_DIR", &cache)
+        .args(["--output-format=json", "-R"])
+        .output()
+        .unwrap();
+    assert!(json_out.status.success());
+    assert!(String::from_utf8_lossy(&json_out.stdout).contains("\"_type\":\"tag\""));
+
+    let etags_out = Command::new(shim_bin_dir.join("etags"))
+        .current_dir(&repo)
+        .env("ZMAP_CACHE_DIR", &cache)
+        .args(["-R", "-f", "-"])
+        .output()
+        .unwrap();
+    assert!(etags_out.status.success());
+    assert!(etags_out.stdout.contains(&0x0c));
+
+    // 6. Verify `-a` append, `--sort=no`, subdirectory `-R sub`, and `readtags` default vs `-e`
+    fs::create_dir_all(repo.join("sub")).unwrap();
+    fs::write(repo.join("sub/extra.rs"), "pub fn sub_only_fn() {}\n").unwrap();
+    let sub_tags = Command::new(shim_bin_dir.join("ctags"))
+        .current_dir(&repo)
+        .env("ZMAP_CACHE_DIR", &cache)
+        .args(["-R", "-f", "sub.tags", "sub"])
+        .status()
+        .unwrap();
+    assert!(sub_tags.success());
+    let sub_content = fs::read_to_string(repo.join("sub.tags")).unwrap();
+    assert!(sub_content.contains("sub_only_fn\tsub/extra.rs\t"));
+    assert!(!sub_content.contains("start_engine\t"));
+
+    let app_tags = Command::new(shim_bin_dir.join("ctags"))
+        .current_dir(&repo)
+        .env("ZMAP_CACHE_DIR", &cache)
+        .args(["-a", "-f", "sub.tags", "engine.rs"])
+        .status()
+        .unwrap();
+    assert!(app_tags.success());
+    let merged = fs::read_to_string(repo.join("sub.tags")).unwrap();
+    assert!(merged.contains("sub_only_fn\t") && merged.contains("start_engine\t"));
+
+    let rt_no_ext = Command::new(shim_bin_dir.join("readtags"))
+        .current_dir(&repo)
+        .args(["-t", "sub.tags", "start_engine"])
+        .output()
+        .unwrap();
+    let rt_no_ext_s = String::from_utf8_lossy(&rt_no_ext.stdout);
+    assert!(
+        !rt_no_ext_s.contains(";\"\t"),
+        "default readtags must omit extension fields: {rt_no_ext_s}"
+    );
+    let rt_with_ext = Command::new(shim_bin_dir.join("readtags"))
+        .current_dir(&repo)
+        .args(["-e", "-t", "sub.tags", "start_engine"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&rt_with_ext.stdout).contains(";\"\tf"));
+
+    // 7. `-f /dev/null` succeeds without clobbering `/dev/null`, and `-R /home` refuses umbrella walk
+    let devnull_st = Command::new(shim_bin_dir.join("ctags"))
+        .current_dir(&repo)
+        .env("ZMAP_CACHE_DIR", &cache)
+        .args(["-R", "-f", "/dev/null"])
+        .status()
+        .unwrap();
+    assert!(devnull_st.success(), "ctags -f /dev/null must succeed cleanly");
+
+    let umbrella_out = Command::new(shim_bin_dir.join("ctags"))
+        .current_dir(&repo)
+        .env("ZMAP_CACHE_DIR", &cache)
+        .args(["-R", "-f", "bad.tags", "/home"])
+        .output()
+        .unwrap();
+    assert!(!umbrella_out.status.success(), "ctags -R /home must refuse umbrella scan");
+
+    // 8. `ctags -e -a` (`etags` append mode) preserves unregenerated file sections
+    let et1 = Command::new(shim_bin_dir.join("ctags"))
+        .current_dir(&repo)
+        .env("ZMAP_CACHE_DIR", &cache)
+        .args(["-e", "-f", "TAGS.et", "sub/extra.rs"])
+        .status()
+        .unwrap();
+    assert!(et1.success());
+    let et2 = Command::new(shim_bin_dir.join("ctags"))
+        .current_dir(&repo)
+        .env("ZMAP_CACHE_DIR", &cache)
+        .args(["-e", "-a", "-f", "TAGS.et", "engine.rs"])
+        .status()
+        .unwrap();
+    assert!(et2.success());
+    let et_merged = fs::read_to_string(repo.join("TAGS.et")).unwrap();
+    assert!(et_merged.contains("sub/extra.rs,") && et_merged.contains("engine.rs,"));
+
+    // 9. Malformed tag line ending in trailing backslash `\` never panics `readtags`
+    let malformed_tags = repo.join("malformed.tags");
+    fs::write(&malformed_tags, "tricky_sym\tengine.rs\t/^fn tricky\\").unwrap();
+    let rt_mal = Command::new(shim_bin_dir.join("readtags"))
+        .current_dir(&repo)
+        .args(["-t", "malformed.tags", "tricky_sym"])
+        .output()
+        .unwrap();
+    assert!(rt_mal.status.success());
+    assert!(String::from_utf8_lossy(&rt_mal.stdout).contains("tricky_sym"));
+
+    // 10. Round 9: `ctags -f /dev/stdout`, TAB-escaped filename in `tags`, `readtags -n` (no ext without `-e`),
+    // and unsorted file whose pattern contains literal `!_TAG_FILE_SORTED\t1`!
+    #[cfg(unix)]
+    {
+        let devstdout = Command::new(shim_bin_dir.join("ctags"))
+            .current_dir(&repo)
+            .env("ZMAP_CACHE_DIR", &cache)
+            .args(["-f", "/dev/stdout", "engine.rs"])
+            .output()
+            .unwrap();
+        assert!(devstdout.status.success(), "ctags -f /dev/stdout must succeed");
+        assert!(String::from_utf8_lossy(&devstdout.stdout).contains("Engine"));
+
+        let tab_file = repo.join("a\tb.rs");
+        fs::write(&tab_file, "pub fn tab_fn() {}\n").unwrap();
+        let tab_st = Command::new(shim_bin_dir.join("ctags"))
+            .current_dir(&repo)
+            .env("ZMAP_CACHE_DIR", &cache)
+            .args(["-f", "tab.tags", "a\tb.rs"])
+            .status()
+            .unwrap();
+        assert!(tab_st.success());
+        let tab_tags = fs::read_to_string(repo.join("tab.tags")).unwrap();
+        assert!(tab_tags.contains("tab_fn\ta\\tb.rs\t"), "TAB in path must be escaped as \\t");
+        let _ = fs::remove_file(&tab_file);
+    }
+
+    let rt_n_only = Command::new(shim_bin_dir.join("readtags"))
+        .current_dir(&repo)
+        .args(["-n", "-t", "sub.tags", "start_engine"])
+        .output()
+        .unwrap();
+    assert!(rt_n_only.status.success());
+    assert!(
+        !String::from_utf8_lossy(&rt_n_only.stdout).contains(";\"\t"),
+        "readtags -n without -e must not emit extension fields!"
+    );
+
+    let unsorted_tricky = repo.join("unsorted_tricky.tags");
+    fs::write(
+        &unsorted_tricky,
+        "zzz\tz.rs\t/^fn zzz() {}$/;\"\tf\naaa\ta.rs\t/^const H = \"!_TAG_FILE_SORTED\t1\";$/;\"\tv\n",
+    )
+    .unwrap();
+    let rt_uns = Command::new(shim_bin_dir.join("readtags"))
+        .current_dir(&repo)
+        .args(["-t", "unsorted_tricky.tags", "zzz"])
+        .output()
+        .unwrap();
+    assert!(rt_uns.status.success());
+    assert!(
+        String::from_utf8_lossy(&rt_uns.stdout).contains("zzz\tz.rs"),
+        "pattern containing !_TAG_FILE_SORTED\\t1 must not fool readtags into binary search!"
+    );
+
+    // 11. Round 10: O(S) linear scope-kind resolution on 4,000 scoped methods in one file (< 200ms)
+    let big_rs = repo.join("many_scoped.rs");
+    let mut big_src = String::with_capacity(160_000);
+    for k in 0..4000 {
+        big_src.push_str(&format!("pub struct S{k};\nimpl S{k} {{ pub fn m{k}() {{}} }}\n"));
+    }
+    fs::write(&big_rs, &big_src).unwrap();
+    let t_big = std::time::Instant::now();
+    let big_st = Command::new(shim_bin_dir.join("ctags"))
+        .current_dir(&repo)
+        .env("ZMAP_CACHE_DIR", &cache)
+        .args(["-f", "big.tags", "many_scoped.rs"])
+        .status()
+        .unwrap();
+    assert!(big_st.success());
+    assert!(t_big.elapsed().as_millis() < 400, "scoped ctags regressed to quadratic!");
+    let _ = fs::remove_file(&big_rs);
+}

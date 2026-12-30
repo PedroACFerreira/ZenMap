@@ -1,0 +1,386 @@
+//! Suite 6: Reversible coding-agent harness wiring (`--audit-agents --fix`, `--unwire-agents`),
+//! redacted local-only telemetry (`--telemetry`, `--stats`), `--doctor`, `--verify`, and `--bench`.
+
+use std::{fs, process::Command};
+
+use zenmap::sys::TestScratchDir;
+
+fn zmap_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_zmap")
+}
+
+#[test]
+fn agent_wiring_is_selective_idempotent_and_cleanly_reversible() {
+    let scratch = TestScratchDir::new("agent_wiring");
+    let fake_home = scratch.path().join("home");
+    let cache = scratch.path().join("cache");
+
+    // Simulate installed Claude Code, Codex, Cursor, and Grok Build (leave OpenCode/Raptor absent)
+    fs::create_dir_all(fake_home.join(".claude")).unwrap();
+    fs::create_dir_all(fake_home.join(".codex")).unwrap();
+    fs::create_dir_all(fake_home.join(".cursor")).unwrap();
+    fs::create_dir_all(fake_home.join(".grok")).unwrap();
+
+    // No trailing newline on `CLAUDE.md` — must still round-trip byte-for-byte on `--unwire-agents`!
+    let orig_claude_md = "# User Custom Claude Rules\nAlways keep code clean.";
+    let orig_grok_md = "# Canonical Grok Rules\nNever touch this file.\n";
+    fs::write(fake_home.join(".claude/CLAUDE.md"), orig_claude_md).unwrap();
+    fs::write(fake_home.join(".grok/AGENTS.md"), orig_grok_md).unwrap();
+
+    // 1. `--audit-agents --fix` wires detected harnesses without touching absent ones or `.grok/AGENTS.md`
+    let fix1 = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .args(["--audit-agents", "--fix", "--home", fake_home.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(fix1.status.success());
+    assert!(fake_home.join(".claude/skills/zenmap/SKILL.md").is_file());
+    assert!(fake_home.join(".codex/skills/zenmap/SKILL.md").is_file());
+    assert!(fake_home.join(".cursor/skills/zenmap/SKILL.md").is_file());
+    assert!(fake_home.join(".cursor/rules/zenmap.mdc").is_file());
+    assert!(fake_home.join(".grok/skills/zenmap/SKILL.md").is_file());
+    assert!(!fake_home.join(".raptor").exists(), "must not litter absent harness dirs");
+    assert_eq!(
+        fs::read_to_string(fake_home.join(".grok/AGENTS.md")).unwrap(),
+        orig_grok_md,
+        "must never mutate ~/.grok/AGENTS.md"
+    );
+
+    // 2. Second `--audit-agents --fix` is 100% byte-idempotent
+    let claude_after_1 = fs::read_to_string(fake_home.join(".claude/CLAUDE.md")).unwrap();
+    assert!(claude_after_1.contains("<!-- zenmap:begin -->"));
+    let fix2 = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .args(["--audit-agents", "--fix", "--home", fake_home.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(fix2.status.success());
+    let claude_after_2 = fs::read_to_string(fake_home.join(".claude/CLAUDE.md")).unwrap();
+    assert_eq!(claude_after_1, claude_after_2, "double --fix duplicated fenced block");
+
+    // 3. `--unwire-agents` removes skills + fenced blocks while preserving `orig_claude_md` byte-for-byte!
+    let unwire = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .args(["--unwire-agents", "--home", fake_home.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(unwire.status.success());
+    assert!(!fake_home.join(".claude/skills/zenmap/SKILL.md").exists());
+    assert!(
+        !fake_home.join(".codex/AGENTS.md").exists(),
+        "freshly created AGENTS.md must be removed on unwire"
+    );
+    assert!(!fake_home.join(".cursor/rules/zenmap.mdc").exists());
+    assert!(!fake_home.join(".grok/skills/zenmap/SKILL.md").exists());
+    assert_eq!(fs::read_to_string(fake_home.join(".claude/CLAUDE.md")).unwrap(), orig_claude_md);
+
+    // 4. Round 5 regression: pre-existing config WITHOUT trailing newline + user text appended AFTER
+    // the fenced block must NOT weld lines when `--unwire-agents` runs!
+    fs::write(fake_home.join(".claude/CLAUDE.md"), "# NoTrailingNewline").unwrap();
+    assert!(
+        Command::new(zmap_bin())
+            .env("ZMAP_CACHE_DIR", &cache)
+            .args(["--audit-agents", "--fix", "--home", fake_home.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut mid = fs::read_to_string(fake_home.join(".claude/CLAUDE.md")).unwrap();
+    mid.push_str("\n# UserAppendedAfterFence\n");
+    fs::write(fake_home.join(".claude/CLAUDE.md"), &mid).unwrap();
+    assert!(
+        Command::new(zmap_bin())
+            .env("ZMAP_CACHE_DIR", &cache)
+            .args(["--unwire-agents", "--home", fake_home.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let after_unwire = fs::read_to_string(fake_home.join(".claude/CLAUDE.md")).unwrap();
+    assert!(
+        after_unwire.contains("# NoTrailingNewline\n")
+            && after_unwire.contains("# UserAppendedAfterFence")
+            && !after_unwire.contains("NoTrailingNewline#"),
+        "unwire welded lines when original file lacked trailing newline: {after_unwire:?}"
+    );
+
+    // 5. Round 6 regression: CRLF file mentioning `<!-- zenmap:begin` in prose stays idempotent!
+    fs::write(fake_home.join(".claude/CLAUDE.md"), "Docs mention <!-- zenmap:begin in prose\r\n")
+        .unwrap();
+    for _ in 0..2 {
+        assert!(
+            Command::new(zmap_bin())
+                .env("ZMAP_CACHE_DIR", &cache)
+                .args(["--audit-agents", "--fix", "--home", fake_home.to_str().unwrap()])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let crlf_wired = fs::read_to_string(fake_home.join(".claude/CLAUDE.md")).unwrap();
+    assert_eq!(
+        crlf_wired.matches("<!-- zenmap:end -->").count(),
+        1,
+        "prose mentioning <!-- zenmap:begin caused duplicate fence blocks: {crlf_wired:?}"
+    );
+}
+
+#[test]
+fn doctor_verify_bench_cache_and_redacted_telemetry_ledger() {
+    let scratch = TestScratchDir::new("diag_telemetry");
+    let repo = scratch.path().join("secret_repo_alpha");
+    let cache = scratch.path().join("cache");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("src/vault.rs"),
+        "pub fn ultra_secret_symbol_name(k: u64) -> u64 { k ^ 42 }\n",
+    )
+    .unwrap();
+
+    let run = |args: &[&str]| -> String {
+        let o = Command::new(zmap_bin())
+            .env("ZMAP_CACHE_DIR", &cache)
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "args {args:?} failed: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+
+    // Default telemetry is OFF -> `stats.json` is not created on queries
+    let _ = run(&["def", "ultra_secret_symbol_name"]);
+    assert!(!cache.join("stats.json").exists(), "telemetry must be strictly opt-in");
+
+    // Opt in -> run warm query -> verify `stats.json` has ZERO repo paths or symbol names
+    let _ = run(&["--telemetry", "on"]);
+    let _ = run(&["def", "ultra_secret_symbol_name"]);
+    let stats_raw = fs::read_to_string(cache.join("stats.json")).unwrap();
+    assert!(!stats_raw.contains("secret_repo_alpha"));
+    assert!(!stats_raw.contains("ultra_secret_symbol_name"));
+    let stats_json = run(&["--stats", "--json"]);
+    assert!(stats_json.contains("\"total_queries\":1"));
+    let _ = run(&["--telemetry", "off"]);
+
+    // `--doctor --json`, `--verify --json`, `--bench --json`
+    let doc = run(&["--doctor", "--json"]);
+    assert!(doc.contains("\"simd\":"));
+    let ver = run(&["--verify", "--json"]);
+    assert!(ver.contains("\"ok\":true"));
+    let ben = run(&["--bench", "--json"]);
+    assert!(ben.contains("\"warm_def_median_us\":"));
+
+    // Cache safety: unrelated user files in custom `ZMAP_CACHE_DIR` are NEVER deleted by status/prune/clear,
+    // and `--cache status` is 100% read-only even when expired ZenMap `.zmi` files exist!
+    let user_note = cache.join("important_user_notes.txt");
+    fs::write(&user_note, "never delete me!\n").unwrap();
+    let expired_zmi = cache.join("ws_000000000000000000000000.zmi");
+    fs::write(&expired_zmi, b"old index").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&expired_zmi)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_500_000_000))
+        .unwrap();
+    let st_out = run(&["--cache", "status", "--json"]);
+    assert!(st_out.contains("\"removed_files\":0"), "--cache status must be strictly read-only");
+    assert!(expired_zmi.exists(), "--cache status must not unlink expired cache files");
+    assert!(user_note.exists());
+
+    let pr_out = run(&["--cache", "prune", "--json"]);
+    assert!(pr_out.contains("\"removed_files\":1"));
+    assert!(!expired_zmi.exists(), "--cache prune must unlink expired zmap files");
+    assert!(user_note.exists(), "--cache prune must NEVER delete non-zmap files");
+
+    let clr = run(&["--cache", "clear"]);
+    assert!(clr.contains("removed"));
+    assert!(user_note.exists(), "--cache clear must NEVER delete non-zmap files");
+
+    // Near-`u32::MAX` slice line number must fail cleanly without arithmetic overflow panic
+    let near_max = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .arg("-C")
+        .arg(&repo)
+        .args(["slice", "src/vault.rs:4294967290"])
+        .output()
+        .unwrap();
+    assert_eq!(near_max.status.code(), Some(1));
+
+    // RFC-8259 + Trojan-Source JSON escaping & newline-forgery TTY sanitization
+    let tricky = "a\x7f\u{0085}\u{061C}\u{202E}\u{2066}b";
+    let esc = zenmap::sys::json_escape(tricky);
+    assert!(
+        esc.contains("\\u007f")
+            && esc.contains("\\u0085")
+            && esc.contains("\\u061c")
+            && esc.contains("\\u202e")
+            && esc.contains("\\u2066")
+    );
+    let forged = "file.rs\nFAKE_LINE:1";
+    assert_eq!(zenmap::sys::sanitize_tty_str(forged, true).as_ref(), "file.rs FAKE_LINE:1");
+
+    // Default `~/.cache/zmap/v1` resolution WITHOUT `ZMAP_CACHE_DIR` or `XDG_CACHE_HOME`!
+    let fake_home = scratch.path().join("default_home_user");
+    fs::create_dir_all(&fake_home).unwrap();
+    let def_home_out = Command::new(zmap_bin())
+        .env_remove("ZMAP_CACHE_DIR")
+        .env_remove("XDG_CACHE_HOME")
+        .env("HOME", &fake_home)
+        .arg("-C")
+        .arg(&repo)
+        .args(["def", "ultra_secret_symbol_name"])
+        .output()
+        .unwrap();
+    assert!(
+        def_home_out.status.success(),
+        "default ~/.cache/zmap/v1 without ZMAP_CACHE_DIR failed: {}",
+        String::from_utf8_lossy(&def_home_out.stderr)
+    );
+    assert!(fake_home.join(".cache/zmap/v1/zmap.key").exists());
+
+    // `zmap def --bogus ultra_secret_symbol_name` rejects unknown flag with exit code 2
+    let bad_def_flag = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .arg("-C")
+        .arg(&repo)
+        .args(["def", "--bogus-flag", "ultra_secret_symbol_name"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_def_flag.status.code(), Some(2));
+
+    // Non-UTF-8 argv bytes must never panic (`args_os` lossy handling)
+    #[cfg(unix)]
+    {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+        let invalid_arg = OsString::from_vec(vec![0xff, 0xfe, b's', b'y', b'm']);
+        let non_utf8_out = Command::new(zmap_bin())
+            .env("ZMAP_CACHE_DIR", &cache)
+            .arg("-C")
+            .arg(&repo)
+            .arg("def")
+            .arg(invalid_arg)
+            .output()
+            .unwrap();
+        assert_eq!(
+            non_utf8_out.status.code(),
+            Some(1),
+            "non-UTF-8 argv panicked instead of returning exit 1!"
+        );
+
+        // GNU Stow / chezmoi symlinked `~/.claude` dotfile directory works with `--audit-agents --fix`
+        let stow_home = scratch.path().join("stow_home");
+        let dotfiles_claude = scratch.path().join("dotfiles/claude");
+        fs::create_dir_all(&stow_home).unwrap();
+        fs::create_dir_all(&dotfiles_claude).unwrap();
+        std::os::unix::fs::symlink(&dotfiles_claude, stow_home.join(".claude")).unwrap();
+        let stow_fix = Command::new(zmap_bin())
+            .env("HOME", &stow_home)
+            .env("ZMAP_CACHE_DIR", &cache)
+            .args(["--audit-agents", "--fix"])
+            .output()
+            .unwrap();
+        assert!(
+            stow_fix.status.success(),
+            "GNU Stow symlinked ~/.claude failed: {}",
+            String::from_utf8_lossy(&stow_fix.stderr)
+        );
+        assert!(dotfiles_claude.join("CLAUDE.md").exists());
+        assert!(dotfiles_claude.join("skills/zenmap/SKILL.md").exists());
+
+        // Round 9:
+        // (1) Inline prose / orphan `<!-- zenmap:begin -->` in CLAUDE.md and custom rules in `zenmap.mdc`
+        // NEVER get deleted across `--fix` x2 and `--unwire-agents`!
+        let r9_home = scratch.path().join("r9_home");
+        fs::create_dir_all(r9_home.join(".claude")).unwrap();
+        fs::create_dir_all(r9_home.join(".cursor/rules")).unwrap();
+        let claude_orig = "# Rules\nRemove `<!-- zenmap:begin -->` to disable.\n<!-- zenmap:begin -->\n## Critical\nMUST SURVIVE\n";
+        fs::write(r9_home.join(".claude/CLAUDE.md"), claude_orig).unwrap();
+        for _ in 0..2 {
+            let st = Command::new(zmap_bin())
+                .env("HOME", &r9_home)
+                .env("ZMAP_CACHE_DIR", &cache)
+                .args(["--audit-agents", "--fix"])
+                .status()
+                .unwrap();
+            assert!(st.success());
+        }
+        assert!(
+            fs::read_to_string(r9_home.join(".claude/CLAUDE.md")).unwrap().contains("MUST SURVIVE")
+        );
+        // Append user rule to `zenmap.mdc`, then `--unwire-agents`: user rule & `MUST SURVIVE` remain!
+        let mdc_p = r9_home.join(".cursor/rules/zenmap.mdc");
+        let mut mdc_txt = fs::read_to_string(&mdc_p).unwrap();
+        mdc_txt.push_str("\n## My Extra Cursor Rule\nKEEP_CURSOR_RULE\n");
+        fs::write(&mdc_p, &mdc_txt).unwrap();
+        let uw = Command::new(zmap_bin())
+            .env("HOME", &r9_home)
+            .env("ZMAP_CACHE_DIR", &cache)
+            .arg("--unwire-agents")
+            .status()
+            .unwrap();
+        assert!(uw.success());
+        assert_eq!(fs::read_to_string(r9_home.join(".claude/CLAUDE.md")).unwrap(), claude_orig);
+        let mdc_after = fs::read_to_string(&mdc_p).unwrap();
+        assert!(mdc_after.contains("KEEP_CURSOR_RULE") && !mdc_after.contains("zenmap:begin"));
+
+        // (2) Hardlinked `~/.codex/AGENTS.md` <-> `~/.grok/AGENTS.md` and `@.../AGENTS.md` `~/.claude/CLAUDE.md`
+        // wire `SKILL.md` cleanly WITHOUT mutating canonical `~/.grok/AGENTS.md`!
+        let canon_home = scratch.path().join("canon_home");
+        fs::create_dir_all(canon_home.join(".grok")).unwrap();
+        fs::create_dir_all(canon_home.join(".codex")).unwrap();
+        fs::create_dir_all(canon_home.join(".claude")).unwrap();
+        let canon_agents = "# Global Canonical Rules\nDO_NOT_MUTATE\n";
+        fs::write(canon_home.join(".grok/AGENTS.md"), canon_agents).unwrap();
+        fs::hard_link(canon_home.join(".grok/AGENTS.md"), canon_home.join(".codex/AGENTS.md"))
+            .unwrap();
+        let claude_at = format!("@{}/.grok/AGENTS.md\n", canon_home.display());
+        fs::write(canon_home.join(".claude/CLAUDE.md"), &claude_at).unwrap();
+        let cf = Command::new(zmap_bin())
+            .env("HOME", &canon_home)
+            .env("ZMAP_CACHE_DIR", &cache)
+            .args(["--audit-agents", "--fix"])
+            .status()
+            .unwrap();
+        assert!(cf.success());
+        assert_eq!(fs::read_to_string(canon_home.join(".grok/AGENTS.md")).unwrap(), canon_agents);
+        assert_eq!(fs::read_to_string(canon_home.join(".claude/CLAUDE.md")).unwrap(), claude_at);
+        assert!(canon_home.join(".codex/skills/zenmap/SKILL.md").is_file());
+        assert!(canon_home.join(".claude/skills/zenmap/SKILL.md").is_file());
+
+        // (3) Round 10: Trailing horizontal spaces on fence markers stay recognized & unwire cleanly
+        let ws_home = scratch.path().join("ws_home");
+        fs::create_dir_all(ws_home.join(".claude")).unwrap();
+        fs::write(
+            ws_home.join(".claude/CLAUDE.md"),
+            "# Rules\nkeep\n\n<!-- zenmap:begin -->  \nold\n<!-- zenmap:end -->\t \n",
+        )
+        .unwrap();
+        let wf = Command::new(zmap_bin())
+            .env("HOME", &ws_home)
+            .env("ZMAP_CACHE_DIR", &cache)
+            .args(["--audit-agents", "--fix"])
+            .status()
+            .unwrap();
+        assert!(wf.success());
+        assert_eq!(
+            fs::read_to_string(ws_home.join(".claude/CLAUDE.md"))
+                .unwrap()
+                .matches("zenmap:begin")
+                .count(),
+            1
+        );
+        let wu = Command::new(zmap_bin())
+            .env("HOME", &ws_home)
+            .env("ZMAP_CACHE_DIR", &cache)
+            .arg("--unwire-agents")
+            .status()
+            .unwrap();
+        assert!(wu.success());
+        assert!(
+            !fs::read_to_string(ws_home.join(".claude/CLAUDE.md"))
+                .unwrap()
+                .contains("zenmap:begin")
+        );
+    }
+}
