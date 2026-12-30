@@ -376,6 +376,35 @@ fn is_tsx_jsx_apostrophe(lang: Lang, src: &[u8], pos: usize, prev: Option<Tok>) 
     if can_precede_js_regex(prev, src) {
         return false;
     }
+    if prev.is_some_and(|t| {
+        t.kind == TKind::Ident
+            && matches!(
+                t.slice(src),
+                b"from"
+                    | b"import"
+                    | b"as"
+                    | b"satisfies"
+                    | b"extends"
+                    | b"keyof"
+                    | b"infer"
+                    | b"is"
+                    | b"asserts"
+            )
+    }) {
+        // Minified `import a from'./b'` / `import'./a'` / `export{a as'b'}from'./c'`:
+        // treat as a string literal whenever a matching closing `'` exists on the same line.
+        let mut p = pos + 1;
+        while p < src.len() && src[p] != b'\n' && src[p] != b'\r' {
+            if src[p] == b'\\' {
+                p = (p + 2).min(src.len());
+                continue;
+            }
+            if src[p] == b'\'' {
+                return false;
+            }
+            p += 1;
+        }
+    }
     if lang == Lang::Tsx && pos > 0 && src[pos - 1].is_ascii_alphabetic() {
         return true;
     }

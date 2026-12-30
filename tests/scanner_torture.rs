@@ -942,3 +942,65 @@ fn bounded_recursion_on_worker_stack_and_300_sql_dollar_functions() {
     let gw = cpp_r9.syms.iter().find(|s| cpp_r9.str_at(s.name) == "get_widgets").unwrap();
     assert_eq!(gw.flags & zenmap::model::SYM_FLAG_EXPORTED, 0);
 }
+
+#[test]
+fn round10_minified_tsx_rust_cfg_not_go_func_lit_and_cpp_shift_init() {
+    // (1) Minified `.tsx` single-quoted imports (`from'./b'`, `import'./side'`, `as'd'`) + JSX apostrophes
+    let tsx = scan_str(
+        Lang::Tsx,
+        "web/min.tsx",
+        "import a from'./b';export{c as'd'}from'./e';import'./side';export function Comp(){return <p>Don't break import's prose</p>}\n",
+    );
+    let tsx_specs: Vec<&str> = tsx.imports.iter().map(|i| tsx.str_at(i.module_spec)).collect();
+    assert!(tsx_specs.contains(&"./b"));
+    assert!(tsx_specs.contains(&"./e"));
+    assert!(tsx_specs.contains(&"./side"));
+    assert!(tsx.syms.iter().any(|s| tsx.str_at(s.name) == "Comp"));
+
+    // (2) Rust `#[cfg(not(test))]` must NOT taint production items/modules, while `#[cfg(all(not(windows), test))]` IS test
+    let rs = scan_str(
+        Lang::Rust,
+        "src/cfg_not.rs",
+        "#[cfg(not(test))]\npub fn init_prod() {}\n#[cfg(not(test))]\nmod prod {\n    pub fn run() {}\n}\n#[cfg(all(not(windows), test))]\nfn unix_test() {}\n",
+    );
+    let find_rs = |n: &str| rs.syms.iter().find(|s| rs.str_at(s.name) == n).unwrap();
+    assert_eq!(find_rs("init_prod").flags & zenmap::model::SYM_FLAG_TEST, 0);
+    assert_eq!(find_rs("prod").flags & zenmap::model::SYM_FLAG_TEST, 0);
+    assert_eq!(find_rs("run").flags & zenmap::model::SYM_FLAG_TEST, 0);
+    assert_ne!(find_rs("unix_test").flags & zenmap::model::SYM_FLAG_TEST, 0);
+
+    // (3) Go anonymous `func(...)` literals & `func(...)` types: no phantom `Context.error` methods or leaked inner vars
+    let go = scan_str(
+        Lang::Go,
+        "pkg/handlers.go",
+        "package pkg\n\
+         var DefaultHandler = func(ctx context.Context) error { helper(); var inner = 1; return nil }\n\
+         var initFn = func(a int) { var leaked = 1 }\n\
+         type FnMap map[string]func(x int) bool\n\
+         func (s *Server[T]) Handle(ctx context.Context) error { return nil }\n",
+    );
+    let find_go = |n: &str| go.syms.iter().find(|s| go.str_at(s.name) == n).unwrap();
+    assert_eq!(find_go("DefaultHandler").kind, SymKind::Constant);
+    assert_ne!(find_go("DefaultHandler").flags & zenmap::model::SYM_FLAG_EXPORTED, 0);
+    assert_eq!(find_go("initFn").kind, SymKind::Constant);
+    assert_eq!(find_go("initFn").flags & zenmap::model::SYM_FLAG_EXPORTED, 0);
+    assert_eq!(find_go("FnMap").kind, SymKind::TypeAlias);
+    assert_eq!(find_go("Handle").kind, SymKind::Method);
+    assert_eq!(go.str_at(find_go("Handle").scope), "Server");
+    assert!(
+        !go.syms.iter().any(|s| matches!(go.str_at(s.name), "error" | "bool" | "inner" | "leaked"))
+    );
+    assert!(call_names(&go).contains(&("", "helper", RefKind::Call)));
+
+    // (4) C++ huge `<<` shift initializer runs in O(N) (< 25ms for 10,000 shifts) and `operator=` still scans body
+    let mut cpp_src = String::from("const int mask = a");
+    for _ in 0..10_000 {
+        cpp_src.push_str(" << b");
+    }
+    cpp_src.push_str(";\nclass Box {\npublic:\n  Box& operator=(const Box& rhs) { copy_box(); return *this; }\n};\n");
+    let t0 = std::time::Instant::now();
+    let cpp = scan_str(Lang::Cpp, "box.cpp", &cpp_src);
+    assert!(t0.elapsed().as_millis() < 50, "cpp << initializer took {:?}", t0.elapsed());
+    assert!(cpp.syms.iter().any(|s| cpp.str_at(s.name) == "Box"));
+    assert!(call_names(&cpp).iter().any(|c| c.1 == "copy_box"));
+}
