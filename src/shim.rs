@@ -16,7 +16,7 @@ use crate::{
     model::{Lang, ParsedUnit, SymKind},
     scan::{ScannerScratch, scan_source},
     simd::{active_tier, build_line_offsets},
-    stats::maybe_record_shim_query,
+    stats::{TelemetryKind, maybe_record_shim_query},
     sys::{
         self, MAX_SOURCE_FILE_BYTES, ParentDirFdCache, RootDirHandle, json_escape_into,
         read_source_bounded, read_source_bounded_into,
@@ -130,6 +130,7 @@ fn run_ctags_or_etags(default_etags: bool, raw_args: &[String]) -> i32 {
                 emitted,
                 est_raw,
                 t0.elapsed().as_micros() as u64,
+                TelemetryKind::ShimCtags,
             );
             0
         }
@@ -387,14 +388,14 @@ fn emit_tags(
         let opened = open_or_build_index(&cwd, false)?;
         rebuilt = opened.rebuilt;
         pool_hits = opened.build_stats.as_ref().map_or(0, |b| b.pool_hits);
-        est_raw_bytes = (opened.index.file_count() as usize).saturating_mul(3200);
+        est_raw_bytes = (opened.index.file_count() as usize).saturating_mul(3200).min(98_304);
         if collect_rows_from_index(&opened, need_exact_source_lines, &mut rows).is_err() {
             rows.clear();
             let (ws, bad_tag) = (opened.ws, opened.index.trailer.file_id_tag);
             drop(opened.index);
             let fresh = rebuild_after_corruption(&ws, bad_tag)?;
             rebuilt = true;
-            est_raw_bytes = (fresh.index.file_count() as usize).saturating_mul(3200);
+            est_raw_bytes = (fresh.index.file_count() as usize).saturating_mul(3200).min(98_304);
             collect_rows_from_index(&fresh, need_exact_source_lines, &mut rows)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?;
         }
@@ -711,13 +712,129 @@ fn write_readtags_line(out: &mut impl Write, line: &[u8], show_ext_fields: bool)
     cut + 1
 }
 
+enum TagData {
+    Mapped(memmap2::Mmap),
+    Owned(Vec<u8>),
+}
+
+impl TagData {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Mapped(m) => m,
+            Self::Owned(v) => v,
+        }
+    }
+}
+
+fn serve_readtags_from_index(
+    queries: &[&str],
+    list_all: bool,
+    prefix_match: bool,
+    icase: bool,
+    show_ext: bool,
+    line_nums: bool,
+    t0: Instant,
+) -> Option<i32> {
+    let cwd = std::env::current_dir().ok()?;
+    if sys::is_umbrella_dir(&cwd) {
+        return None;
+    }
+    let cwd_canon = fs::canonicalize(&cwd).ok()?;
+    let opened = open_or_build_index(&cwd, false).ok()?;
+    if !cwd_canon.starts_with(&opened.ws.root) {
+        return None;
+    }
+    let idx = &opened.index;
+    if idx.file_count() == 0 {
+        return None;
+    }
+    let mut matched_sids: Vec<u32> = Vec::new();
+    if list_all {
+        matched_sids.extend(0..idx.sym_count());
+    } else if !prefix_match && !icase {
+        for &q in queries {
+            let _ = idx.lookup_syms_by_name(q, &mut matched_sids);
+        }
+    } else {
+        for sid in 0..idx.sym_count() {
+            let Ok(s) = idx.sym(sid) else { continue };
+            let Ok(nm) = idx.str_span(s.name) else { continue };
+            let hit = queries.iter().any(|&q| match (icase, prefix_match) {
+                (true, true) => nm.len() >= q.len() && nm[..q.len()].eq_ignore_ascii_case(q),
+                (true, false) => nm.eq_ignore_ascii_case(q),
+                (false, true) => nm.starts_with(q),
+                (false, false) => nm == q,
+            });
+            if hit {
+                matched_sids.push(sid);
+            }
+        }
+    }
+
+    let stdout = io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
+    let mut emitted_bytes = 0usize;
+    let mut line_buf = String::with_capacity(192);
+    for sid in matched_sids {
+        let Ok(s) = idx.sym(sid) else { continue };
+        let Ok(df) = idx.file(s.file_id) else { continue };
+        let Ok(rel_ws) = idx.str_span(df.path) else { continue };
+        let abs_f = opened.ws.root.join(rel_ws);
+        if !abs_f.starts_with(&cwd_canon) {
+            continue;
+        }
+        let disp_path = abs_f
+            .strip_prefix(&cwd_canon)
+            .map(|r| r.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| rel_ws.to_string());
+        let Ok(nm) = idx.str_span(s.name) else { continue };
+        let Ok(sig) = idx.str_span(s.sig) else { continue };
+        let Ok(scope) = idx.str_span(s.scope) else { continue };
+        let (_, kind_ch) = s.sym_kind().ctags_kind(df.lang_enum());
+        line_buf.clear();
+        line_buf.push_str(&escape_tags_field(nm));
+        line_buf.push('\t');
+        line_buf.push_str(&escape_tags_field(&disp_path));
+        line_buf.push('\t');
+        if line_nums {
+            let _ = write!(line_buf, "{}", s.decl_line);
+        } else {
+            line_buf.push_str(&escape_vi_pattern(sig));
+        }
+        if show_ext {
+            let _ = write!(line_buf, ";\"\tkind:{kind_ch}\tline:{}", s.decl_line);
+            if !scope.is_empty() {
+                let _ = write!(line_buf, "\tscope:{}", escape_tags_field(scope));
+            }
+        }
+        line_buf.push('\n');
+        let _ = out.write_all(line_buf.as_bytes());
+        emitted_bytes += line_buf.len();
+    }
+    let _ = out.flush();
+    let pool_hits = opened.build_stats.as_ref().map_or(0, |b| b.pool_hits);
+    let est_raw = (idx.file_count() as usize).saturating_mul(3200).min(32_768);
+    maybe_record_shim_query(
+        opened.rebuilt,
+        pool_hits,
+        emitted_bytes,
+        est_raw,
+        t0.elapsed().as_micros() as u64,
+        TelemetryKind::ShimReadtags,
+    );
+    Some(0)
+}
+
 fn run_readtags(raw_args: &[String]) -> i32 {
     let t0 = Instant::now();
     let mut tag_file = PathBuf::from("tags");
+    let mut explicit_tag_file = false;
     let mut prefix_match = false;
     let mut icase = false;
     let mut list_all = false;
     let mut show_ext = false;
+    let mut line_nums = false;
     let mut end_of_opts = false;
     let mut queries: Vec<&str> = Vec::new();
 
@@ -736,12 +853,13 @@ fn run_readtags(raw_args: &[String]) -> i32 {
                     return exec_fallback(ShimKind::Readtags, raw_args).unwrap_or(1);
                 };
                 tag_file = PathBuf::from(tf);
+                explicit_tag_file = true;
             }
             "-p" | "--prefix-match" => prefix_match = true,
             "-i" | "--icase-match" => icase = true,
             "-l" | "--list" => list_all = true,
             "-e" | "--extension-fields" => show_ext = true,
-            "-n" | "--line-number" => {}
+            "-n" | "--line-number" => line_nums = true,
             "-" | "--" => end_of_opts = true,
             _ if a.starts_with('-') => {
                 return exec_fallback(ShimKind::Readtags, raw_args).unwrap_or(1);
@@ -755,23 +873,47 @@ fn run_readtags(raw_args: &[String]) -> i32 {
         return exec_fallback(ShimKind::Readtags, raw_args).unwrap_or(1);
     }
 
-    let data: Vec<u8> = if tag_file == Path::new("-") {
+    let tag_storage: TagData = if tag_file == Path::new("-") {
         let mut buf = Vec::new();
         if io::stdin().take(256 << 20).read_to_end(&mut buf).is_err() {
             return 1;
         }
-        buf
-    } else {
-        match read_source_bounded(&tag_file, 256 << 20) {
-            Ok(b) => b,
-            Err(_) => {
-                let raw = tag_file.display().to_string();
-                let disp = sys::sanitize_tty_str(&raw, io::stderr().is_terminal());
-                eprintln!("readtags: cannot open tag file '{disp}' : No such file");
-                return 1;
+        TagData::Owned(buf)
+    } else if let Ok(f) = sys::open_nosym_ro(&tag_file) {
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        if len > 0
+            && len <= (256 << 20)
+            && let Ok(mm) = unsafe { memmap2::Mmap::map(&f) }
+        {
+            TagData::Mapped(mm)
+        } else {
+            drop(f);
+            match read_source_bounded(&tag_file, 256 << 20) {
+                Ok(b) => TagData::Owned(b),
+                Err(_) => return 1,
             }
         }
+    } else {
+        if !explicit_tag_file
+            && !tag_file.exists()
+            && let Some(rc) = serve_readtags_from_index(
+                &queries,
+                list_all,
+                prefix_match,
+                icase,
+                show_ext,
+                line_nums,
+                t0,
+            )
+        {
+            return rc;
+        }
+        let raw = tag_file.display().to_string();
+        let disp = sys::sanitize_tty_str(&raw, io::stderr().is_terminal());
+        eprintln!("readtags: cannot open tag file '{disp}' : No such file");
+        return 1;
     };
+    let data = tag_storage.as_slice();
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
     let mut emitted_bytes = 0usize;
@@ -787,8 +929,9 @@ fn run_readtags(raw_args: &[String]) -> i32 {
             false,
             0,
             emitted_bytes,
-            data.len(),
+            data.len().min(65_536),
             t0.elapsed().as_micros() as u64,
+            TelemetryKind::ShimReadtags,
         );
         return 0;
     }
@@ -870,7 +1013,14 @@ fn run_readtags(raw_args: &[String]) -> i32 {
         }
     }
     let _ = out.flush();
-    maybe_record_shim_query(false, 0, emitted_bytes, data.len(), t0.elapsed().as_micros() as u64);
+    maybe_record_shim_query(
+        false,
+        0,
+        emitted_bytes,
+        data.len().min(32_768),
+        t0.elapsed().as_micros() as u64,
+        TelemetryKind::ShimReadtags,
+    );
     0
 }
 
@@ -958,25 +1108,113 @@ const AST_KEYWORDS: &[&str] = &[
     "yield",
 ];
 
-fn extract_ast_anchor(pat: &str) -> Option<&str> {
+fn prev_non_space_byte(b: &[u8], pos: usize) -> Option<u8> {
+    let mut k = pos;
+    while k > 0 {
+        k -= 1;
+        if !b[k].is_ascii_whitespace() {
+            return Some(b[k]);
+        }
+    }
+    None
+}
+
+fn extract_ast_anchor<'a>(pat: &'a str, lang: Option<&str>) -> Option<&'a str> {
     let b = pat.as_bytes();
-    let mut best: Option<&str> = None;
+    let is_rust = lang.is_some_and(|l| matches!(l.to_ascii_lowercase().as_str(), "rs" | "rust"));
+    let mut best_ident: Option<&'a str> = None;
+    let mut best_str: Option<&'a str> = None;
+    let mut best_kw: Option<&'a str> = None;
     let mut i = 0usize;
     while i < b.len() {
         match b[i] {
             b'\\' => i = (i + 2).min(b.len()),
             b'\'' | b'"' | b'`' => {
                 let q = b[i];
+                // Never mistake a Rust lifetime (`&'a T`, `<'a, 'b>`, `T: 'static`) for an unclosed string quote!
+                if q == b'\'' && b.get(i + 1).is_some_and(|&c| c.is_ascii_alphabetic() || c == b'_')
+                {
+                    let mut id_end = i + 2;
+                    while id_end < b.len()
+                        && (b[id_end].is_ascii_alphanumeric() || b[id_end] == b'_')
+                    {
+                        id_end += 1;
+                    }
+                    let closed_immediately = b.get(id_end) == Some(&b'\'');
+                    let lifetime_ctx = is_rust
+                        || matches!(
+                            prev_non_space_byte(b, i),
+                            Some(b'&' | b'<' | b'+' | b':' | b',')
+                        );
+                    let has_closing_on_line = {
+                        let mut p = id_end;
+                        let mut found = false;
+                        while p < b.len() && b[p] != b'\n' {
+                            if b[p] == b'\\' {
+                                p = (p + 2).min(b.len());
+                            } else if b[p] == b'\'' {
+                                found = true;
+                                break;
+                            } else {
+                                p += 1;
+                            }
+                        }
+                        found
+                    };
+                    if !closed_immediately && (lifetime_ctx || !has_closing_on_line) {
+                        i = id_end;
+                        continue;
+                    }
+                }
+                let inner_start = i + 1;
                 i += 1;
+                let mut has_escape_or_meta = false;
+                let mut closed = false;
                 while i < b.len() {
                     if b[i] == b'\\' {
+                        has_escape_or_meta = true;
                         i = (i + 2).min(b.len());
+                    } else if b[i] == b'$' {
+                        has_escape_or_meta = true;
+                        i += 1;
+                    } else if b[i] == b'\n' && q != b'`' {
+                        break;
                     } else if b[i] == q {
+                        let inner = &pat[inner_start..i];
+                        if !has_escape_or_meta {
+                            let mut s = 0usize;
+                            let ib = inner.as_bytes();
+                            while s < ib.len() {
+                                if ib[s].is_ascii_alphanumeric()
+                                    || matches!(ib[s], b'_' | b'/' | b'-')
+                                {
+                                    let st = s;
+                                    while s < ib.len()
+                                        && (ib[s].is_ascii_alphanumeric()
+                                            || matches!(ib[s], b'_' | b'/' | b'-'))
+                                    {
+                                        s += 1;
+                                    }
+                                    let sub = &inner[st..s];
+                                    if sub.len() >= 3
+                                        && best_str.is_none_or(|prev| sub.len() > prev.len())
+                                    {
+                                        best_str = Some(sub);
+                                    }
+                                } else {
+                                    s += 1;
+                                }
+                            }
+                        }
+                        closed = true;
                         i += 1;
                         break;
                     } else {
                         i += 1;
                     }
+                }
+                if !closed {
+                    i = inner_start;
                 }
             }
             b'/' if b.get(i + 1) == Some(&b'/') => {
@@ -1003,17 +1241,20 @@ fn extract_ast_anchor(pat: &str) -> Option<&str> {
                     i += 1;
                 }
                 let tok = &pat[start..i];
-                if tok.len() >= 4
-                    && !AST_KEYWORDS.iter().any(|&kw| kw.trim() == tok)
-                    && best.is_none_or(|prev| tok.len() > prev.len())
-                {
-                    best = Some(tok);
+                if tok.len() >= 3 {
+                    if AST_KEYWORDS.iter().any(|&kw| kw.trim() == tok) {
+                        if best_kw.is_none_or(|prev| tok.len() > prev.len()) {
+                            best_kw = Some(tok);
+                        }
+                    } else if best_ident.is_none_or(|prev| tok.len() > prev.len()) {
+                        best_ident = Some(tok);
+                    }
                 }
             }
             _ => i += 1,
         }
     }
-    best
+    best_ident.or(best_str).or(best_kw)
 }
 
 fn decl_ident_from_pattern<'a>(lang_raw: &str, pat: &'a str) -> Option<(&'static [Lang], &'a str)> {
@@ -1084,10 +1325,17 @@ fn run_ast_grep(raw_args: &[String]) -> i32 {
         raw_args[0].as_str(),
         "scan" | "test" | "new" | "lsp" | "outline" | "completions" | "help"
     ) {
-        let is_ro = raw_args[0] == "outline";
+        let track = matches!(raw_args[0].as_str(), "scan" | "outline");
         let rc = fallback_or_err(ShimKind::AstGrep, raw_args);
-        if is_ro && rc == 0 {
-            maybe_record_shim_query(false, 0, 512, 512, t0.elapsed().as_micros() as u64);
+        if track {
+            maybe_record_shim_query(
+                false,
+                0,
+                512,
+                512,
+                t0.elapsed().as_micros() as u64,
+                TelemetryKind::ShimAstGrepFbSubcmd,
+            );
         }
         return rc;
     }
@@ -1107,11 +1355,22 @@ fn run_ast_grep(raw_args: &[String]) -> i32 {
         }
         match a {
             "--" => end_opts = true,
-            "-h" | "--help" | "-V" | "--version" | "-r" | "--rewrite" | "-i" | "--interactive"
-            | "-U" | "--update-all" | "--stdin" | "-c" | "--config" | "--custom-languages"
-            | "--follow" | "--no-ignore" | "--globs" | "--debug-query" | "--inspect"
-            | "--strictness" => {
+            "-h" | "--help" | "-V" | "--version" => {
                 return fallback_or_err(ShimKind::AstGrep, raw_args);
+            }
+            "-r" | "--rewrite" | "-i" | "--interactive" | "-U" | "--update-all" | "--stdin"
+            | "-c" | "--config" | "--custom-languages" | "--follow" | "--no-ignore" | "--globs"
+            | "--debug-query" | "--inspect" | "--strictness" => {
+                let rc = fallback_or_err(ShimKind::AstGrep, raw_args);
+                maybe_record_shim_query(
+                    false,
+                    0,
+                    512,
+                    512,
+                    t0.elapsed().as_micros() as u64,
+                    TelemetryKind::ShimAstGrepFbRewriteCfg,
+                );
+                return rc;
             }
             _ if a.starts_with("--rewrite=")
                 || a.starts_with("--config=")
@@ -1122,7 +1381,16 @@ fn run_ast_grep(raw_args: &[String]) -> i32 {
                 || a.starts_with("--inspect=")
                 || a.starts_with("--strictness=") =>
             {
-                return fallback_or_err(ShimKind::AstGrep, raw_args);
+                let rc = fallback_or_err(ShimKind::AstGrep, raw_args);
+                maybe_record_shim_query(
+                    false,
+                    0,
+                    512,
+                    512,
+                    t0.elapsed().as_micros() as u64,
+                    TelemetryKind::ShimAstGrepFbRewriteCfg,
+                );
+                return rc;
             }
             "-p" | "--pattern" => {
                 idx += 1;
@@ -1130,7 +1398,16 @@ fn run_ast_grep(raw_args: &[String]) -> i32 {
                     return fallback_or_err(ShimKind::AstGrep, raw_args);
                 };
                 if pattern.is_some() {
-                    return fallback_or_err(ShimKind::AstGrep, raw_args);
+                    let rc = fallback_or_err(ShimKind::AstGrep, raw_args);
+                    maybe_record_shim_query(
+                        false,
+                        0,
+                        512,
+                        512,
+                        t0.elapsed().as_micros() as u64,
+                        TelemetryKind::ShimAstGrepFbFlag,
+                    );
+                    return rc;
                 }
                 pattern = Some(v.clone());
                 forwarded.push(a.to_string());
@@ -1138,7 +1415,16 @@ fn run_ast_grep(raw_args: &[String]) -> i32 {
             }
             _ if a.starts_with("--pattern=") => {
                 if pattern.is_some() {
-                    return fallback_or_err(ShimKind::AstGrep, raw_args);
+                    let rc = fallback_or_err(ShimKind::AstGrep, raw_args);
+                    maybe_record_shim_query(
+                        false,
+                        0,
+                        512,
+                        512,
+                        t0.elapsed().as_micros() as u64,
+                        TelemetryKind::ShimAstGrepFbFlag,
+                    );
+                    return rc;
                 }
                 pattern = Some(a["--pattern=".len()..].to_string());
                 forwarded.push(a.to_string());
@@ -1185,14 +1471,34 @@ fn run_ast_grep(raw_args: &[String]) -> i32 {
             {
                 forwarded.push(a.to_string());
             }
-            _ if a.starts_with('-') => return fallback_or_err(ShimKind::AstGrep, raw_args),
+            _ if a.starts_with('-') => {
+                let rc = fallback_or_err(ShimKind::AstGrep, raw_args);
+                maybe_record_shim_query(
+                    false,
+                    0,
+                    512,
+                    512,
+                    t0.elapsed().as_micros() as u64,
+                    TelemetryKind::ShimAstGrepFbFlag,
+                );
+                return rc;
+            }
             _ => target_paths.push(raw_args[idx].clone()),
         }
         idx += 1;
     }
 
     let Some(pat) = pattern else {
-        return fallback_or_err(ShimKind::AstGrep, raw_args);
+        let rc = fallback_or_err(ShimKind::AstGrep, raw_args);
+        maybe_record_shim_query(
+            false,
+            0,
+            512,
+            512,
+            t0.elapsed().as_micros() as u64,
+            TelemetryKind::ShimAstGrepFbFlag,
+        );
+        return rc;
     };
     let Ok(cwd) = std::env::current_dir() else {
         return fallback_or_err(ShimKind::AstGrep, raw_args);
@@ -1201,17 +1507,42 @@ fn run_ast_grep(raw_args: &[String]) -> i32 {
         || cwd.join("sgconfig.yml").exists()
         || cwd.join("sgconfig.yaml").exists()
     {
-        return fallback_or_err(ShimKind::AstGrep, raw_args);
+        let rc = fallback_or_err(ShimKind::AstGrep, raw_args);
+        maybe_record_shim_query(
+            false,
+            0,
+            512,
+            512,
+            t0.elapsed().as_micros() as u64,
+            TelemetryKind::ShimAstGrepFbRewriteCfg,
+        );
+        return rc;
     }
     if let Some(ref l) = lang
         && matches!(l.to_ascii_lowercase().as_str(), "md" | "markdown" | "mdx" | "html")
     {
-        return fallback_or_err(ShimKind::AstGrep, raw_args);
+        let rc = fallback_or_err(ShimKind::AstGrep, raw_args);
+        maybe_record_shim_query(
+            false,
+            0,
+            512,
+            512,
+            t0.elapsed().as_micros() as u64,
+            TelemetryKind::ShimAstGrepFbRewriteCfg,
+        );
+        return rc;
     }
     // Without `-l`, ast-grep also parses Markdown files where `$` wildcards match prose lines.
     if lang.is_none() && pat.contains('$') {
         let rc = fallback_or_err(ShimKind::AstGrep, raw_args);
-        maybe_record_shim_query(false, 0, 512, 512, t0.elapsed().as_micros() as u64);
+        maybe_record_shim_query(
+            false,
+            0,
+            512,
+            512,
+            t0.elapsed().as_micros() as u64,
+            TelemetryKind::ShimAstGrepFbDollarNoLang,
+        );
         return rc;
     }
     // If the caller already passed specific files (<= 2 non-directory files), stock ast-grep is already <5 ms.
@@ -1220,7 +1551,14 @@ fn run_ast_grep(raw_args: &[String]) -> i32 {
         && target_paths.iter().all(|p| Path::new(p).is_file())
     {
         let rc = fallback_or_err(ShimKind::AstGrep, raw_args);
-        maybe_record_shim_query(false, 0, 256, 256, t0.elapsed().as_micros() as u64);
+        maybe_record_shim_query(
+            false,
+            0,
+            256,
+            256,
+            t0.elapsed().as_micros() as u64,
+            TelemetryKind::ShimAstGrepSmallFiles,
+        );
         return rc;
     }
 
@@ -1229,6 +1567,8 @@ fn run_ast_grep(raw_args: &[String]) -> i32 {
     let mut pool_hits = 0usize;
     let mut est_raw_bytes = 32_768usize;
     let mut narrowed: Option<Vec<String>> = None;
+    let mut used_idx = false;
+    let mut over_cap = false;
 
     // Tier 1: Standalone ZMAPIDX1 declaration lookup (~1-4 ms, zero companion dependencies).
     if let Some(ref l) = lang
@@ -1241,7 +1581,7 @@ fn run_ast_grep(raw_args: &[String]) -> i32 {
     {
         rebuilt = opened.rebuilt;
         pool_hits = opened.build_stats.as_ref().map_or(0, |b| b.pool_hits);
-        est_raw_bytes = (opened.index.file_count() as usize).saturating_mul(3200);
+        est_raw_bytes = (opened.index.file_count() as usize).saturating_mul(3200).min(98_304);
         let scope_prefixes: Option<Vec<PathBuf>> = if target_paths.is_empty() {
             Some(vec![cwd_canon.clone()])
         } else {
@@ -1281,15 +1621,21 @@ fn run_ast_grep(raw_args: &[String]) -> i32 {
                     files.push(disp);
                 }
             }
-            if ok && files.len() <= max_candidates {
-                narrowed = Some(files);
+            if ok {
+                if files.len() <= max_candidates {
+                    used_idx = true;
+                    narrowed = Some(files);
+                } else {
+                    over_cap = true;
+                }
             }
         }
     }
 
     // Tier 2: Companion `zrg` trigram literal pre-filter (~5-10 ms across all languages & AST shapes).
+    let has_anchor = extract_ast_anchor(&pat, lang.as_deref());
     if narrowed.is_none()
-        && let Some(anchor) = extract_ast_anchor(&pat)
+        && let Some(anchor) = has_anchor
         && let Some(zrg_bin) = find_in_search_paths(&["zrg"], true, sys::is_executable_file)
     {
         let mut cmd = Command::new(zrg_bin);
@@ -1319,6 +1665,8 @@ fn run_ast_grep(raw_args: &[String]) -> i32 {
                     }
                     if files.len() <= max_candidates {
                         narrowed = Some(files);
+                    } else {
+                        over_cap = true;
                     }
                 }
                 _ => {}
@@ -1340,6 +1688,7 @@ fn run_ast_grep(raw_args: &[String]) -> i32 {
                 emitted,
                 est_raw_bytes,
                 t0.elapsed().as_micros() as u64,
+                TelemetryKind::ShimAstGrepEmpty,
             );
             1
         }
@@ -1354,12 +1703,31 @@ fn run_ast_grep(raw_args: &[String]) -> i32 {
                 files.len().saturating_mul(160),
                 est_raw_bytes,
                 t0.elapsed().as_micros() as u64,
+                if used_idx {
+                    TelemetryKind::ShimAstGrepNarrowedIdx
+                } else {
+                    TelemetryKind::ShimAstGrepNarrowedZrg
+                },
             );
             rc
         }
         None => {
             let rc = fallback_or_err(ShimKind::AstGrep, raw_args);
-            maybe_record_shim_query(rebuilt, pool_hits, 512, 512, t0.elapsed().as_micros() as u64);
+            let fb_kind = if over_cap {
+                TelemetryKind::ShimAstGrepFbOverCap
+            } else if has_anchor.is_none() {
+                TelemetryKind::ShimAstGrepFbNoAnchor
+            } else {
+                TelemetryKind::ShimAstGrepFbRewriteCfg
+            };
+            maybe_record_shim_query(
+                rebuilt,
+                pool_hits,
+                512,
+                512,
+                t0.elapsed().as_micros() as u64,
+                fb_kind,
+            );
             rc
         }
     }

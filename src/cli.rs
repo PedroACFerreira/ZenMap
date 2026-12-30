@@ -17,7 +17,10 @@ use crate::{
     },
     self_update::{maybe_spawn_background_autoupdate, run_autoupdate_cli, run_update_cli},
     shim::run_shim,
-    stats::{clear_stats, load_ledger, maybe_record_query, set_telemetry},
+    stats::{
+        TelemetryKind, clear_stats, format_ledger_json, load_ledger, maybe_record_cli_error,
+        maybe_record_query, set_telemetry,
+    },
     sys,
     tools::{run_audit_agents, run_bench, run_doctor, run_unwire_agents, run_verify},
     wrapper::ShimKind,
@@ -28,10 +31,10 @@ zmap — Sub-5ms structural codebase map, call-graph refs, blast-radius impact &
 
 USAGE:
   zmap outline [path] [--depth N] [--exported] [--budget <tokens>] [--json]
-  zmap def <symbol> [--json]
+  zmap def <symbol>... [--json]
   zmap refs <symbol> [--callers] [--impls] [--no-tests] [--json]
   zmap impact [<symbol_or_file>] [--git-diff] [--depth N] [--json]
-  zmap slice <file:symbol_or_line> [--json]
+  zmap slice <file:symbol_or_line>... [--json]
 
 MANAGEMENT & DIAGNOSTICS:
   zmap --update [--check] [--force]      Self-update from GitHub Releases (SHA-256 verified)
@@ -99,15 +102,32 @@ where
     }
 }
 
+#[derive(Clone, Copy)]
+enum DirectCmd {
+    Outline,
+    Def { qualified: bool },
+    Refs { qualified: bool },
+    Impact,
+    Slice,
+}
+
 fn finish_query(
     res: io::Result<(OpenIndexResult, String, bool)>,
     est_raw_bytes: usize,
     always_zero_exit: bool,
     t0: Instant,
+    cmd: DirectCmd,
 ) -> i32 {
     match res {
         Ok((opened, out, found)) => {
             let pool_h = opened.build_stats.as_ref().map_or(0, |b| b.pool_hits);
+            let tkind = match cmd {
+                DirectCmd::Outline => TelemetryKind::Outline,
+                DirectCmd::Def { qualified } => TelemetryKind::Def { found, qualified },
+                DirectCmd::Refs { qualified } => TelemetryKind::Refs { found, qualified },
+                DirectCmd::Impact => TelemetryKind::Impact { found },
+                DirectCmd::Slice => TelemetryKind::Slice { found },
+            };
             maybe_record_query(
                 &opened.cache_dir,
                 opened.rebuilt,
@@ -115,6 +135,7 @@ fn finish_query(
                 out.len(),
                 est_raw_bytes,
                 t0.elapsed().as_micros() as u64,
+                tkind,
             );
             let rc = if !out.is_empty() { write_stdout(&out) } else { 0 };
             if rc != 0 {
@@ -357,22 +378,17 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
         let l = load_ledger();
         let direct_q = l.total_queries.saturating_sub(l.shim_queries);
         if json {
-            return write_stdout(&format!(
-                "{{\"telemetry_enabled\":{},\"total_queries\":{},\"direct_queries\":{},\"shim_queries\":{},\"warm_hits\":{},\"cold_builds\":{},\"worktree_pool_hits\":{},\"est_tokens_emitted\":{},\"est_tokens_saved\":{},\"total_elapsed_us\":{}}}\n",
-                l.telemetry_enabled,
-                l.total_queries,
-                direct_q,
-                l.shim_queries,
-                l.warm_hits,
-                l.cold_builds,
-                l.worktree_pool_hits,
-                l.est_tokens_emitted,
-                l.est_tokens_saved,
-                l.total_elapsed_us
-            ));
+            return write_stdout(&format_ledger_json(&l));
         }
+        let ag_fast = l.ag_narrowed_idx + l.ag_narrowed_zrg + l.ag_empty + l.ag_small_files;
+        let ag_fb = l.ag_fb_subcmd
+            + l.ag_fb_rewrite_cfg
+            + l.ag_fb_dollar_nolang
+            + l.ag_fb_over_cap
+            + l.ag_fb_no_anchor
+            + l.ag_fb_flag;
         return write_stdout(&format!(
-            "ZenMap Local Stats (telemetry: {}):\n  Queries      : {} ({} direct, {} wrapper; {} warm, {} cold builds, {} worktree pool hits)\n  Tokens saved : ~{} est. tokens ({} emitted)\n  Total time   : {:.2} ms\n",
+            "ZenMap Local Stats (telemetry: {}):\n  Queries      : {} ({} direct, {} wrapper; {} warm, {} cold builds, {} worktree pool hits)\n  Direct mix   : outline={}, def={} (miss={}), refs={} (miss={}), impact={} (miss={}), slice={} (miss={}), cli_err={}, qual_miss={}\n  Wrapper mix  : ast-grep fast={} (idx={}, zrg={}, empty={}, <=2f={}), ast-grep passthrough={} (subcmd={}, rw/cfg={}, $={}, >cap={}, no_anc={}, flag={}), ctags={} (fb={}), readtags={}\n  Tokens saved : ~{} est. tokens ({} emitted)\n  Total time   : {:.2} ms (direct {:.2} ms, wrapper {:.2} ms, cold {:.2} ms, max {:.2} ms)\n",
             if l.telemetry_enabled { "on" } else { "off" },
             l.total_queries,
             direct_q,
@@ -380,9 +396,39 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
             l.warm_hits,
             l.cold_builds,
             l.worktree_pool_hits,
+            l.cmd_outline,
+            l.cmd_def,
+            l.miss_def,
+            l.cmd_refs,
+            l.miss_refs,
+            l.cmd_impact,
+            l.miss_impact,
+            l.cmd_slice,
+            l.miss_slice,
+            l.cli_errors,
+            l.miss_qualified,
+            ag_fast,
+            l.ag_narrowed_idx,
+            l.ag_narrowed_zrg,
+            l.ag_empty,
+            l.ag_small_files,
+            ag_fb,
+            l.ag_fb_subcmd,
+            l.ag_fb_rewrite_cfg,
+            l.ag_fb_dollar_nolang,
+            l.ag_fb_over_cap,
+            l.ag_fb_no_anchor,
+            l.ag_fb_flag,
+            l.shim_ctags,
+            l.shim_ctags_fb,
+            l.shim_readtags,
             l.est_tokens_saved,
             l.est_tokens_emitted,
-            (l.total_elapsed_us as f64) / 1000.0
+            (l.total_elapsed_us as f64) / 1000.0,
+            (l.direct_elapsed_us as f64) / 1000.0,
+            (l.shim_elapsed_us as f64) / 1000.0,
+            (l.cold_build_elapsed_us as f64) / 1000.0,
+            (l.max_elapsed_us as f64) / 1000.0,
         ));
     }
 
@@ -496,6 +542,7 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                         token_budget = Some(n);
                     }
                     other if other.starts_with('-') => {
+                        maybe_record_cli_error();
                         eprintln!("zmap outline: unknown option '{other}'");
                         return 2;
                     }
@@ -507,7 +554,6 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
             let target = scope_arg.as_ref().map_or_else(|| work_dir.clone(), |p| work_dir.join(p));
             let mut est_raw = 32_768usize;
             let res = execute_with_recovery(&target, force_rebuild, |ws, idx| {
-                est_raw = (idx.file_count() as usize) * 3200;
                 let scope_rel = std::fs::canonicalize(&target)
                     .ok()
                     .and_then(|c| {
@@ -516,34 +562,94 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                             .map(|r| r.to_string_lossy().replace('\\', "/"))
                     })
                     .unwrap_or_default();
+                let scoped_bytes: usize = idx
+                    .all_files()
+                    .map(|files| {
+                        files
+                            .iter()
+                            .filter(|df| {
+                                scope_rel.is_empty()
+                                    || idx.str_span(df.path).is_ok_and(|rp| {
+                                        rp == scope_rel
+                                            || (rp.starts_with(&scope_rel)
+                                                && rp.as_bytes().get(scope_rel.len())
+                                                    == Some(&b'/'))
+                                    })
+                            })
+                            .map(|df| df.size as usize)
+                            .fold(0usize, usize::saturating_add)
+                    })
+                    .unwrap_or(32_768);
+                est_raw = scoped_bytes.clamp(1024, 131_072);
                 let opts = OutlineOpts { scope_rel, max_depth, exported_only, token_budget, json };
                 run_outline(ws, idx, &opts, tty).map(|s| (s, true))
             });
-            finish_query(res, est_raw, true, t0)
+            finish_query(res, est_raw, true, t0, DirectCmd::Outline)
         }
         "def" => {
-            let mut sym_opt: Option<&str> = None;
-            let mut extra_dir: Option<PathBuf> = None;
+            let mut pos_args: Vec<&str> = Vec::new();
             for s in sub_args {
                 if s.starts_with('-') {
+                    maybe_record_cli_error();
                     eprintln!("zmap def: unknown option '{s}'");
                     return 2;
                 }
-                if sym_opt.is_none() {
-                    sym_opt = Some(s.as_str());
-                } else if extra_dir.is_none() {
-                    extra_dir = Some(work_dir.join(s));
-                }
+                pos_args.push(s.as_str());
             }
-            let Some(sym) = sym_opt else {
+            if pos_args.is_empty() {
+                maybe_record_cli_error();
                 eprintln!("zmap def: missing <symbol> argument");
                 return 2;
+            }
+            let (syms, target_dir): (&[&str], PathBuf) = if pos_args.len() >= 2
+                && let Some(&last) = pos_args.last()
+                && (work_dir.join(last).is_dir()
+                    || (pos_args.len() == 2
+                        && (last.contains('/') || last.contains('\\') || last.starts_with('.'))))
+            {
+                (&pos_args[..pos_args.len() - 1], work_dir.join(last))
+            } else {
+                (&pos_args[..], work_dir)
             };
-            let target_dir = extra_dir.unwrap_or(work_dir);
+            let qualified =
+                syms.iter().any(|sym| sym.contains("::") || sym.contains('.') || sym.contains('/'));
+            let est_raw = 16_384usize.saturating_mul(syms.len()).min(98_304);
             let res = execute_with_recovery(&target_dir, force_rebuild, |_ws, idx| {
-                run_def(idx, sym, json, tty)
+                if syms.len() == 1 {
+                    return run_def(idx, syms[0], json, tty);
+                }
+                let mut any_found = false;
+                if json {
+                    let mut merged = String::from("{\"definitions\":[");
+                    let mut first_elem = true;
+                    for &sym in syms {
+                        let (s, ok) = run_def(idx, sym, true, tty)?;
+                        any_found |= ok;
+                        if let Some(inner) = s
+                            .strip_prefix("{\"definitions\":[")
+                            .and_then(|r| r.strip_suffix("]}\n"))
+                            && !inner.is_empty()
+                        {
+                            if !first_elem {
+                                merged.push(',');
+                            }
+                            merged.push_str(inner);
+                            first_elem = false;
+                        }
+                    }
+                    merged.push_str("]}\n");
+                    Ok((merged, any_found))
+                } else {
+                    let mut combined = String::new();
+                    for &sym in syms {
+                        let (s, ok) = run_def(idx, sym, false, tty)?;
+                        any_found |= ok;
+                        combined.push_str(&s);
+                    }
+                    Ok((combined, any_found))
+                }
             });
-            finish_query(res, 16_384, false, t0)
+            finish_query(res, est_raw, false, t0, DirectCmd::Def { qualified })
         }
         "refs" => {
             let mut symbol: Option<String> = None;
@@ -555,6 +661,7 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                     "--impls" | "-i" => impls_only = true,
                     "--no-tests" => no_tests = true,
                     other if other.starts_with('-') => {
+                        maybe_record_cli_error();
                         eprintln!("zmap refs: unknown option '{other}'");
                         return 2;
                     }
@@ -564,15 +671,17 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                 }
             }
             let Some(symbol) = symbol else {
+                maybe_record_cli_error();
                 eprintln!("zmap refs: missing <symbol> argument");
                 return 2;
             };
+            let qualified = symbol.contains("::") || symbol.contains('.') || symbol.contains('/');
             let target_dir = extra_path.unwrap_or(work_dir);
             let opts = RefsOpts { symbol, callers_only, impls_only, no_tests, json };
             let res = execute_with_recovery(&target_dir, force_rebuild, |_ws, idx| {
                 run_refs(idx, &opts, tty)
             });
-            finish_query(res, 32_768, false, t0)
+            finish_query(res, 32_768, false, t0, DirectCmd::Refs { qualified })
         }
         "impact" => {
             let mut target: Option<String> = None;
@@ -594,6 +703,7 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                         }
                     }
                     other if other.starts_with('-') => {
+                        maybe_record_cli_error();
                         eprintln!("zmap impact: unknown option '{other}'");
                         return 2;
                     }
@@ -610,6 +720,7 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                 k += 1;
             }
             if target.is_none() && !git_diff {
+                maybe_record_cli_error();
                 eprintln!("zmap impact: provide <symbol_or_file> or --git-diff");
                 return 2;
             }
@@ -627,29 +738,38 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
             let res = execute_with_recovery(&target_dir, force_rebuild, |ws, idx| {
                 run_impact_in_dir(ws, idx, &opts, Some(&work_dir), tty)
             });
-            finish_query(res, 49_152, false, t0)
+            finish_query(res, 49_152, false, t0, DirectCmd::Impact)
         }
         "slice" => {
-            let mut spec_opt: Option<String> = None;
-            let mut extra_path: Option<PathBuf> = None;
+            let mut pos_args: Vec<&str> = Vec::new();
             for s in sub_args {
                 if s.starts_with('-') {
+                    maybe_record_cli_error();
                     eprintln!("zmap slice: unknown option '{s}'");
                     return 2;
                 }
-                if spec_opt.is_none() {
-                    spec_opt = Some(s.clone());
-                } else if extra_path.is_none() {
-                    extra_path = Some(work_dir.join(s));
-                }
+                pos_args.push(s.as_str());
             }
-            let Some(spec) = spec_opt else {
+            if pos_args.is_empty() {
+                maybe_record_cli_error();
                 eprintln!("zmap slice: missing <symbol | file:symbol | file:start-end> argument");
                 return 2;
+            }
+            let (specs, extra_path): (&[&str], Option<PathBuf>) = if pos_args.len() >= 2
+                && let Some(&last) = pos_args.last()
+                && (work_dir.join(last).is_dir()
+                    || (pos_args.len() == 2
+                        && !last.contains(':')
+                        && (last.contains('/') || last.contains('\\') || last.starts_with('.'))
+                        && !work_dir.join(last).is_file()))
+            {
+                (&pos_args[..pos_args.len() - 1], Some(work_dir.join(last)))
+            } else {
+                (&pos_args[..], None)
             };
             let target_dir = if let Some(ep) = extra_path {
                 ep
-            } else if let Some((fpart, _)) = crate::query::parse_slice_spec(&spec)
+            } else if let Some((fpart, _)) = crate::query::parse_slice_spec(specs[0])
                 && Path::new(fpart).is_absolute()
                 && Path::new(fpart).is_file()
             {
@@ -657,10 +777,40 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
             } else {
                 work_dir.clone()
             };
+            let est_raw = 24_576usize.saturating_mul(specs.len()).min(131_072);
             let res = execute_with_recovery(&target_dir, force_rebuild, |ws, idx| {
-                run_slice_in_dir(ws, idx, &spec, Some(&work_dir), json, tty)
+                if specs.len() == 1 {
+                    return run_slice_in_dir(ws, idx, specs[0], Some(&work_dir), json, tty);
+                }
+                let mut any_found = false;
+                if json {
+                    let mut merged = String::from("{\"slices\":[");
+                    for (i, &sp) in specs.iter().enumerate() {
+                        if i > 0 {
+                            merged.push(',');
+                        }
+                        let (s, ok) = run_slice_in_dir(ws, idx, sp, Some(&work_dir), true, tty)?;
+                        any_found |= ok;
+                        merged.push_str(s.trim_end());
+                    }
+                    merged.push_str("]}\n");
+                    Ok((merged, any_found))
+                } else {
+                    let mut combined = String::new();
+                    for &sp in specs {
+                        let (s, ok) = run_slice_in_dir(ws, idx, sp, Some(&work_dir), false, tty)?;
+                        if ok && !s.is_empty() {
+                            if !combined.is_empty() && !combined.ends_with("\n\n") {
+                                combined.push('\n');
+                            }
+                            combined.push_str(&s);
+                            any_found = true;
+                        }
+                    }
+                    Ok((combined, any_found))
+                }
             });
-            finish_query(res, 24_576, false, t0)
+            finish_query(res, est_raw, false, t0, DirectCmd::Slice)
         }
         unknown => {
             if work_dir.join(unknown).exists()
@@ -672,6 +822,7 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                 synthesized.extend_from_slice(&args[1..]);
                 return run_from_args(synthesized);
             }
+            maybe_record_cli_error();
             eprintln!("zmap: unknown subcommand '{unknown}' (run `zmap --help` for usage)");
             2
         }

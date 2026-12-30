@@ -20,11 +20,13 @@ description: Millisecond structural code intelligence across Rust, TypeScript/TS
    ```bash
    zmap def MappedIndex                     # Ranks canonical defs ahead of re-exports & mocks
    zmap def MappedIndex.open                # Qualified Type.method or module::symbol lookup
+   zmap def MappedIndex OpenIndexResult     # Batch multiple symbols in a single index open
    ```
 
-3. **Read only one function instead of a 3,000-line file (`zmap slice`):**
+3. **Read only one or several functions instead of whole files (`zmap slice`):**
    ```bash
    zmap slice src/engine.rs:open            # Complete item + doc/attrs + same-file helper stubs
+   zmap slice src/engine.rs:open src/cli.rs:run_from_args  # Batch multiple slices in one call
    zmap slice src/engine.rs:142             # Enclosing syntactic item around line 142
    ```
 

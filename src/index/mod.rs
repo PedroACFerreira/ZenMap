@@ -29,8 +29,9 @@ use crate::{
 };
 
 pub const MAX_CACHE_TOTAL_BYTES: u64 = 512 << 20; // 512 MiB
+pub const MAX_SCRATCH_CACHE_BYTES: u64 = 64 << 20; // 64 MiB cap for ephemeral `*_tmp_*` worktrees
 pub const NORMAL_TTL_SECS: u64 = 14 * 86_400; // 14 days
-pub const SCRATCH_TTL_SECS: u64 = 86_400; // 1 day
+pub const SCRATCH_TTL_SECS: u64 = 2 * 3_600; // 2 hours
 
 pub struct OpenIndexResult {
     pub ws: WorkspaceInfo,
@@ -1094,7 +1095,15 @@ pub fn prune_cache_dir(cache_dir: &Path, mode: CachePruneMode) -> io::Result<Cac
         }
     }
 
-    if mode != CachePruneMode::StatusOnly && summary.total_bytes > MAX_CACHE_TOTAL_BYTES {
+    let scratch_bytes: u64 = non_lock_live
+        .iter()
+        .filter(|(stem, _, _, _)| stem.contains("_tmp_"))
+        .map(|(_, _, sz, _)| *sz)
+        .sum();
+
+    if mode != CachePruneMode::StatusOnly
+        && (summary.total_bytes > MAX_CACHE_TOTAL_BYTES || scratch_bytes > MAX_SCRATCH_CACHE_BYTES)
+    {
         type StemGroup = (u64, String, Vec<(PathBuf, u64)>);
         non_lock_live.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         let mut groups: Vec<StemGroup> = Vec::new();
@@ -1108,15 +1117,30 @@ pub fn prune_cache_dir(cache_dir: &Path, mode: CachePruneMode) -> io::Result<Cac
                 groups.push((mt, stem, vec![(p, sz)]));
             }
         }
-        groups.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        for (_, _, items) in groups {
-            if summary.total_bytes <= MAX_CACHE_TOTAL_BYTES {
-                break;
+        // Evict ephemeral `*_tmp_*` stems BEFORE persistent `ws_*` / `wtpool_*` project caches.
+        groups.sort_unstable_by(|a, b| {
+            let a_tmp = a.1.contains("_tmp_");
+            let b_tmp = b.1.contains("_tmp_");
+            b_tmp.cmp(&a_tmp).then_with(|| a.0.cmp(&b.0)).then_with(|| a.1.cmp(&b.1))
+        });
+        let mut live_scratch = scratch_bytes;
+        for (_, stem, items) in groups {
+            let is_tmp = stem.contains("_tmp_");
+            let over_total = summary.total_bytes > MAX_CACHE_TOTAL_BYTES;
+            let over_scratch = is_tmp && live_scratch > MAX_SCRATCH_CACHE_BYTES;
+            if !over_total && !over_scratch {
+                if !is_tmp {
+                    break;
+                }
+                continue;
             }
             for (p, sz) in items {
                 let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue };
                 if remove_managed_cache_file(cache_dir, name, &p, mode) {
                     summary.total_bytes = summary.total_bytes.saturating_sub(sz);
+                    if is_tmp {
+                        live_scratch = live_scratch.saturating_sub(sz);
+                    }
                     summary.files = summary.files.saturating_sub(1);
                     summary.removed_files += 1;
                     summary.removed_bytes += sz;

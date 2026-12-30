@@ -7,6 +7,43 @@ use std::{fmt::Write as _, fs, io, io::Read as _, io::Write as _, path::Path};
 
 use crate::sys;
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum TelemetryKind {
+    Outline,
+    Def { found: bool, qualified: bool },
+    Refs { found: bool, qualified: bool },
+    Impact { found: bool },
+    Slice { found: bool },
+    CliError,
+    ShimCtags,
+    ShimReadtags,
+    ShimAstGrepNarrowedIdx,
+    ShimAstGrepNarrowedZrg,
+    ShimAstGrepEmpty,
+    ShimAstGrepSmallFiles,
+    ShimAstGrepFbSubcmd,
+    ShimAstGrepFbRewriteCfg,
+    ShimAstGrepFbDollarNoLang,
+    ShimAstGrepFbOverCap,
+    ShimAstGrepFbNoAnchor,
+    ShimAstGrepFbFlag,
+}
+
+impl TelemetryKind {
+    #[inline]
+    fn is_shim(self) -> bool {
+        !matches!(
+            self,
+            Self::Outline
+                | Self::Def { .. }
+                | Self::Refs { .. }
+                | Self::Impact { .. }
+                | Self::Slice { .. }
+                | Self::CliError
+        )
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct StatsLedger {
     pub telemetry_enabled: bool,
@@ -18,6 +55,34 @@ pub struct StatsLedger {
     pub est_tokens_emitted: u64,
     pub est_tokens_saved: u64,
     pub total_elapsed_us: u64,
+    pub direct_elapsed_us: u64,
+    pub shim_elapsed_us: u64,
+    pub cold_build_elapsed_us: u64,
+    pub max_elapsed_us: u64,
+    pub cmd_outline: u64,
+    pub cmd_def: u64,
+    pub cmd_refs: u64,
+    pub cmd_impact: u64,
+    pub cmd_slice: u64,
+    pub cli_errors: u64,
+    pub miss_def: u64,
+    pub miss_refs: u64,
+    pub miss_impact: u64,
+    pub miss_slice: u64,
+    pub miss_qualified: u64,
+    pub shim_ctags: u64,
+    pub shim_ctags_fb: u64,
+    pub shim_readtags: u64,
+    pub ag_narrowed_idx: u64,
+    pub ag_narrowed_zrg: u64,
+    pub ag_empty: u64,
+    pub ag_small_files: u64,
+    pub ag_fb_subcmd: u64,
+    pub ag_fb_rewrite_cfg: u64,
+    pub ag_fb_dollar_nolang: u64,
+    pub ag_fb_over_cap: u64,
+    pub ag_fb_no_anchor: u64,
+    pub ag_fb_flag: u64,
 }
 
 fn find_json_val<'a>(json: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
@@ -57,20 +122,50 @@ fn parse_bool_field(json: &[u8], key: &[u8]) -> bool {
     find_json_val(json, key).is_some_and(|r| r.starts_with(b"true"))
 }
 
-fn format_ledger_json(l: &StatsLedger) -> String {
-    let mut s = String::with_capacity(360);
+pub(crate) fn format_ledger_json(l: &StatsLedger) -> String {
+    let direct_q = l.total_queries.saturating_sub(l.shim_queries);
+    let mut s = String::with_capacity(640);
     let _ = writeln!(
         s,
-        "{{\n  \"telemetry_enabled\": {},\n  \"total_queries\": {},\n  \"shim_queries\": {},\n  \"warm_hits\": {},\n  \"cold_builds\": {},\n  \"worktree_pool_hits\": {},\n  \"est_tokens_emitted\": {},\n  \"est_tokens_saved\": {},\n  \"total_elapsed_us\": {}\n}}",
+        "{{\"telemetry_enabled\":{},\"total_queries\":{},\"direct_queries\":{},\"shim_queries\":{},\"warm_hits\":{},\"cold_builds\":{},\"worktree_pool_hits\":{},\"est_tokens_emitted\":{},\"est_tokens_saved\":{},\"total_elapsed_us\":{},\"direct_elapsed_us\":{},\"shim_elapsed_us\":{},\"cold_build_elapsed_us\":{},\"max_elapsed_us\":{},\"cmd_outline\":{},\"cmd_def\":{},\"cmd_refs\":{},\"cmd_impact\":{},\"cmd_slice\":{},\"cli_errors\":{},\"miss_def\":{},\"miss_refs\":{},\"miss_impact\":{},\"miss_slice\":{},\"miss_qualified\":{},\"shim_ctags\":{},\"shim_ctags_fb\":{},\"shim_readtags\":{},\"ag_narrowed_idx\":{},\"ag_narrowed_zrg\":{},\"ag_empty\":{},\"ag_small_files\":{},\"ag_fb_subcmd\":{},\"ag_fb_rewrite_cfg\":{},\"ag_fb_dollar_nolang\":{},\"ag_fb_over_cap\":{},\"ag_fb_no_anchor\":{},\"ag_fb_flag\":{}}}",
         l.telemetry_enabled,
         l.total_queries,
+        direct_q,
         l.shim_queries,
         l.warm_hits,
         l.cold_builds,
         l.worktree_pool_hits,
         l.est_tokens_emitted,
         l.est_tokens_saved,
-        l.total_elapsed_us
+        l.total_elapsed_us,
+        l.direct_elapsed_us,
+        l.shim_elapsed_us,
+        l.cold_build_elapsed_us,
+        l.max_elapsed_us,
+        l.cmd_outline,
+        l.cmd_def,
+        l.cmd_refs,
+        l.cmd_impact,
+        l.cmd_slice,
+        l.cli_errors,
+        l.miss_def,
+        l.miss_refs,
+        l.miss_impact,
+        l.miss_slice,
+        l.miss_qualified,
+        l.shim_ctags,
+        l.shim_ctags_fb,
+        l.shim_readtags,
+        l.ag_narrowed_idx,
+        l.ag_narrowed_zrg,
+        l.ag_empty,
+        l.ag_small_files,
+        l.ag_fb_subcmd,
+        l.ag_fb_rewrite_cfg,
+        l.ag_fb_dollar_nolang,
+        l.ag_fb_over_cap,
+        l.ag_fb_no_anchor,
+        l.ag_fb_flag,
     );
     s
 }
@@ -96,6 +191,34 @@ fn load_ledger_from_dir(dir: &Path) -> StatsLedger {
         est_tokens_emitted: parse_u64_field(&raw, b"est_tokens_emitted"),
         est_tokens_saved: parse_u64_field(&raw, b"est_tokens_saved"),
         total_elapsed_us: parse_u64_field(&raw, b"total_elapsed_us"),
+        direct_elapsed_us: parse_u64_field(&raw, b"direct_elapsed_us"),
+        shim_elapsed_us: parse_u64_field(&raw, b"shim_elapsed_us"),
+        cold_build_elapsed_us: parse_u64_field(&raw, b"cold_build_elapsed_us"),
+        max_elapsed_us: parse_u64_field(&raw, b"max_elapsed_us"),
+        cmd_outline: parse_u64_field(&raw, b"cmd_outline"),
+        cmd_def: parse_u64_field(&raw, b"cmd_def"),
+        cmd_refs: parse_u64_field(&raw, b"cmd_refs"),
+        cmd_impact: parse_u64_field(&raw, b"cmd_impact"),
+        cmd_slice: parse_u64_field(&raw, b"cmd_slice"),
+        cli_errors: parse_u64_field(&raw, b"cli_errors"),
+        miss_def: parse_u64_field(&raw, b"miss_def"),
+        miss_refs: parse_u64_field(&raw, b"miss_refs"),
+        miss_impact: parse_u64_field(&raw, b"miss_impact"),
+        miss_slice: parse_u64_field(&raw, b"miss_slice"),
+        miss_qualified: parse_u64_field(&raw, b"miss_qualified"),
+        shim_ctags: parse_u64_field(&raw, b"shim_ctags"),
+        shim_ctags_fb: parse_u64_field(&raw, b"shim_ctags_fb"),
+        shim_readtags: parse_u64_field(&raw, b"shim_readtags"),
+        ag_narrowed_idx: parse_u64_field(&raw, b"ag_narrowed_idx"),
+        ag_narrowed_zrg: parse_u64_field(&raw, b"ag_narrowed_zrg"),
+        ag_empty: parse_u64_field(&raw, b"ag_empty"),
+        ag_small_files: parse_u64_field(&raw, b"ag_small_files"),
+        ag_fb_subcmd: parse_u64_field(&raw, b"ag_fb_subcmd"),
+        ag_fb_rewrite_cfg: parse_u64_field(&raw, b"ag_fb_rewrite_cfg"),
+        ag_fb_dollar_nolang: parse_u64_field(&raw, b"ag_fb_dollar_nolang"),
+        ag_fb_over_cap: parse_u64_field(&raw, b"ag_fb_over_cap"),
+        ag_fb_no_anchor: parse_u64_field(&raw, b"ag_fb_no_anchor"),
+        ag_fb_flag: parse_u64_field(&raw, b"ag_fb_flag"),
     }
 }
 
@@ -134,6 +257,12 @@ pub(crate) fn clear_stats() -> io::Result<()> {
     write_ledger_unlocked(&dir, &l)
 }
 
+pub(crate) fn maybe_record_cli_error() {
+    if let Some(dir) = sys::cache_root_dir() {
+        maybe_record_query_full(&dir, false, 0, 0, 0, 0, TelemetryKind::CliError);
+    }
+}
+
 pub(crate) fn maybe_record_query(
     dir: &Path,
     rebuilt: bool,
@@ -141,6 +270,7 @@ pub(crate) fn maybe_record_query(
     emitted_bytes: usize,
     est_raw_repo_bytes: usize,
     elapsed_us: u64,
+    kind: TelemetryKind,
 ) {
     maybe_record_query_full(
         dir,
@@ -149,7 +279,7 @@ pub(crate) fn maybe_record_query(
         emitted_bytes,
         est_raw_repo_bytes,
         elapsed_us,
-        false,
+        kind,
     );
 }
 
@@ -159,6 +289,7 @@ pub(crate) fn maybe_record_shim_query(
     emitted_bytes: usize,
     est_raw_repo_bytes: usize,
     elapsed_us: u64,
+    kind: TelemetryKind,
 ) {
     if let Some(dir) = sys::cache_root_dir() {
         maybe_record_query_full(
@@ -168,7 +299,7 @@ pub(crate) fn maybe_record_shim_query(
             emitted_bytes,
             est_raw_repo_bytes,
             elapsed_us,
-            true,
+            kind,
         );
     }
 }
@@ -180,7 +311,7 @@ fn maybe_record_query_full(
     emitted_bytes: usize,
     est_raw_repo_bytes: usize,
     elapsed_us: u64,
-    is_shim: bool,
+    kind: TelemetryKind,
 ) {
     let stats_path = dir.join("stats.json");
     if !sys::stat_nofollow(&stats_path).is_ok_and(|m| m.is_reg) {
@@ -197,21 +328,96 @@ fn maybe_record_query_full(
     if !l.telemetry_enabled {
         return;
     }
-    l.total_queries = l.total_queries.saturating_add(1);
-    if is_shim {
-        l.shim_queries = l.shim_queries.saturating_add(1);
-    }
-    if rebuilt {
-        l.cold_builds = l.cold_builds.saturating_add(1);
+
+    if matches!(kind, TelemetryKind::CliError) {
+        l.cli_errors = l.cli_errors.saturating_add(1);
     } else {
-        l.warm_hits = l.warm_hits.saturating_add(1);
+        let is_shim = kind.is_shim();
+        l.total_queries = l.total_queries.saturating_add(1);
+        if is_shim {
+            l.shim_queries = l.shim_queries.saturating_add(1);
+            l.shim_elapsed_us = l.shim_elapsed_us.saturating_add(elapsed_us);
+        } else {
+            l.direct_elapsed_us = l.direct_elapsed_us.saturating_add(elapsed_us);
+        }
+        if rebuilt {
+            l.cold_builds = l.cold_builds.saturating_add(1);
+            l.cold_build_elapsed_us = l.cold_build_elapsed_us.saturating_add(elapsed_us);
+        } else {
+            l.warm_hits = l.warm_hits.saturating_add(1);
+        }
+        if elapsed_us > l.max_elapsed_us {
+            l.max_elapsed_us = elapsed_us;
+        }
+        l.worktree_pool_hits = l.worktree_pool_hits.saturating_add(pool_hits as u64);
+        let emitted_toks = (emitted_bytes / 4).max(1) as u64;
+        let raw_toks = (est_raw_repo_bytes / 4) as u64;
+        l.est_tokens_emitted = l.est_tokens_emitted.saturating_add(emitted_toks);
+        l.est_tokens_saved =
+            l.est_tokens_saved.saturating_add(raw_toks.saturating_sub(emitted_toks));
+        l.total_elapsed_us = l.total_elapsed_us.saturating_add(elapsed_us);
+
+        match kind {
+            TelemetryKind::Outline => l.cmd_outline = l.cmd_outline.saturating_add(1),
+            TelemetryKind::Def { found, qualified } => {
+                l.cmd_def = l.cmd_def.saturating_add(1);
+                if !found {
+                    l.miss_def = l.miss_def.saturating_add(1);
+                    if qualified {
+                        l.miss_qualified = l.miss_qualified.saturating_add(1);
+                    }
+                }
+            }
+            TelemetryKind::Refs { found, qualified } => {
+                l.cmd_refs = l.cmd_refs.saturating_add(1);
+                if !found {
+                    l.miss_refs = l.miss_refs.saturating_add(1);
+                    if qualified {
+                        l.miss_qualified = l.miss_qualified.saturating_add(1);
+                    }
+                }
+            }
+            TelemetryKind::Impact { found } => {
+                l.cmd_impact = l.cmd_impact.saturating_add(1);
+                if !found {
+                    l.miss_impact = l.miss_impact.saturating_add(1);
+                }
+            }
+            TelemetryKind::Slice { found } => {
+                l.cmd_slice = l.cmd_slice.saturating_add(1);
+                if !found {
+                    l.miss_slice = l.miss_slice.saturating_add(1);
+                }
+            }
+            TelemetryKind::CliError => {}
+            TelemetryKind::ShimCtags => l.shim_ctags = l.shim_ctags.saturating_add(1),
+            TelemetryKind::ShimReadtags => l.shim_readtags = l.shim_readtags.saturating_add(1),
+            TelemetryKind::ShimAstGrepNarrowedIdx => {
+                l.ag_narrowed_idx = l.ag_narrowed_idx.saturating_add(1)
+            }
+            TelemetryKind::ShimAstGrepNarrowedZrg => {
+                l.ag_narrowed_zrg = l.ag_narrowed_zrg.saturating_add(1)
+            }
+            TelemetryKind::ShimAstGrepEmpty => l.ag_empty = l.ag_empty.saturating_add(1),
+            TelemetryKind::ShimAstGrepSmallFiles => {
+                l.ag_small_files = l.ag_small_files.saturating_add(1)
+            }
+            TelemetryKind::ShimAstGrepFbSubcmd => l.ag_fb_subcmd = l.ag_fb_subcmd.saturating_add(1),
+            TelemetryKind::ShimAstGrepFbRewriteCfg => {
+                l.ag_fb_rewrite_cfg = l.ag_fb_rewrite_cfg.saturating_add(1)
+            }
+            TelemetryKind::ShimAstGrepFbDollarNoLang => {
+                l.ag_fb_dollar_nolang = l.ag_fb_dollar_nolang.saturating_add(1)
+            }
+            TelemetryKind::ShimAstGrepFbOverCap => {
+                l.ag_fb_over_cap = l.ag_fb_over_cap.saturating_add(1)
+            }
+            TelemetryKind::ShimAstGrepFbNoAnchor => {
+                l.ag_fb_no_anchor = l.ag_fb_no_anchor.saturating_add(1)
+            }
+            TelemetryKind::ShimAstGrepFbFlag => l.ag_fb_flag = l.ag_fb_flag.saturating_add(1),
+        }
     }
-    l.worktree_pool_hits = l.worktree_pool_hits.saturating_add(pool_hits as u64);
-    let emitted_toks = (emitted_bytes / 4).max(1) as u64;
-    let raw_toks = (est_raw_repo_bytes / 4) as u64;
-    l.est_tokens_emitted = l.est_tokens_emitted.saturating_add(emitted_toks);
-    l.est_tokens_saved = l.est_tokens_saved.saturating_add(raw_toks.saturating_sub(emitted_toks));
-    l.total_elapsed_us = l.total_elapsed_us.saturating_add(elapsed_us);
 
     if let Ok(sf) = sys::open_private_rw(&stats_path, false) {
         let s = format_ledger_json(&l);

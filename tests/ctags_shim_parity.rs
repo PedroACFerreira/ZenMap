@@ -457,6 +457,59 @@ fn ctags_etags_readtags_differential_parity_and_loop_safe_fallback() {
                 .unwrap()
                 .success()
         );
+
+        // Tagless `readtags` (in a subfolder with no `./tags` file) serves directly from ZMAPIDX1,
+        // while explicit `-t missing.tags` still fails closed with exit code 1!
+        let rt_tagless = Command::new(bin_d.join("readtags"))
+            .current_dir(&py_dir)
+            .env("ZMAP_CACHE_DIR", &cache)
+            .args(["-e", "target_py_fn"])
+            .output()
+            .unwrap();
+        assert!(rt_tagless.status.success());
+        let rt_tagless_s = String::from_utf8_lossy(&rt_tagless.stdout);
+        assert!(
+            rt_tagless_s.contains("target_py_fn\talpha.py\t") && rt_tagless_s.contains("kind:f"),
+            "expected tagless index-backed readtags hit, got: {rt_tagless_s}"
+        );
+        let rt_missing_explicit = Command::new(bin_d.join("readtags"))
+            .current_dir(&py_dir)
+            .env("ZMAP_CACHE_DIR", &cache)
+            .args(["-t", "does_not_exist.tags", "target_py_fn"])
+            .output()
+            .unwrap();
+        assert_eq!(rt_missing_explicit.status.code(), Some(1));
+
+        // Multi-symbol `zmap def` and multi-spec `zmap slice` batch in one index open!
+        let multi_def = Command::new(zmap_bin())
+            .current_dir(&repo)
+            .env("ZMAP_CACHE_DIR", &cache)
+            .args(["def", "target_py_fn", "unrelated_fn"])
+            .output()
+            .unwrap();
+        assert!(multi_def.status.success());
+        let md_s = String::from_utf8_lossy(&multi_def.stdout);
+        assert!(md_s.contains("target_py_fn") && md_s.contains("unrelated_fn"));
+
+        let multi_slice = Command::new(zmap_bin())
+            .current_dir(&repo)
+            .env("ZMAP_CACHE_DIR", &cache)
+            .args(["slice", "py_pkg/alpha.py:target_py_fn", "py_pkg/beta.py:unrelated_fn"])
+            .output()
+            .unwrap();
+        assert!(multi_slice.status.success());
+        let ms_s = String::from_utf8_lossy(&multi_slice.stdout);
+        assert!(ms_s.contains("return x + 1") && ms_s.contains("return y * 2"));
+
+        // Rust lifetime apostrophes (`'a`, `'b`) in `ast-grep` patterns never swallow the anchor!
+        let _ = Command::new(bin_d.join("ast-grep"))
+            .current_dir(&repo)
+            .env("ZMAP_CACHE_DIR", &cache)
+            .env("HOME", &fake_home)
+            .args(["-l", "rust", "-p", "fn parse<'a, 'b>($X: &'a NonExistentLifetimeAnchor999)"])
+            .output()
+            .unwrap();
+
         let st_json = Command::new(zmap_bin())
             .env("ZMAP_CACHE_DIR", &cache)
             .args(["--stats", "--json"])
@@ -464,8 +517,8 @@ fn ctags_etags_readtags_differential_parity_and_loop_safe_fallback() {
             .unwrap();
         let st_str = String::from_utf8_lossy(&st_json.stdout);
         assert!(
-            st_str.contains("\"shim_queries\":3"),
-            "expected 3 recorded wrapper queries (sg_hit + sg_miss + ctags -R), got: {st_str}"
+            st_str.contains("\"shim_queries\":6") && st_str.contains("\"ag_fb_no_anchor\":0"),
+            "expected 6 wrapper queries and 0 no-anchor fallbacks, got: {st_str}"
         );
 
         // `--unwire-agents` removes shims and restores original `ast-grep` byte-for-byte!
