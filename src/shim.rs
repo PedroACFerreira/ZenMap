@@ -1224,6 +1224,7 @@ fn run_ast_grep(raw_args: &[String]) -> i32 {
         return rc;
     }
 
+    let max_candidates: usize = if cfg!(unix) { 512 } else { 256 };
     let mut rebuilt = false;
     let mut pool_hits = 0usize;
     let mut est_raw_bytes = 32_768usize;
@@ -1280,7 +1281,7 @@ fn run_ast_grep(raw_args: &[String]) -> i32 {
                     files.push(disp);
                 }
             }
-            if ok && files.len() <= 64 {
+            if ok && files.len() <= max_candidates {
                 narrowed = Some(files);
             }
         }
@@ -1311,12 +1312,12 @@ fn run_ast_grep(raw_args: &[String]) -> i32 {
                         let clean = clean.strip_prefix("./").unwrap_or(clean);
                         if !clean.is_empty() {
                             files.push(clean.to_string());
-                            if files.len() > 64 {
+                            if files.len() > max_candidates {
                                 break;
                             }
                         }
                     }
-                    if files.len() <= 64 {
+                    if files.len() <= max_candidates {
                         narrowed = Some(files);
                     }
                 }
