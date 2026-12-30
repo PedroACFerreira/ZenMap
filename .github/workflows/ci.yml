@@ -111,6 +111,10 @@ jobs:
           fi
           "$BIN" --version
           "$BIN" --doctor
+          SMOKE_CACHE="$(mktemp -d "${RUNNER_TEMP}/zmap-musl-cache-XXXXXX")"
+          ZMAP_CACHE_DIR="$SMOKE_CACHE" "$BIN" outline --budget 500 . >/dev/null
+          ZMAP_CACHE_DIR="$SMOKE_CACHE" "$BIN" --verify
+          rm -rf "$SMOKE_CACHE"
       - name: Smoke-test POSIX /bin/sh installer under dash
         run: |
           STAGE="$(mktemp -d "${RUNNER_TEMP}/zmap-stage-XXXXXX")"

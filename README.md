@@ -1,131 +1,113 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/logo-lockup-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/brand/logo-lockup-light.svg">
-    <img alt="ZenMap" src="assets/brand/logo-lockup-light.svg" width="220">
-  </picture>
-</p>
+<div align="center">
 
-<h3 align="center">Instant structural code map and symbol graph for coding agents and large repositories.</h3>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/brand/logo-lockup-dark.svg">
+  <img alt="ZenMap" src="assets/brand/logo-lockup-light.svg" height="52">
+</picture>
 
-<p align="center">
-  <a href="https://github.com/PedroACFerreira/ZenMap/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/PedroACFerreira/ZenMap/actions/workflows/ci.yml/badge.svg"></a>
-  <a href="https://github.com/PedroACFerreira/ZenMap/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/PedroACFerreira/ZenMap?label=release"></a>
-  <a href="COPYING"><img alt="License: MIT OR Unlicense" src="https://img.shields.io/badge/license-MIT%20OR%20Unlicense-1E6B24"></a>
-</p>
+**Fast structural code maps, definitions, and caller graphs for coding agents.**
+
+[![ci](https://github.com/PedroACFerreira/ZenMap/actions/workflows/ci.yml/badge.svg)](https://github.com/PedroACFerreira/ZenMap/actions/workflows/ci.yml)
+[![release](https://img.shields.io/github/v/release/PedroACFerreira/ZenMap)](https://github.com/PedroACFerreira/ZenMap/releases)
+[![license](https://img.shields.io/badge/license-MIT%20%2F%20Unlicense-1E6B24)](COPYING)
+
+</div>
+
+<br>
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/brand/bench-hero-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/brand/bench-hero-light.svg">
-    <img alt="On a 50,000-file repository across 10 languages, zmap finds a symbol definition in 5.6 ms vs 325.6 ms for ast-grep (58x faster) and 1,236.2 ms for Universal Ctags (220x faster), builds a cold index in 130 ms using 21.8-35 MiB RAM, and finishes 250-to-500 concurrent queries across 64 linked git worktrees in 200 ms per wave." src="assets/brand/bench-hero-light.svg" width="760">
+    <img alt="On a 50,000-file repository across 10 languages, zmap finds a symbol definition in 5.6 ms vs 325.6 ms for ast-grep (58x faster) and 1,236.2 ms for Universal Ctags (220x faster), builds a cold index in 130 ms using 21.8-35 MiB RAM, and finishes 500 concurrent queries across 64 linked git worktrees in 200 ms." src="assets/brand/bench-hero-light.svg" width="760">
   </picture>
 </p>
 
-## Why this exists
+<p align="center">
+  <i>Finding definitions, building a fresh index, and serving parallel agent queries across a 50,000-file repository.</i>
+</p>
 
-Every coding session starts with the same tax: an agent dumps 3,000-line files into its prompt just to see what functions exist, or runs broad text searches that match comments, strings, and unrelated modules. Language servers solve this for editors, at the cost of a multi-gigabyte background daemon per workspace. Universal Ctags has no call graph, no PageRank ranking, and rebuilds from scratch across linked git worktrees.
+`zmap` (ZenMap) gives coding agents and developers an instant map of a codebase across **Rust, TypeScript/TSX, JavaScript/JSX, Python, Go, C, C++, Java, Solidity, and SQL** in a single ~1.4 MiB binary.
 
-`zmap` (`1.1–1.4 MiB` static binary, zero daemon) extracts signatures, call edges, and PageRank importance across **Rust, TypeScript/TSX, JavaScript/JSX, Python, Go, C, C++, Java, Solidity, and SQL**, and memory-maps the result in `~/.cache/zmap/v1` so warm structural queries on 50,000-file monorepos return in **`5.6 ms`** (down to **`0.10–0.25 ms`** on medium repos) at **`1.8 to 4.9 MiB` RSS**.
+- **Structure first, file bodies second.** Instead of reading whole 2,000-line files or sifting through text matches in comments and strings, `zmap` returns ranked repository maps, file signatures, exact definitions, real callers, or a single function's body in milliseconds and ~50 to 200 tokens.
+- **No background daemon, nothing written in your repo.** Indexes live in your private user cache (`~/.cache/zmap` on Unix, `%LOCALAPPDATA%\zmap` on Windows), pick up file edits automatically on your next command, and use ~4 MiB of memory per lookup.
+- **Built for parallel coding agents and Git worktrees.** Installing adds skill guides for Claude Code, Codex, Cursor, Grok Build, Antigravity, OpenCode, and Raptor, can optionally stand in for `ctags`, `etags`, and `readtags`, and shares parsed files across dozens of linked Git worktrees so parallel agent runs do not repeat cold scans.
 
 ## Install
 
-### Linux & macOS (including Debian 9+, RHEL 7+, Alpine, x86_64, ARM64, i686, ARMv7, and RISC-V 64)
+On **Linux** or **macOS**:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenMap/main/scripts/install.sh | sh
 ```
 
-The Linux installer ships zero-`glibc` static `musl` binaries across `x86_64`, `aarch64`, 32-bit `i686`, `armv7hf`, and `riscv64gc`, so it runs identically on Debian 9 Stretch (`glibc 2.24`) through Debian 13, Ubuntu LTS, CentOS/RHEL, Alpine, and rolling distributions without shared-library mismatches—including older pre-`AVX2` Xeon/VM CPUs via hardware `SSE2`. Pass `-s -- --with-ctags-shim` to also link `ctags`, `etags`, and `readtags` drop-in shims (any existing binary is backed up first).
-
-### Windows (PowerShell, x64 & ARM64)
+On **Windows** (PowerShell):
 
 ```powershell
 irm https://raw.githubusercontent.com/PedroACFerreira/ZenMap/main/scripts/install.ps1 | iex
 ```
 
-### From source (Rust 1.89+)
+The installer places `zmap` in `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows), wires skill guides for your installed coding agents, and keeps your binary current as new [GitHub Releases](https://github.com/PedroACFerreira/ZenMap/releases) ship (verifying SHA-256 checksums before replacing anything). Pass `-s -- --with-ctags-shim` on Unix if you also want `ctags`, `etags`, and `readtags` routed through `zmap`. Run `zmap --update` anytime to update on demand, `zmap --auto-update off` (or `--no-auto-update` / `-NoAutoUpdate`) to opt out of daily background checks, and `--uninstall` (`-Uninstall`) to remove everything cleanly. Source builds work via `cargo install --git https://github.com/PedroACFerreira/ZenMap.git --locked` (Rust 1.89+).
 
-```sh
-cargo install --git https://github.com/PedroACFerreira/ZenMap.git --locked
-```
+## Everyday Commands
 
-Once installed, `zmap` enables 24h non-blocking SHA-256-verified background auto-updates from GitHub Releases (`--no-auto-update` / `-NoAutoUpdate` to disable, or `zmap --auto-update off`) and wires a compact instruction block into **Claude Code, Codex, Cursor, Grok Build, Antigravity, OpenCode, and Aider** (`--no-wire-agents` to skip, `zmap --unwire-agents` to remove cleanly).
+| What you want | Command |
+| :--- | :--- |
+| Ranked overview of a repository within a token budget | `zmap outline --budget 2000` |
+| Signatures, types, line numbers, and doc lines of a file | `zmap outline src/engine.rs` |
+| Jump straight to a symbol or `Type.method` definition | `zmap def verify_token` |
+| Find real reference sites (skipping comments, strings, and tests) | `zmap refs verify_token --no-tests` |
+| List incoming callers or trait/interface implementations | `zmap refs verify_token --callers` |
+| Check downstream callers and tests affected by uncommitted edits | `zmap impact --git-diff` |
+| Read one complete function body plus its local helper signatures | `zmap slice src/auth.rs:verify_token` |
+| Check setup health, cache status, or updates | `zmap --doctor` or `zmap --update` |
 
-## Everyday usage
-
-```sh
-zmap outline --budget 2000             # PageRank-ranked repo map budgeted to ~2,000 tokens
-zmap outline src/engine.rs             # Signatures, types, line spans, and doc summaries (no bodies)
-zmap outline src/ --exported           # Exported API skeleton across a directory
-zmap def verify_token                  # Exact file:line definition + signature (or Type.method)
-zmap refs verify_token --no-tests      # Every real reference site, skipping comments & strings
-zmap refs verify_token --callers       # Incoming callers in the symbol graph (--impls for trait/interface impls)
-zmap impact verify_token --depth 3     # Transitive blast radius + affected downstream tests
-zmap impact --git-diff                 # Blast radius of current uncommitted git changes
-zmap slice src/auth.rs:verify_token    # Complete symbol body + referenced same-file helper signatures
-zmap --json def verify_token           # Deterministic machine-readable JSON output
-```
+Pass `--json` to any query for deterministic machine-readable output.
 
 ## Benchmarks
 
-Measured with `hyperfine` and `/usr/bin/time -v` on a 50,000-file polyglot repository across all 10 supported language families (`~275,000` symbols, Linux `x86_64` NVMe, AMD Ryzen 9 9950X3D):
+### Real open-source repositories
 
-| Workload | `zmap` (`gnu` / `musl`) | `ast-grep` `0.43.0` | Universal Ctags `6.2.0` | Speedup / Savings |
-| --- | --- | --- | --- | --- |
-| **Warm symbol definition (`def`, 50k files)** | **`5.6 ms`** (`4.8` / `3.6 MiB` RSS) | `325.6 ms` (`10.4 MiB`) | `1,236.2 ms` (`163.6 MiB` rebuild) | **`58x`** vs `ast-grep`, **`220x`** vs `ctags` |
-| **Cold 50,000-file index build (16t)** | **`130–160 ms`** (`21.8–35 MiB` RSS) | n/a (no persistent index) | `1,236.2 ms` (`163.6 MiB` RSS) | **`9.5x` faster**, **`7.5x` less RAM** |
-| **500-process swarm across 64 git worktrees** | **`200 ms` / wave** (`0` failures) | `~81.4 s` repeated scans | `~79.1 s` repeated `tags` builds | **Shared delta+base pool + `pwrite` ledger** |
+| Repository | Source files | Symbols | Cold index build | Warm `def` | Warm `outline` |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| [`biomejs/biome`](https://github.com/biomejs/biome) (Rust + TS/JS) | 12,357 | 134,277 | **239 ms** | **4.0 ms** | **10.6 ms** |
+| [`facebook/pyrefly`](https://github.com/facebook/pyrefly) (Rust + Python) | 9,802 | 204,248 | **244 ms** | **2.2 ms** | **6.6 ms** |
+| [`quickwit-oss/tantivy`](https://github.com/quickwit-oss/tantivy) (Rust) | 537 | 12,357 | **24.8 ms** | **0.63 ms** | **1.23 ms** |
 
-Full methodology, warm vs. cold breakdowns, and reproduction commands live in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+### 50,000-file polyglot head-to-head (~275,000 symbols across 10 languages)
 
-### When `zmap` won't help
+| Task | ZenMap | `ast-grep` 0.43 | Universal Ctags 6.2 | Result |
+| :--- | ---: | ---: | ---: | :--- |
+| Find a symbol definition (warm) | **5.6 ms** (3.6–4.8 MiB) | 325.6 ms (10.4 MiB) | 1,236 ms (164 MiB) | **58x faster than `ast-grep`, 220x vs `ctags`** |
+| Full index build from scratch (16 cores) | **130 ms** (21.8–35 MiB) | n/a (no saved index) | 1,236 ms (164 MiB) | **9.5x faster, 7.5x less memory** |
+| 500 parallel queries across 64 Git worktrees | **200 ms / wave** | ~81.4 s | ~79.1 s | **Shared worktree cache, 0 lock stalls** |
 
-- **Tiny 1-to-5 file scripts:** Reading the file directly or running `rg` is already instantaneous.
-- **Type-checked overload or macro resolution:** `zmap` uses zero-allocation SIMD structural scanners, not a full compiler frontend. When two unrelated types define a method with the same bare name, `zmap` ranks candidates by PageRank and module proximity rather than full Hindley-Milner or C++ template instantiation.
-- **Arbitrary string or log search:** Use [`ZenGrep` (`zrg`)](https://github.com/PedroACFerreira/ZenGrep) or `ripgrep` for free-text, regex, or log-line searches.
+Measured on Linux (AMD Ryzen 9 9950X3D, NVMe). Full methodology and reproduction commands are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md), or run `zmap --bench` inside any repository.
 
-## How it works
+## Good to Know
+
+- **Small projects.** On a 5-file repository, reading the file directly or running `rg` is already instant.
+- **Shared method names.** ZenMap scans code structure rather than running a full compiler. When unrelated types define a method with the same bare name (`parse`, `new`, `check`), it ranks matches by graph importance and folder proximity — pass `Type.method` or `--scope Type` to narrow to one type.
+- **Free-text and log search.** ZenMap indexes declarations, imports, and call sites, not arbitrary strings or log lines. Pair it with [ZenGrep (`zrg`)](https://github.com/PedroACFerreira/ZenGrep) for text and regex search.
+- **Top-level folder guard.** Running `zmap` on `/`, your home directory, or similar broad system folders is refused by default so a coding agent cannot accidentally crawl your whole machine.
+
+## How It Works
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/brand/how-it-works-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/brand/how-it-works-light.svg">
-    <img alt="How ZenMap works: zero-allocation SIMD scanners extract symbols and call edges into a private 4 KiB page-authenticated mmap index and shared multi-worktree pool under ~/.cache/zmap/v1, answering structural queries in single-digit milliseconds." src="assets/brand/how-it-works-light.svg" width="760">
+    <img alt="ZenMap scans 10 languages in parallel while skipping comments and strings, saves a ranked symbol graph in ~/.cache/zmap shared across Git worktrees, and answers outline, def, refs, impact, and slice queries in milliseconds." src="assets/brand/how-it-works-light.svg" width="760">
   </picture>
 </p>
 
-1. **Zero-per-file-allocation 5-tier SIMD scan:** Runtime-dispatched `AVX-512BW`, `AVX2`, `SSE2` (including older pre-`AVX2` Xeon/VM and 32-bit `i686` CPUs), `ARM64 NEON`, or carry-free 64-bit SWAR byte-class kernels skip comments, string literals, raw/dollar-quoted blocks, and binary blobs at memory bandwidth, extracting declarations, signatures, doc lines, and call references using stack-inline scope frames (`0` heap allocations per file).
-2. **PageRank over the symbol graph:** Cross-file definitions and references form a directed graph solved with power-iteration PageRank, surfacing architectural entry points first when fitting a repository map into `--budget` tokens.
-3. **Authenticated zero-copy mmap (`~/.cache/zmap/v1`):** Indexes live outside your repository (`0700` private permissions, zero `git status` pollution). Every 4 KiB page carries a keyed `SipHash-2-4` integrity tag, while parent-ID deduplicated `.dirs` leaf records (`ZMAPDIR11`) verify 50,000+ file workspaces in ~`4–5 ms` without path re-parsing.
-4. **Two-level 64-worktree / 500-agent swarm pool:** Across 64+ linked `git worktree` checkouts, `zmap` verifies reciprocal `.git` / `commondir` pointers, shares an immutable base blob pool plus a compact delta overlay, and updates telemetry via zero-inode-churn in-place `pwrite` so massive parallel agent swarms never duplicate cold scans or thrash locks.
+ZenMap scans source files across CPU cores while skipping comments, string literals, and ignored folders, extracting declarations, signatures, doc summaries, imports, and call sites without per-file memory churn. It ranks symbols by graph importance so budgeted repository maps surface core entry points ahead of leaf helpers, and stores the index in your private user cache (`~/.cache/zmap` on Unix, `%LOCALAPPDATA%\zmap` on Windows). Repeat queries memory-map only the pages they touch, verify cache integrity and file timestamps in a few milliseconds, and rebuild automatically if any cached byte is damaged. Across linked Git worktrees, unchanged files reuse a shared parsed pool so parallel agent branches only scan what they actually edited. Design details are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and on the [project site](https://pedroacferreira.github.io/ZenMap/).
 
-Deep-dive binary layouts and OS compatibility details across Linux (`x86_64`, `aarch64`, `i686`, `armv7`, `riscv64gc`, `ppc64le`, kernels `< 5.6` and `< 4.11`), macOS, Windows, FreeBSD, NetBSD, OpenBSD, DragonFlyBSD, Illumos/Solaris, and Android are documented in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+## Companion Tools
 
-## Safety, diagnostics, & uninstall
-
-```sh
-zmap --update              # Self-update from GitHub Releases (SHA-256 verified; --check to inspect)
-zmap --auto-update status  # Inspect or toggle 24h background auto-update (on | off | status)
-zmap --doctor              # Active SIMD tier, cache path, auto-update, wired harnesses, companions
-zmap --verify              # Verify every 4 KiB MAC page of the workspace index
-zmap --bench               # Run interleaved cold-build + warm-query self-benchmark
-zmap --cache status        # Inspect, prune (--cache prune), or clear (--cache clear) ~/.cache/zmap/v1
-zmap --stats               # Show local query & token-savings ledger (--telemetry on|off|status)
-zmap --rebuild             # Force a clean index + worktree-pool rebuild
-zmap --unwire-agents       # Cleanly remove ZENMAP blocks from all agent config files
-```
-
-To uninstall completely, run `install.sh --uninstall` on Linux/macOS or `install.ps1 -Uninstall` on Windows, then `rm -rf ~/.cache/zmap` (or `%LOCALAPPDATA%\zmap` on Windows).
-
-## Companion tools
-
-`ZenMap` is part of a small zero-daemon CLI suite designed to keep coding agents fast and token-lean:
-
-- [**ZenFind (`zf` / `zfd`)**](https://github.com/PedroACFerreira/ZenFind) — sub-millisecond file discovery and repository tree X-rays.
-- [**ZenGrep (`zrg`)**](https://github.com/PedroACFerreira/ZenGrep) — trigram-indexed literal and regex code search.
-- [**ZenGit (`zgit`)**](https://github.com/PedroACFerreira/ZenGit) — indexed commit-history search (`git log -S` / `-G` in milliseconds).
+- **[ZenFind (`zf` / `zfd`)](https://github.com/PedroACFerreira/ZenFind)**: Instant whole-disk file search and folder size breakdowns.
+- **[ZenGrep (`zrg`)](https://github.com/PedroACFerreira/ZenGrep)**: A drop-in `ripgrep` that remembers your repo (~1 ms repeat text searches).
+- **[ZenGit (`zgit`)](https://github.com/PedroACFerreira/ZenGit)**: A drop-in `git` wrapper for millisecond commit-history search (`git log -S` and `-G`).
+- **[ZenTest (`ztest`)](https://github.com/PedroACFerreira/ZenTest)**: A drop-in test wrapper that keeps failures intact and folds passing test noise.
 
 ## License
 
-Dual-licensed under [MIT](LICENSE-MIT) or the [Unlicense](UNLICENSE) ([`COPYING`](COPYING)).
+Dual-licensed under the [MIT License](LICENSE-MIT) or [The Unlicense](UNLICENSE), at your option ([`COPYING`](COPYING)).

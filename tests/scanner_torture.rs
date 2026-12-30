@@ -525,7 +525,7 @@ fn bounded_recursion_on_worker_stack_and_300_sql_dollar_functions() {
         t0.elapsed().as_millis()
     );
 
-    // 4. Round 3 language edge-case regressions:
+    // 4. Language edge-case regressions:
     // - TS generic object return type `Promise<{ a: string; b: number }>`
     // - Go grouped `type ( ... )` and `const ( ... )`
     // - Rust Unicode lifetime `'日本語` + Markdown bold doc `/// **Bold** summary`
@@ -585,7 +585,7 @@ fn bounded_recursion_on_worker_stack_and_300_sql_dollar_functions() {
     assert!(c_out.syms.iter().any(|s| c_out.str_at(s.name) == "latin1_fn"));
     assert!(call_names(&c_out).contains(&("", "use_widget", RefKind::Call)));
 
-    // 5. Round 4 lexer & scanner regressions:
+    // 5. Lexer & scanner regressions:
     // - 1 MB single-line Python array of strings finishes in < 100 ms (`O(N)` 256-byte chunked window!)
     //   + `f"{val:{width}'<10}"` nested format-spec braces + `import os; def after_semi(): ...`
     // - Semicolon-free TS `export { a }\nexport function afterAsiExport() {}`
@@ -651,7 +651,7 @@ fn bounded_recursion_on_worker_stack_and_300_sql_dollar_functions() {
     let ln_ref = sql_r4.refs.iter().find(|r| sql_r4.str_at(r.name) == "line_six_callee").unwrap();
     assert_eq!(ln_ref.line, 6, "SQL DollarBody inner ref must report exact file line 6");
 
-    // 4. Round 5 regressions: TS `!` non-null division & `++`/`--` division, CRLF regex reset,
+    // 6. TS `!` non-null division & `++`/`--` division, CRLF regex reset,
     // Python raw `r"""..."""` docstrings, Rust quoted `/// Returns "ok"` docstrings, Java `non-sealed`,
     // and `LocalSet` O(1) scaling past 24 locals!
     let ts_r5 = scan_str(
@@ -696,7 +696,7 @@ fn bounded_recursion_on_worker_stack_and_300_sql_dollar_functions() {
         "Java private non-sealed class must NOT carry SYM_FLAG_EXPORTED!"
     );
 
-    // 5. Round 6 regressions: Java enum constants + `private @Annotation`, Rust `{self as bar, sub::*}`,
+    // 7. Java enum constants + `private @Annotation`, Rust `{self as bar, sub::*}`,
     // TS top-level block `const` non-leak + `describe/it` calls + `export type *` + `?`/`!` class members
     // + ASI newline `!/^re\{/`, T-SQL `[dbo].[Users]` + unnamed `CREATE INDEX ON`, chained `.close()`
     // with shadowed local `close`, and Python `\` continued imports!
@@ -772,7 +772,7 @@ fn bounded_recursion_on_worker_stack_and_300_sql_dollar_functions() {
     assert!(py_imps.contains(&"alpha_imp") && py_imps.contains(&"beta_imp"));
     assert!(call_names(&py_r6).contains(&("", "close", RefKind::Call)));
 
-    // Round 7 regressions:
+    // 8. Top-level calls, linear dot-chains, and nested scope boundaries:
     // (1) TS bare top-level calls (`main()`, `getClient().close()`), regex after `/** doc */` & `if (x) !/re/`,
     //     and O(N) linear behavior on 15k `.ident` chains & 15k `function, function, ...`!
     let ts_r7 = scan_str(
@@ -822,7 +822,7 @@ fn bounded_recursion_on_worker_stack_and_300_sql_dollar_functions() {
         "nested class method call g_inner() must not be attributed to outer def f()!"
     );
 
-    // Round 8 regressions:
+    // 9. Default-export regexes, semicolon-free declarations, and multiline parameter lists:
     // (1) `export default /re/` regex literal + `export default { plugins: [react()] }`
     // + semicolon-less `declare function` / `abstract` method ASI + 20-line param list
     let ts_r8_re = scan_str(
@@ -878,7 +878,7 @@ fn bounded_recursion_on_worker_stack_and_300_sql_dollar_functions() {
     assert!(sym_names(&go_r8).iter().any(|s| s.0 == "TallGo"));
     assert!(call_names(&go_r8).contains(&("", "innerGoCall", RefKind::Call)));
 
-    // Round 9 regressions:
+    // 10. Sibling method span boundaries, JSDoc overloads, and nested generic return types:
     // (1) Python indented sibling methods must NOT bleed `end_line` onto next method's `decl_line`
     let py_r9 = scan_str(
         Lang::Python,
@@ -944,7 +944,7 @@ fn bounded_recursion_on_worker_stack_and_300_sql_dollar_functions() {
 }
 
 #[test]
-fn round10_minified_tsx_rust_cfg_not_go_func_lit_and_cpp_shift_init() {
+fn minified_tsx_rust_cfg_not_go_func_lit_and_cpp_shift_init() {
     // (1) Minified `.tsx` single-quoted imports (`from'./b'`, `import'./side'`, `as'd'`) + JSX apostrophes
     let tsx = scan_str(
         Lang::Tsx,

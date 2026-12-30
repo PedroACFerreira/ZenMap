@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>ZenMap (zmap) | Instant structural code map and symbol graph</title>
-  <meta name="description" content="Single-digit millisecond structural repository map, symbol definitions, call-graph references, and blast-radius impact across 10 languages in a 1.4 MiB static binary.">
+  <title>ZenMap (zmap) | Fast structural code maps for coding agents</title>
+  <meta name="description" content="Fast structural repository maps, symbol definitions, caller graphs, and single-symbol slices across 10 languages in a 1.4 MiB standalone binary.">
   <script>
     (function () {
       try {
@@ -467,7 +467,7 @@
     /* Companion cards & footer */
     .suite-grid {
       display: grid;
-      grid-template-columns: repeat(3, minmax(0, 1fr));
+      grid-template-columns: repeat(2, minmax(0, 1fr));
       gap: 12px;
     }
     .suite-card {
@@ -545,27 +545,26 @@
 
   <main id="top" class="wrap">
     <section class="hero">
-      <div class="eyebrow">zmap v0.1.0, 10 languages, zero daemon</div>
-      <h1>Structural code maps and call graphs in 5.6 milliseconds.</h1>
+      <div class="eyebrow">zmap v0.1.0, 10 languages, no daemon</div>
+      <h1>Fast structural code maps and caller graphs for coding agents.</h1>
       <p class="lede">
-        Coding agents burn thousands of prompt tokens reading whole files or chasing noisy text matches.
-        <code>zmap</code> indexes declarations, signatures, call edges, and PageRank importance into a private
-        memory-mapped cache so 50,000-file queries finish in 5.6 ms at 3.6 to 4.8 MiB RAM.
+        Stop burning thousands of tokens reading whole source files or chasing noisy text matches in comments and strings.
+        <code>zmap</code> keeps a ranked symbol and caller map in your private user cache so lookups finish in a few milliseconds at ~4 MiB RAM.
       </p>
 
       <div class="install-card">
         <div class="tab-strip" role="tablist" aria-label="Operating system install command">
           <button type="button" class="tab-btn" role="tab" aria-selected="true" data-install="unix">Linux / macOS</button>
-          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-install="debian">Debian 9+ / Alpine / Multi-Arch</button>
+          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-install="debian">With ctags shim</button>
           <button type="button" class="tab-btn" role="tab" aria-selected="false" data-install="win">Windows</button>
-          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-install="cargo">Cargo / BSD</button>
+          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-install="cargo">From source</button>
         </div>
         <div class="cmd-row">
           <pre class="cmd-box" id="install-cmd">curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenMap/main/scripts/install.sh | sh</pre>
           <button type="button" class="copy-btn" id="copy-install">Copy</button>
         </div>
         <p class="install-note" id="install-note">
-          Installs a zero-glibc static Linux binary (x86_64, ARM64, i686, ARMv7, or RISC-V 64) or native macOS build into <code>~/.local/bin/zmap</code> and wires detected coding agents.
+          Installs <code>~/.local/bin/zmap</code> on Linux or macOS, adds skill guides for your installed coding agents, and keeps your binary updated automatically from GitHub Releases (SHA-256 verified).
         </p>
       </div>
 
@@ -573,34 +572,34 @@
         <div class="metric-card">
           <div class="metric-head">
             <span class="metric-label">Warm 50k lookup</span>
-            <button type="button" class="q-btn" aria-expanded="false" data-explain="mac" aria-label="Explain authenticated memory-mapped lookup">?</button>
+            <button type="button" class="q-btn" aria-expanded="false" data-explain="mac" aria-label="Explain fast cached lookup">?</button>
           </div>
           <div class="metric-val">5.6 ms</div>
-          <p class="metric-sub">58x faster than ast-grep, 220x faster than ctags rebuild</p>
+          <p class="metric-sub">58x faster than ast-grep, 220x faster than ctags</p>
         </div>
         <div class="metric-card">
           <div class="metric-head">
             <span class="metric-label">Cold 50k build</span>
-            <button type="button" class="q-btn" aria-expanded="false" data-explain="zeroalloc" aria-label="Explain zero-allocation SIMD scan">?</button>
+            <button type="button" class="q-btn" aria-expanded="false" data-explain="zeroalloc" aria-label="Explain parallel index build">?</button>
           </div>
           <div class="metric-val">130 ms</div>
-          <p class="metric-sub">16-thread BFS walk and streamed reference graph</p>
+          <p class="metric-sub">Declarations, call graph, and ranked importance</p>
         </div>
         <div class="metric-card">
           <div class="metric-head">
             <span class="metric-label">500-agent swarm</span>
-            <button type="button" class="q-btn" aria-expanded="false" data-explain="pool" aria-label="Explain shared git worktree pool">?</button>
+            <button type="button" class="q-btn" aria-expanded="false" data-explain="pool" aria-label="Explain shared Git worktree cache">?</button>
           </div>
           <div class="metric-val">200 ms</div>
-          <p class="metric-sub">Shared base+delta pool across 64 git worktrees</p>
+          <p class="metric-sub">Shared parsed pool across 64 Git worktrees</p>
         </div>
         <div class="metric-card">
           <div class="metric-head">
-            <span class="metric-label">Multi-OS binary</span>
-            <button type="button" class="q-btn" aria-expanded="false" data-explain="portability" aria-label="Explain older Debian and multi-OS portability">?</button>
+            <span class="metric-label">Single binary</span>
+            <button type="button" class="q-btn" aria-expanded="false" data-explain="portability" aria-label="Explain cross-platform support">?</button>
           </div>
           <div class="metric-val">1.4 MiB</div>
-          <p class="metric-sub">Debian 9+, Alpine, macOS, Windows, BSD, ARM64, RISC-V</p>
+          <p class="metric-sub">Linux, macOS, Windows, BSDs, x64 and ARM64</p>
         </div>
       </div>
 
@@ -650,24 +649,25 @@
     <section class="sec" id="benchmarks">
       <div class="sec-head">
         <div>
-          <h2>Measured 50,000-file benchmarks and honest limits</h2>
+          <h2>Benchmarks and good to know</h2>
           <p class="sec-desc">
-            Captured on a 50,000-file polyglot repository across Rust, TypeScript/TSX, JavaScript/JSX, Python, Go, C, C++, Java, Solidity, and SQL (~275,000 symbols on NVMe).
+            Measured on real open-source repositories (<code>biome</code>, <code>pyrefly</code>, <code>tantivy</code>) and on a 50,000-file polyglot repository across all 10 supported languages.
           </p>
         </div>
       </div>
       <div class="tab-strip" role="tablist" aria-label="Benchmark workload">
-        <button type="button" class="tab-btn" role="tab" aria-selected="true" data-bench="warm">Warm 50k lookup</button>
-        <button type="button" class="tab-btn" role="tab" aria-selected="false" data-bench="cold">Cold 50k build &amp; RAM</button>
+        <button type="button" class="tab-btn" role="tab" aria-selected="true" data-bench="oss">Open-source repos</button>
+        <button type="button" class="tab-btn" role="tab" aria-selected="false" data-bench="warm">Warm 50k lookup</button>
+        <button type="button" class="tab-btn" role="tab" aria-selected="false" data-bench="cold">Cold 50k build</button>
         <button type="button" class="tab-btn" role="tab" aria-selected="false" data-bench="swarm">500-agent swarm</button>
       </div>
       <div class="bench-panel" id="bench-rows"></div>
       <div class="honest-box">
-        <h3>When zmap will not help</h3>
+        <h3>Good to know</h3>
         <ul class="honest-list">
-          <li><strong>Tiny 1-to-5 file scripts:</strong> Reading the file directly or running <code>rg</code> is already immediate.</li>
-          <li><strong>Full compiler type inference:</strong> <code>zmap</code> uses zero-allocation SIMD structural scanners rather than a heavyweight language-server daemon. Overloaded method names across unrelated types are ranked by PageRank and module proximity rather than full type-checking.</li>
-          <li><strong>Free-text or log-line search:</strong> Reach for <a href="https://github.com/PedroACFerreira/ZenGrep">ZenGrep (zrg)</a> or <code>ripgrep</code> when searching arbitrary string literals or prose.</li>
+          <li><strong>Small projects:</strong> On a 5-file project, reading the file directly or running <code>rg</code> is already instant.</li>
+          <li><strong>Shared method names:</strong> <code>zmap</code> scans code structure rather than running a full compiler. When unrelated types share a bare method name, matches are ranked by graph importance and folder proximity (pass <code>Type.method</code> or <code>--scope Type</code> to narrow).</li>
+          <li><strong>Free-text or log search:</strong> Pair <code>zmap</code> with <a href="https://github.com/PedroACFerreira/ZenGrep">ZenGrep (zrg)</a> or <code>ripgrep</code> when searching arbitrary strings or log files.</li>
         </ul>
       </div>
     </section>
@@ -675,17 +675,17 @@
     <section class="sec" id="swarm">
       <div class="sec-head">
         <div>
-          <h2>Cache safety and multi-worktree swarm behavior</h2>
+          <h2>Private cache and Git worktree sharing</h2>
           <p class="sec-desc">
-            Inspect how <code>~/.cache/zmap/v1</code> handles cold builds, warm hits, rapid edits, and 32+ linked git worktrees without touching your repository.
+            How <code>~/.cache/zmap</code> handles repeat lookups, live file edits, and dozens of linked Git worktrees without writing anything inside your repository.
           </p>
         </div>
       </div>
       <div class="tab-strip" role="tablist" aria-label="Cache lifecycle state">
-        <button type="button" class="tab-btn" role="tab" aria-selected="true" data-state="warm">Warm 4 KiB MAC hit</button>
-        <button type="button" class="tab-btn" role="tab" aria-selected="false" data-state="worktree">32-worktree pool</button>
-        <button type="button" class="tab-btn" role="tab" aria-selected="false" data-state="racy">Same-second edit</button>
-        <button type="button" class="tab-btn" role="tab" aria-selected="false" data-state="corrupt">Corrupt byte recovery</button>
+        <button type="button" class="tab-btn" role="tab" aria-selected="true" data-state="warm">Warm cache hit</button>
+        <button type="button" class="tab-btn" role="tab" aria-selected="false" data-state="worktree">Shared Git worktrees</button>
+        <button type="button" class="tab-btn" role="tab" aria-selected="false" data-state="racy">Instant edit detection</button>
+        <button type="button" class="tab-btn" role="tab" aria-selected="false" data-state="corrupt">Automatic recovery</button>
       </div>
       <div class="state-card">
         <p id="state-summary" style="margin:0;font-size:16px;"></p>
@@ -697,21 +697,25 @@
       <div class="sec-head">
         <div>
           <h2>Part of the Zen CLI suite</h2>
-          <p class="sec-desc">Four small, zero-daemon binaries built to keep coding agents fast and token-lean.</p>
+          <p class="sec-desc">Small, standalone CLI tools built to keep coding agents fast and light on tokens.</p>
         </div>
       </div>
       <div class="suite-grid">
         <a class="suite-card" href="https://github.com/PedroACFerreira/ZenFind">
           <div class="suite-name">ZenFind (zf / zfd)</div>
-          <p class="suite-desc">Sub-millisecond file discovery, duplicate detection, and directory X-rays.</p>
+          <p class="suite-desc">Instant whole-disk file search, duplicate checks, and folder size breakdowns.</p>
         </a>
         <a class="suite-card" href="https://github.com/PedroACFerreira/ZenGrep">
           <div class="suite-name">ZenGrep (zrg)</div>
-          <p class="suite-desc">Trigram-indexed literal and regex search across repositories and worktrees.</p>
+          <p class="suite-desc">A drop-in ripgrep that remembers your repo (~1 ms repeat text searches).</p>
         </a>
         <a class="suite-card" href="https://github.com/PedroACFerreira/ZenGit">
           <div class="suite-name">ZenGit (zgit)</div>
-          <p class="suite-desc">Indexed commit-history search turning git log -S and -G into millisecond lookups.</p>
+          <p class="suite-desc">Drop-in git wrapper turning commit-history searches into millisecond lookups.</p>
+        </a>
+        <a class="suite-card" href="https://github.com/PedroACFerreira/ZenTest">
+          <div class="suite-name">ZenTest (ztest)</div>
+          <p class="suite-desc">Drop-in test wrapper that keeps every failure and folds passing test noise.</p>
         </a>
       </div>
     </section>
@@ -734,38 +738,38 @@
       var INSTALLS = {
         unix: {
           cmd: "curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenMap/main/scripts/install.sh | sh",
-          note: "Installs a zero-glibc static Linux binary (x86_64, ARM64, i686, ARMv7, or RISC-V 64) or native macOS build into ~/.local/bin/zmap and wires detected coding agents."
+          note: "Installs ~/.local/bin/zmap on Linux or macOS, adds skill guides for your installed coding agents, and keeps your binary updated automatically from GitHub Releases (SHA-256 verified)."
         },
         debian: {
           cmd: "curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenMap/main/scripts/install.sh | sh -s -- --with-ctags-shim",
-          note: "Verified live on Debian 9 Stretch (glibc 2.24), Ubuntu LTS, RHEL/CentOS 7+, and Alpine (dash / ash), including older pre-AVX2 Xeon/VM CPUs via hardware SSE2 and kernels older than 4.11 and 5.6."
+          note: "Also links ctags, etags, and readtags through zmap (backing up any existing binaries first) so editors and scripts get millisecond tag lookups."
         },
         win: {
           cmd: "irm https://raw.githubusercontent.com/PedroACFerreira/ZenMap/main/scripts/install.ps1 | iex",
-          note: "Installs zmap.exe (x86_64 or ARM64) into %USERPROFILE%\\.local\\bin with native 64-bit NTFS file-ID tracking, adds it to your User PATH, and wires detected coding agents."
+          note: "Installs zmap.exe (x64 or ARM64) into %USERPROFILE%\\.local\\bin, adds it to your User PATH, wires your installed coding agents, and enables verified automatic updates."
         },
         cargo: {
           cmd: "cargo install --git https://github.com/PedroACFerreira/ZenMap.git --locked",
-          note: "Builds cleanly from source with zero warnings across Linux, macOS, Windows, FreeBSD, NetBSD, OpenBSD, DragonFlyBSD, Illumos/Solaris, and Android."
+          note: "Builds cleanly from source (Rust 1.89+) across Linux, macOS, Windows, FreeBSD, NetBSD, OpenBSD, Illumos/Solaris, and Android."
         }
       };
 
       var EXPLAINS = {
         mac: {
           title: "How warm 50,000-file lookups stay safe at 5.6 ms",
-          body: "Instead of re-parsing files or trusting raw cache bytes blindly, zmap verifies all 50,526 paths using integer-indexed parent directory descriptors plus deduplicated leaf names, then checks a keyed SipHash-2-4 tag on each 4 KiB page it touches."
+          body: "Instead of re-parsing source files or blindly trusting raw cache bytes, zmap checks folder and file timestamps in a few milliseconds and verifies integrity tags on only the 4 KiB cache pages a query touches."
         },
         zeroalloc: {
-          title: "Why 16-thread BFS walks and streamed references matter",
-          body: "Deep monorepos often nest all packages inside a single top-level folder. zmap expands directory frontiers across all 16 worker threads, keeps scope stacks inline on each thread stack, and streams call references directly into index sections without large temporary buffers."
+          title: "How a 50,000-file repository indexes in 130 ms",
+          body: "zmap walks directory trees across all CPU cores, skips comments and string literals at memory speed, reuses per-thread scratch buffers instead of allocating per file, and streams symbol references straight to disk."
         },
         pool: {
-          title: "How 500 concurrent processes share 64 linked git worktrees",
-          body: "Across 64 linked git worktrees, over 99% of source files are identical. After verifying reciprocal gitdir pointers, zmap shares an immutable base pool, writes modified branch files into a tiny delta overlay, and updates stats in place without temp-file churn."
+          title: "How 500 concurrent queries share 64 linked Git worktrees",
+          body: "Across linked Git worktrees, over 99% of source files are identical. zmap shares a read-only base pool of parsed files across worktrees and writes only branch-specific edits into a small overlay."
         },
         portability: {
-          title: "Running on Debian 9, legacy Xeon VMs, ARM64, RISC-V, BSDs, and Windows",
-          body: "Static Linux binaries carry zero shared glibc dependencies across x86_64, ARM64, 32-bit i686, ARMv7, and 64-bit RISC-V. Older pre-AVX2 CPUs accelerate scans with hardware SSE2, older Linux kernels fall back cleanly from openat2/statx, and Windows uses native 64-bit file handles."
+          title: "Runs everywhere without background services",
+          body: "Prebuilt binaries ship for Linux (static musl and gnu on x86_64 and ARM64), macOS (Apple Silicon and Intel), and Windows (x64 and ARM64), with clean source builds across BSDs and older Linux systems."
         }
       };
 
@@ -880,18 +884,23 @@
       };
 
       var BENCHES = {
+        oss: [
+          { label: "biomejs/biome (12,357 files, 134k symbols)", metric: "4.0 ms def, 10.6 ms outline, 239 ms cold build", pct: 18, accent: true },
+          { label: "facebook/pyrefly (9,802 files, 204k symbols)", metric: "2.2 ms def, 6.6 ms outline, 244 ms cold build", pct: 15, accent: true },
+          { label: "quickwit-oss/tantivy (537 files, 12k symbols)", metric: "0.63 ms def, 1.23 ms outline, 24.8 ms cold build", pct: 4, accent: true }
+        ],
         warm: [
-          { label: "zmap def (50k files, static musl)", metric: "5.6 ms, 3.6 MiB RSS", pct: 2, accent: true },
-          { label: "zmap def (50k files, Linux gnu)", metric: "5.6 ms, 4.8 MiB RSS", pct: 2, accent: true },
-          { label: "ast-grep 0.43.0", metric: "325.6 ms, 10.4 MiB RSS (58x slower)", pct: 26, accent: false },
-          { label: "Universal Ctags 6.2.0 (rebuild)", metric: "1,236.2 ms, 163.6 MiB RSS (220x slower)", pct: 100, accent: false }
+          { label: "zmap def (50k files, static musl)", metric: "5.6 ms, 3.6 MiB RAM", pct: 2, accent: true },
+          { label: "zmap def (50k files, Linux gnu)", metric: "5.6 ms, 4.8 MiB RAM", pct: 2, accent: true },
+          { label: "ast-grep 0.43.0", metric: "325.6 ms, 10.4 MiB RAM (58x slower)", pct: 26, accent: false },
+          { label: "Universal Ctags 6.2.0 (rebuild)", metric: "1,236.2 ms, 163.6 MiB RAM (220x slower)", pct: 100, accent: false }
         ],
         cold: [
-          { label: "zmap cold 50k build (16 threads)", metric: "130 ms, 21.8-35 MiB peak RAM (graph + PageRank)", pct: 11, accent: true },
+          { label: "zmap cold 50k build (16 cores)", metric: "130 ms, 21.8-35 MiB peak RAM (graph + ranking)", pct: 11, accent: true },
           { label: "Universal Ctags -R (50k files)", metric: "1,236.2 ms, 163.6 MiB peak RAM (flat tags only)", pct: 100, accent: false }
         ],
         swarm: [
-          { label: "zmap (500 processes across 64 git worktrees)", metric: "0.20 s per wave, 0 lock stalls, 0 errors", pct: 2, accent: true },
+          { label: "zmap (500 queries across 64 Git worktrees)", metric: "0.20 s per wave, 0 lock stalls, 0 errors", pct: 2, accent: true },
           { label: "ast-grep x250 invocations", metric: "~81.4 s total, no shared persistent cache", pct: 100, accent: false },
           { label: "Universal Ctags across 64 worktrees", metric: "~79.1 s total, 64 full directory scans", pct: 97, accent: false }
         ]
@@ -899,35 +908,35 @@
 
       var STATES = {
         warm: {
-          summary: "On a warm 50,000-file query, zmap checks parent-ID deduplicated leaf stamps, memory-maps the index read-only, verifies 4 KiB SipHash-2-4 tags on touched pages, and exits in 5.6 ms.",
+          summary: "On a warm 50,000-file lookup, zmap checks folder and file timestamps, maps only the cache pages needed for your query, verifies page integrity, and finishes in 5.6 ms.",
           kv: [
-            ["Cache location", "~/.cache/zmap/v1 (mode 0700)"],
-            ["Pages verified", "Header + touched 4 KiB pages"],
-            ["Peak memory", "3.6 MiB RSS (musl) / 4.8 MiB (gnu)"]
+            ["Cache location", "~/.cache/zmap (private to your user)"],
+            ["Pages read", "Header + touched 4 KiB pages only"],
+            ["Memory used", "3.6 to 4.8 MiB RAM"]
           ]
         },
         worktree: {
-          summary: "Across 64 linked git worktrees and 500 concurrent agent processes, zmap validates reciprocal gitdir/commondir pointers, maps the shared immutable base pool, and updates stats in place.",
+          summary: "Across 64 linked Git worktrees and 500 concurrent agent processes, zmap verifies worktree links and shares a read-only pool of already-parsed files so unchanged code is never scanned twice.",
           kv: [
-            ["Symlink / spoof guard", "Reciprocal commondir + gitdir check"],
-            ["Unchanged worktree I/O", "0 pool writes, 0 temp-file churn"],
-            ["Swarm verification", "500 procs / 64 worktrees / 0 errors"]
+            ["Worktree check", "Verified reciprocal .git pointers"],
+            ["Unchanged files", "Reused from shared pool (0 re-parses)"],
+            ["Swarm test", "500 queries / 64 worktrees / 0 errors"]
           ]
         },
         racy: {
-          summary: "When an agent edits a file within the exact same filesystem timestamp tick as an index build, zmap treats equal-timestamp entries as racy-dirty and re-hashes content so fresh edits are never missed.",
+          summary: "Even if an agent edits a file within the exact same clock tick as an index build, zmap re-checks file contents on boundary timestamps so fresh edits are never missed.",
           kv: [
-            ["Freshness signal", "mtime_ns + ino + size + .gitignore"],
-            ["Same-tick race rule", "mtime == built_at -> content FNV-1a"],
-            ["Repository clutter", "0 files written inside target repo"]
+            ["Change check", "File timestamps, size, and ignore rules"],
+            ["Same-second edits", "Content-checked automatically"],
+            ["Repository clutter", "0 files written inside your repo"]
           ]
         },
         corrupt: {
-          summary: "If power loss or random bit-flips corrupt any byte of an index or pool file, the 4 KiB page MAC fails closed, unmaps the stale view first (avoiding Windows DELETE_PENDING), and rebuilds atomically.",
+          summary: "If a power loss or interrupted write damages any byte in the cache, page verification catches it immediately, drops the stale file cleanly, and rebuilds a fresh index.",
           kv: [
-            ["Integrity primitive", "Keyed SipHash-2-4 per 4 KiB page"],
-            ["Recovery action", "Unmap -> flock -> atomic temp rename"],
-            ["Crash behavior", "0 panics on truncated or random bytes"]
+            ["Integrity check", "Verified per 4 KiB cache page"],
+            ["Recovery", "Automatic clean rebuild under lock"],
+            ["Crash safety", "0 panics on truncated or damaged files"]
           ]
         }
       };
@@ -1072,7 +1081,7 @@
           renderBench(btn.getAttribute("data-bench"));
         });
       });
-      renderBench("warm");
+      renderBench("oss");
 
       function renderState(key) {
         var st = STATES[key];

@@ -156,6 +156,11 @@ jobs:
             file "$STAGE/zmap" | grep -Eq 'Mach-O 64-bit executable x86_64'
           else
             "$STAGE/zmap${EXT}" --version
+            SMOKE_CACHE="$(pwd -W 2>/dev/null || pwd)/dist/smoke-cache-${{ matrix.target }}"
+            mkdir -p "$SMOKE_CACHE"
+            ZMAP_CACHE_DIR="$SMOKE_CACHE" "$STAGE/zmap${EXT}" outline --budget 500 . >/dev/null
+            ZMAP_CACHE_DIR="$SMOKE_CACHE" "$STAGE/zmap${EXT}" --verify
+            rm -rf "$SMOKE_CACHE"
           fi
 
           ARCHIVE="dist/zmap-${{ matrix.target }}.${{ matrix.archive }}"

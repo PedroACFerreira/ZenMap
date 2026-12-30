@@ -354,6 +354,16 @@ fn fill_os_csprng(fresh: &mut [u8; 32]) -> bool {
         {
             let mut off = 0usize;
             while off < fresh.len() {
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                let n = unsafe {
+                    libc::syscall(
+                        libc::SYS_getrandom,
+                        fresh.as_mut_ptr().add(off) as *mut libc::c_void,
+                        fresh.len() - off,
+                        0 as libc::c_uint,
+                    ) as isize
+                };
+                #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
                 let n = unsafe {
                     libc::getrandom(
                         fresh.as_mut_ptr().add(off) as *mut libc::c_void,

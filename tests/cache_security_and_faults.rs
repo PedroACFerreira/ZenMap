@@ -395,7 +395,7 @@ fn gitignore_chmod_ctime_backslash_future_mtime_spoofed_worktree_and_legacy_kern
         ".gitignore \\# escaped hash must ignore #hash_file.rs"
     );
 
-    // 7. Round 4 security & worktree exclude regressions:
+    // 7. Security & worktree exclude regressions:
     // - Unsafe `ZMAP_CACHE_DIR=/tmp` MUST fail closed (`PermissionDenied`) instead of leaking to `~/.cache`!
     // - Symlinked `.git/config` MUST fail closed in `git_dirty_paths` (never execute `[filter]` hooks)!
     let bad_cache = open_or_build_index_in(&repo, false, Some(std::path::Path::new("/tmp")));
@@ -436,7 +436,7 @@ fn gitignore_chmod_ctime_backslash_future_mtime_spoofed_worktree_and_legacy_kern
     assert!(!sentinel.exists(), "symlinked .git/config bypassed config_has_untrusted_exec_hooks!");
     fs::remove_file(&orig_cfg).unwrap();
 
-    // 8. Round 5 Git-style coarse-tick (`ZMAPDIR8` `racy_tag`) + `.git/commondir` directory spoof
+    // 8. Git-style coarse-tick (`racy_tag`) + `.git/commondir` directory spoof
     // + `promisor` config RCE regressions:
     // (a) Simulate a coarse-timer OS (< 6.13 Linux / BSD / older Debian) where a file is overwritten
     // with the EXACT same byte length AND pinned back to the EXACT same `(mtime_sec, mtime_nsec)`!
@@ -506,7 +506,7 @@ fn gitignore_chmod_ctime_backslash_future_mtime_spoofed_worktree_and_legacy_kern
     assert!(!sentinel.exists(), "promisor uploadpack config must never execute git!");
     fs::remove_file(&promisor_cfg).unwrap();
 
-    // 9. Round 6 regression: `XDG_CACHE_HOME=/tmp/...` falls back cleanly to `$HOME/.cache/zmap/v1`!
+    // 9. `XDG_CACHE_HOME=/tmp/...` falls back cleanly to `$HOME/.cache/zmap/v1`!
     let out_xdg = Command::new(zmap_bin())
         .env_remove("ZMAP_CACHE_DIR")
         .env_remove("LOCALAPPDATA")
@@ -527,7 +527,7 @@ fn gitignore_chmod_ctime_backslash_future_mtime_spoofed_worktree_and_legacy_kern
         "must never create /tmp cache dir!"
     );
 
-    // 10. Round 7 regressions: UTF-8 BOM `.gitignore` + `--cache clear` reaps idle `.lock` inodes!
+    // 10. UTF-8 BOM `.gitignore` + `--cache clear` reaps idle `.lock` inodes!
     let bom_repo = scratch.path().join("bom_repo");
     fs::create_dir_all(&bom_repo).unwrap();
     fs::write(bom_repo.join(".gitignore"), b"\xEF\xBB\xBFbom_secret.rs\n").unwrap();
@@ -554,7 +554,7 @@ fn gitignore_chmod_ctime_backslash_future_mtime_spoofed_worktree_and_legacy_kern
         "prune_cache_dir(ClearAll) left orphaned .lock files: {remaining_locks:?}"
     );
 
-    // 11. Round 10 regressions:
+    // 11. Worktree spoof & lock recovery regressions:
     // (a) Untrusted `.git` file pointing at external primary `.git` OR fake leaf-matching `wt` dir rejected!
     let victim = scratch.path().join("victim_repo");
     fs::create_dir_all(victim.join(".git/worktrees/wt-01")).unwrap();

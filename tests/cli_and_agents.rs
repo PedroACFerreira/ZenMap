@@ -74,7 +74,7 @@ fn agent_wiring_is_selective_idempotent_and_cleanly_reversible() {
     assert!(!fake_home.join(".grok/skills/zenmap/SKILL.md").exists());
     assert_eq!(fs::read_to_string(fake_home.join(".claude/CLAUDE.md")).unwrap(), orig_claude_md);
 
-    // 4. Round 5 regression: pre-existing config WITHOUT trailing newline + user text appended AFTER
+    // 4. Pre-existing config WITHOUT trailing newline + user text appended AFTER
     // the fenced block must NOT weld lines when `--unwire-agents` runs!
     fs::write(fake_home.join(".claude/CLAUDE.md"), "# NoTrailingNewline").unwrap();
     assert!(
@@ -104,7 +104,7 @@ fn agent_wiring_is_selective_idempotent_and_cleanly_reversible() {
         "unwire welded lines when original file lacked trailing newline: {after_unwire:?}"
     );
 
-    // 5. Round 6 regression: CRLF file mentioning `<!-- zenmap:begin` in prose stays idempotent!
+    // 5. CRLF file mentioning `<!-- zenmap:begin` in prose stays idempotent!
     fs::write(fake_home.join(".claude/CLAUDE.md"), "Docs mention <!-- zenmap:begin in prose\r\n")
         .unwrap();
     for _ in 0..2 {
@@ -290,17 +290,16 @@ fn doctor_verify_bench_cache_and_redacted_telemetry_ledger() {
         assert!(dotfiles_claude.join("CLAUDE.md").exists());
         assert!(dotfiles_claude.join("skills/zenmap/SKILL.md").exists());
 
-        // Round 9:
         // (1) Inline prose / orphan `<!-- zenmap:begin -->` in CLAUDE.md and custom rules in `zenmap.mdc`
         // NEVER get deleted across `--fix` x2 and `--unwire-agents`!
-        let r9_home = scratch.path().join("r9_home");
-        fs::create_dir_all(r9_home.join(".claude")).unwrap();
-        fs::create_dir_all(r9_home.join(".cursor/rules")).unwrap();
+        let preserved_home = scratch.path().join("preserved_home");
+        fs::create_dir_all(preserved_home.join(".claude")).unwrap();
+        fs::create_dir_all(preserved_home.join(".cursor/rules")).unwrap();
         let claude_orig = "# Rules\nRemove `<!-- zenmap:begin -->` to disable.\n<!-- zenmap:begin -->\n## Critical\nMUST SURVIVE\n";
-        fs::write(r9_home.join(".claude/CLAUDE.md"), claude_orig).unwrap();
+        fs::write(preserved_home.join(".claude/CLAUDE.md"), claude_orig).unwrap();
         for _ in 0..2 {
             let st = Command::new(zmap_bin())
-                .env("HOME", &r9_home)
+                .env("HOME", &preserved_home)
                 .env("ZMAP_CACHE_DIR", &cache)
                 .args(["--audit-agents", "--fix"])
                 .status()
@@ -308,21 +307,26 @@ fn doctor_verify_bench_cache_and_redacted_telemetry_ledger() {
             assert!(st.success());
         }
         assert!(
-            fs::read_to_string(r9_home.join(".claude/CLAUDE.md")).unwrap().contains("MUST SURVIVE")
+            fs::read_to_string(preserved_home.join(".claude/CLAUDE.md"))
+                .unwrap()
+                .contains("MUST SURVIVE")
         );
         // Append user rule to `zenmap.mdc`, then `--unwire-agents`: user rule & `MUST SURVIVE` remain!
-        let mdc_p = r9_home.join(".cursor/rules/zenmap.mdc");
+        let mdc_p = preserved_home.join(".cursor/rules/zenmap.mdc");
         let mut mdc_txt = fs::read_to_string(&mdc_p).unwrap();
         mdc_txt.push_str("\n## My Extra Cursor Rule\nKEEP_CURSOR_RULE\n");
         fs::write(&mdc_p, &mdc_txt).unwrap();
         let uw = Command::new(zmap_bin())
-            .env("HOME", &r9_home)
+            .env("HOME", &preserved_home)
             .env("ZMAP_CACHE_DIR", &cache)
             .arg("--unwire-agents")
             .status()
             .unwrap();
         assert!(uw.success());
-        assert_eq!(fs::read_to_string(r9_home.join(".claude/CLAUDE.md")).unwrap(), claude_orig);
+        assert_eq!(
+            fs::read_to_string(preserved_home.join(".claude/CLAUDE.md")).unwrap(),
+            claude_orig
+        );
         let mdc_after = fs::read_to_string(&mdc_p).unwrap();
         assert!(mdc_after.contains("KEEP_CURSOR_RULE") && !mdc_after.contains("zenmap:begin"));
 
@@ -350,7 +354,7 @@ fn doctor_verify_bench_cache_and_redacted_telemetry_ledger() {
         assert!(canon_home.join(".codex/skills/zenmap/SKILL.md").is_file());
         assert!(canon_home.join(".claude/skills/zenmap/SKILL.md").is_file());
 
-        // (3) Round 10: Trailing horizontal spaces on fence markers stay recognized & unwire cleanly
+        // (3) Trailing horizontal spaces on fence markers stay recognized & unwire cleanly
         let ws_home = scratch.path().join("ws_home");
         fs::create_dir_all(ws_home.join(".claude")).unwrap();
         fs::write(

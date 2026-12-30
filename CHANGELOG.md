@@ -8,17 +8,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
-- **Sub-6 ms structural repository map and symbol graph (`zmap`):**
-  - `zmap outline [path] [--budget <tokens>] [--exported] [--depth N]` (plus shorthand `zmap .` / `zmap <path>`) for PageRank-ranked repository maps and token-lean file skeletons (imports, types, functions, methods, line spans, 1-line doc summaries, zero body bloat).
-  - `zmap def <symbol>`, `zmap refs <symbol> [--callers] [--impls] [--no-tests]`, `zmap impact [<symbol_or_file>] [--git-diff] [--depth N]`, and `zmap slice <file:symbol_or_line>` (complete symbol body plus referenced same-file helper/type signatures).
-- **Zero-per-file-allocation 5-tier SIMD language scanners across 10 language families:** Rust, TypeScript/TSX, JavaScript/JSX, Python, Go, C, C++, Java, Solidity, and SQL, accelerated with runtime-dispatched `AVX-512BW`, `AVX2`, `SSE2` (`x86_64` and 32-bit `i686`, covering older pre-`AVX2` Xeon/VM hardware), `NEON` (`aarch64`), and carry-free 64-bit SWAR.
-- **Zero-copy `ZMAPIDX1 v3` mmap cache + `ZMAPDIR11` L1-deduplicated leaf freshness + `ZMAPWTP8` 64-worktree pool:**
-  - Keyed 4 KiB per-page `SipHash-2-4` integrity verification (`zmap --verify`), parent-ID deduplicated leaf `.dirs` records (`-43%` smaller on disk, `5.6 ms` warm 50,000-file lookup), streamed `DiskRef` writer (`-19+ MiB` peak RAM on call-heavy repos), and automatic corrupt-cache self-healing.
-  - Two-level immutable base + bounded delta worktree pool (`~/.cache/zmap/v1`) plus zero-inode-churn in-place `pwrite` telemetry ledger, scaling across 64+ linked git worktrees and 500+ concurrent agent processes with zero lock stalls or `.tmp` leaks.
-- **Universal 16-target OS, CPU, and legacy-Linux portability:**
-  - Zero-`glibc` static `musl` binaries (`x86_64`, `aarch64`, 32-bit `i686`, `armv7hf`, `riscv64gc`, `ppc64le`) alongside `gnu`, macOS (`arm64` / `x86_64`), Windows (`x86_64` / `aarch64` with native 64-bit `GetFileInformationByHandle` file IDs and `GetFinalPathNameByHandleW` reparse-escape protection), FreeBSD, NetBSD, OpenBSD, DragonFlyBSD, Illumos/Solaris (`fcntl` fallback), and Android Bionic.
-  - Verified live on Debian 9 Stretch (`glibc 2.24`), Alpine Linux (`musl`), 32-bit `i686`, ARM64 `NEON`, ARMv7, 64-bit RISC-V, legacy `SSE2`-only `x86_64`, and Windows `x86_64`, with automatic syscall fallback for Linux kernels `< 5.6` (`openat2`) and `< 4.11` (`statx`).
-- **Companion ecosystem, verified GitHub Releases auto-update & legacy shims:**
-  - `--update [--check] [--force]` and 24h non-blocking `--auto-update [on|off|status]` backed by pure-Rust FIPS 180-4 SHA-256 archive verification (`SHA256SUMS`), pre-unpack symlink/traversal sanitization, and package-manager safety detection.
-  - `--audit-agents [--fix]` and `--unwire-agents` idempotent marker-block wiring for Claude Code, Codex CLI, Cursor, Grok Build, Antigravity, OpenCode, and Aider.
-  - `--doctor`, `--verify`, `--bench`, `--stats`, `--cache status|prune|clear`, `--rebuild`, and Universal Ctags (`ctags` / `etags`) + `readtags` `argv[0]` drop-in compatibility.
+- **Millisecond structural code map and symbol queries (`zmap`):**
+  - `zmap outline [path] [--budget <tokens>] [--exported] [--depth N]` for ranked repository maps and compact file skeletons (imports, types, functions, methods, line spans, and one-line doc summaries without function bodies).
+  - `zmap def <symbol>`, `zmap refs <symbol> [--callers] [--impls] [--no-tests]`, `zmap impact [<symbol_or_file>] [--git-diff] [--depth N]`, and `zmap slice <file:symbol_or_line>` (single function or type body plus referenced same-file helper signatures), all with `--json` support.
+- **Fast structural scanning across 10 languages:** Rust, TypeScript/TSX, JavaScript/JSX, Python, Go, C, C++, Java, Solidity, and SQL, skipping comments, strings, raw/template literals, and binary files across all CPU cores with low memory usage.
+- **Private out-of-repo cache and shared Git worktree pool:**
+  - Stores indexes in `~/.cache/zmap` (or `%LOCALAPPDATA%\zmap` on Windows) so repositories stay completely clean, checks file and ignore-rule changes in milliseconds, verifies cached pages before reading, and rebuilds automatically if a cache file is truncated or corrupted.
+  - Shares parsed files across dozens of linked `git worktree` checkouts and hundreds of concurrent agent processes without lock stalls.
+- **Cross-platform builds and automatic updates:**
+  - Prebuilt binaries for Linux (`x86_64` and `ARM64`, both static `musl` and `gnu`), macOS (`Apple Silicon` and `Intel`), and Windows (`x64` and `ARM64`), plus clean source builds on BSDs, Illumos/Solaris, and older Linux distributions.
+  - `zmap --update` and daily non-blocking `zmap --auto-update [on|off|status]` backed by SHA-256 checksum verification from GitHub Releases (automatically disabled for package-manager installs).
+- **Coding-agent integration and `ctags` compatibility:**
+  - Automatic skill wiring (`zmap --audit-agents --fix` / `zmap --unwire-agents`) for Claude Code, Codex, Cursor, Grok Build, Antigravity, OpenCode, Aider, and Raptor.
+  - Optional drop-in `ctags`, `etags`, and `readtags` compatibility plus `zmap --doctor`, `--verify`, `--bench`, `--stats`, and `--cache`.

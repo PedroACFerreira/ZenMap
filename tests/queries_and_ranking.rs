@@ -381,7 +381,7 @@ fn test_verify_session_rejects_empty() {
     .unwrap();
     assert!(abs_imp_ok && abs_imp.contains("src/api.rs"), "got:\n{abs_imp}");
 
-    // 9. Round 4 instance method call (`svc.settle_invoice(id)`) in `refs` & `impact`,
+    // 9. Instance method call (`svc.settle_invoice(id)`) in `refs` & `impact`,
     // barrel re-export hop depth (`hop == 1`), and non-Git `-C <dir>` CLI resolution!
     let non_git = scratch.path().join("plain_dir_proj");
     fs::create_dir_all(non_git.join("sub")).unwrap();
@@ -453,9 +453,9 @@ fn test_verify_session_rejects_empty() {
     ]);
     assert_eq!(code_im, 0, "non-Git `zmap -C <dir> impact sub/mod.rs` must succeed");
 
-    // Round 6 regressions: monorepo `-C crates/b slice src/lib.rs:only_in_b`, TS overload body-over-prototype
+    // Monorepo `-C crates/b slice src/lib.rs:only_in_b`, TS overload body-over-prototype
     // on `file:sym`, `.mts` ESM resolution, and Rust `mod.rs` priority over `index.rs`!
-    let mono = scratch.path().join("mono_r6");
+    let mono = scratch.path().join("mono_ws");
     fs::create_dir_all(mono.join(".git/info")).unwrap();
     fs::create_dir_all(mono.join("crates/a/src")).unwrap();
     fs::create_dir_all(mono.join("crates/b/src/foo")).unwrap();

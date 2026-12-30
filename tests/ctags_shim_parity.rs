@@ -294,7 +294,7 @@ fn ctags_etags_readtags_differential_parity_and_loop_safe_fallback() {
     assert!(rt_mal.status.success());
     assert!(String::from_utf8_lossy(&rt_mal.stdout).contains("tricky_sym"));
 
-    // 10. Round 9: `ctags -f /dev/stdout`, TAB-escaped filename in `tags`, `readtags -n` (no ext without `-e`),
+    // 10. `ctags -f /dev/stdout`, TAB-escaped filename in `tags`, `readtags -n` (no ext without `-e`),
     // and unsorted file whose pattern contains literal `!_TAG_FILE_SORTED\t1`!
     #[cfg(unix)]
     {
@@ -349,7 +349,7 @@ fn ctags_etags_readtags_differential_parity_and_loop_safe_fallback() {
         "pattern containing !_TAG_FILE_SORTED\\t1 must not fool readtags into binary search!"
     );
 
-    // 11. Round 10: O(S) linear scope-kind resolution on 4,000 scoped methods in one file (< 200ms)
+    // 11. O(S) linear scope-kind resolution on 4,000 scoped methods in one file (< 200ms)
     let big_rs = repo.join("many_scoped.rs");
     let mut big_src = String::with_capacity(160_000);
     for k in 0..4000 {
