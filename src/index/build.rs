@@ -525,7 +525,20 @@ pub fn build_workspace_index(
                         continue;
                     }
                     if is_likely_binary(&read_buf, scratch.tier) {
-                        if !torn {
+                        if torn {
+                            unit.is_test_file = is_test_path(&df.rel_slash);
+                            unit.total_lines = 0;
+                            batch.append_unit(
+                                fid as u32,
+                                wid as u16,
+                                &unit,
+                                None,
+                                None,
+                                true,
+                                false,
+                                crate::git::RACY_TAG_UNVERIFIED,
+                            );
+                        } else {
                             batch.binary_racy_tags.push((fid as u32, buf_racy_tag));
                         }
                         continue;

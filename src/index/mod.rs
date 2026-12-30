@@ -93,7 +93,7 @@ pub fn cache_paths_for_in(
 
     let (pool_stem, pool_path) = if let Some(common) = &ws.common_git_dir {
         let ch = hex128(path_hash128(common));
-        let pfx = if is_scratch { "wtpool_tmp_" } else { "wtpool_" };
+        let pfx = if is_scratch_like_path(common) { "wtpool_tmp_" } else { "wtpool_" };
         let stem = format!("{pfx}{}", &ch[..24]);
         let path = cache_dir.join(format!("{stem}.zmp"));
         (Some(stem), Some(path))

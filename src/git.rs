@@ -177,20 +177,25 @@ pub fn discover_workspace(start: &Path) -> io::Result<WorkspaceInfo> {
             } else if md.is_file()
                 && let Some(git_dir) = parse_dot_git_file(&dot_git, cur)
             {
-                // Security: when `.git` is a file pointing outside `cur`, ONLY inherit `common_git_dir`
-                // (shared worktree pool) if `resolve_commondir` proves a reciprocal `worktrees/<wt>/gitdir`
-                // back-pointer to `dot_git`, OR if `git_dir` physically resides inside `cur` without an
-                // unverified `commondir` redirect!
+                // Security: when `.git` is a file pointing outside `cur`, require either:
+                // (a) reciprocal `resolve_commondir` proof (`<commondir>/worktrees/<wt>` == `git_dir`
+                //     and its `gitdir` points back to `dot_git`), OR
+                // (b) a verified `<git_dir>/gitdir` back-pointer to `dot_git` (submodules /
+                //     `--separate-git-dir`) without an unverified `commondir`, OR
+                // (c) `git_dir` physically inside `cur` without an unverified `commondir`.
                 let has_commondir_file = fs::symlink_metadata(git_dir.join("commondir")).is_ok();
-                let common = resolve_commondir(&git_dir, &dot_git).or_else(|| {
-                    (!has_commondir_file && git_dir.starts_with(cur)).then(|| git_dir.clone())
-                });
-                return Ok(WorkspaceInfo {
-                    root: cur.to_path_buf(),
-                    git_dir: Some(git_dir),
-                    common_git_dir: common,
-                    is_linked_worktree: true,
-                });
+                let verified_common = resolve_commondir(&git_dir, &dot_git);
+                let trusted_standalone = !has_commondir_file
+                    && (git_dir.starts_with(cur) || has_reciprocal_gitdir(&git_dir, &dot_git));
+                if verified_common.is_some() || trusted_standalone {
+                    let common = verified_common.or_else(|| Some(git_dir.clone()));
+                    return Ok(WorkspaceInfo {
+                        root: cur.to_path_buf(),
+                        git_dir: Some(git_dir),
+                        common_git_dir: common,
+                        is_linked_worktree: true,
+                    });
+                }
             }
         }
         match cur.parent() {
@@ -222,6 +227,32 @@ fn parse_dot_git_file(dot_git_file: &Path, worktree_root: &Path) -> Option<PathB
     Some(canon)
 }
 
+fn has_reciprocal_gitdir(git_dir: &Path, expected_dot_git: &Path) -> bool {
+    let Ok(back_bytes) = read_source_bounded(&git_dir.join("gitdir"), 64 * 1024) else {
+        return false;
+    };
+    let Ok(s) = std::str::from_utf8(&back_bytes) else {
+        return false;
+    };
+    let back_line = s.trim_end_matches(['\r', '\n']);
+    if back_line.is_empty()
+        || back_line.contains('\n')
+        || back_line.contains('\r')
+        || back_line.contains('\0')
+    {
+        return false;
+    }
+    let back_p = Path::new(back_line);
+    let back_resolved =
+        if back_p.is_absolute() { back_p.to_path_buf() } else { git_dir.join(back_p) };
+    let (Ok(back_canon), Ok(exp_canon)) =
+        (fs::canonicalize(&back_resolved), fs::canonicalize(expected_dot_git))
+    else {
+        return false;
+    };
+    back_canon == exp_canon
+}
+
 fn resolve_commondir(git_dir: &Path, expected_dot_git: &Path) -> Option<PathBuf> {
     let cd_file = git_dir.join("commondir");
     let raw_bytes = read_source_bounded(&cd_file, 64 * 1024).ok()?;
@@ -235,26 +266,14 @@ fn resolve_commondir(git_dir: &Path, expected_dot_git: &Path) -> Option<PathBuf>
     let joined = git_dir.join(rel);
     let canon = fs::canonicalize(&joined).ok()?;
     if canon != git_dir {
-        // Verify reciprocal back-pointer (`<commondir>/worktrees/<wt_name>/gitdir`) points back
-        // to THIS exact worktree's `.git` entry, preventing crafted folders from spoofing `commondir`.
+        // Verify `git_dir` literally IS `<commondir>/worktrees/<wt_name>` AND its `gitdir`
+        // points back to THIS exact worktree's `.git` entry!
         let wt_name = git_dir.file_name()?;
         let wt_entry_dir = canon.join("worktrees").join(wt_name);
-        let back_ptr = wt_entry_dir.join("gitdir");
-        let back_bytes = read_source_bounded(&back_ptr, 64 * 1024).ok()?;
-        let back_line = std::str::from_utf8(&back_bytes).ok()?.trim_end_matches(['\r', '\n']);
-        if back_line.is_empty()
-            || back_line.contains('\n')
-            || back_line.contains('\r')
-            || back_line.contains('\0')
-        {
+        if fs::canonicalize(&wt_entry_dir).ok().as_deref() != Some(git_dir) {
             return None;
         }
-        let back_p = Path::new(back_line);
-        let back_resolved =
-            if back_p.is_absolute() { back_p.to_path_buf() } else { wt_entry_dir.join(back_p) };
-        let back_canon = fs::canonicalize(&back_resolved).ok()?;
-        let exp_canon = fs::canonicalize(expected_dot_git).ok()?;
-        if back_canon != exp_canon {
+        if !has_reciprocal_gitdir(&wt_entry_dir, expected_dot_git) {
             return None;
         }
     }
@@ -466,10 +485,16 @@ impl IgnoreRule {
 
 fn glob_match(pat: &[u8], text: &[u8]) -> bool {
     let mut budget = 4096usize;
-    glob_match_bounded(pat, text, 0, &mut budget)
+    glob_match_bounded(pat, text, true, 0, &mut budget)
 }
 
-fn glob_match_bounded(mut pat: &[u8], mut text: &[u8], depth: u8, budget: &mut usize) -> bool {
+fn glob_match_bounded(
+    mut pat: &[u8],
+    mut text: &[u8],
+    mut at_seg_start: bool,
+    depth: u8,
+    budget: &mut usize,
+) -> bool {
     if depth > 28 {
         return false;
     }
@@ -482,10 +507,10 @@ fn glob_match_bounded(mut pat: &[u8], mut text: &[u8], depth: u8, budget: &mut u
         if pat.is_empty() {
             return text.is_empty();
         }
-        if pat == b"**" || pat == b"**/" {
+        if at_seg_start && (pat == b"**" || pat == b"**/") {
             return true;
         }
-        if let Some(mut after) = pat.strip_prefix(b"**/") {
+        if at_seg_start && let Some(mut after) = pat.strip_prefix(b"**/") {
             // Collapse redundant consecutive `**/` segments so `/**/**/.../x` runs in O(N) at depth 1!
             while let Some(rest) = after.strip_prefix(b"**/") {
                 after = rest;
@@ -493,11 +518,12 @@ fn glob_match_bounded(mut pat: &[u8], mut text: &[u8], depth: u8, budget: &mut u
             if after.is_empty() || after == b"**" {
                 return true;
             }
-            if glob_match_bounded(after, text, depth + 1, budget) {
+            if glob_match_bounded(after, text, true, depth + 1, budget) {
                 return true;
             }
             for (idx, &b) in text.iter().enumerate() {
-                if b == b'/' && glob_match_bounded(after, &text[idx + 1..], depth + 1, budget) {
+                if b == b'/' && glob_match_bounded(after, &text[idx + 1..], true, depth + 1, budget)
+                {
                     return true;
                 }
             }
@@ -508,16 +534,22 @@ fn glob_match_bounded(mut pat: &[u8], mut text: &[u8], depth: u8, budget: &mut u
             while k < pat.len() && pat[k] == b'*' {
                 k += 1;
             }
-            let multi_seg = k >= 2;
             let after = &pat[k..];
-            if after.is_empty() && multi_seg {
+            let multi_seg = k >= 2 && at_seg_start && after.is_empty();
+            if multi_seg {
                 return true;
             }
             for idx in 0..=text.len() {
-                if glob_match_bounded(after, &text[idx..], depth + 1, budget) {
+                if glob_match_bounded(
+                    after,
+                    &text[idx..],
+                    if idx == 0 { at_seg_start } else { text[idx - 1] == b'/' },
+                    depth + 1,
+                    budget,
+                ) {
                     return true;
                 }
-                if idx == text.len() || (!multi_seg && text[idx] == b'/') {
+                if idx == text.len() || text[idx] == b'/' {
                     break;
                 }
             }
@@ -528,6 +560,7 @@ fn glob_match_bounded(mut pat: &[u8], mut text: &[u8], depth: u8, budget: &mut u
         }
         if pat[0] == b'\\' && pat.len() >= 2 {
             if pat[1] == text[0] {
+                at_seg_start = text[0] == b'/';
                 pat = &pat[2..];
                 text = &text[1..];
                 continue;
@@ -538,6 +571,7 @@ fn glob_match_bounded(mut pat: &[u8], mut text: &[u8], depth: u8, budget: &mut u
             && let Some((matched, next_pat)) = match_char_class(&pat[1..], text[0])
         {
             if matched {
+                at_seg_start = false;
                 pat = next_pat;
                 text = &text[1..];
                 continue;
@@ -545,6 +579,7 @@ fn glob_match_bounded(mut pat: &[u8], mut text: &[u8], depth: u8, budget: &mut u
             return false;
         }
         if (pat[0] == b'?' && text[0] != b'/') || pat[0] == text[0] {
+            at_seg_start = text[0] == b'/';
             pat = &pat[1..];
             text = &text[1..];
         } else {

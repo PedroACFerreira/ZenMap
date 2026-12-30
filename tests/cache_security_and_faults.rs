@@ -551,4 +551,67 @@ fn gitignore_chmod_ctime_backslash_future_mtime_spoofed_worktree_and_legacy_kern
         remaining_locks.is_empty(),
         "prune_cache_dir(ClearAll) left orphaned .lock files: {remaining_locks:?}"
     );
+
+    // 11. Round 10 regressions:
+    // (a) Untrusted `.git` file pointing at external primary `.git` OR fake leaf-matching `wt` dir rejected!
+    let victim = scratch.path().join("victim_repo");
+    fs::create_dir_all(victim.join(".git/worktrees/wt-01")).unwrap();
+    fs::write(victim.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let attacker = scratch.path().join("attacker_ws");
+    fs::create_dir_all(attacker.join(".fake_git/wt-01")).unwrap();
+    fs::write(attacker.join("main.rs"), "pub fn ok() {}\n").unwrap();
+    fs::write(attacker.join(".git"), format!("gitdir: {}\n", victim.join(".git").display()))
+        .unwrap();
+    let ws_spoof1 = zenmap::git::discover_workspace(&attacker).unwrap();
+    assert!(ws_spoof1.git_dir.is_none() && ws_spoof1.common_git_dir.is_none());
+
+    // Now test fake leaf-matching `.fake_git/wt-01` even when `victim/.git/worktrees/wt-01/gitdir` points to `attacker/.git`
+    fs::write(
+        victim.join(".git/worktrees/wt-01/gitdir"),
+        format!("{}\n", attacker.join(".git").display()),
+    )
+    .unwrap();
+    fs::write(attacker.join(".fake_git/wt-01/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(
+        attacker.join(".fake_git/wt-01/commondir"),
+        format!("{}\n", victim.join(".git").display()),
+    )
+    .unwrap();
+    fs::write(
+        attacker.join(".git"),
+        format!("gitdir: {}\n", attacker.join(".fake_git/wt-01").display()),
+    )
+    .unwrap();
+    let ws_spoof2 = zenmap::git::discover_workspace(&attacker).unwrap();
+    assert!(ws_spoof2.git_dir.is_none() && ws_spoof2.common_git_dir.is_none());
+
+    // (b) Scratch worktree linked to a non-scratch `common_git_dir` uses `wtpool_` (not `wtpool_tmp_`)!
+    let fake_ws = zenmap::git::WorkspaceInfo {
+        root: scratch.path().join("ephemeral_wt"),
+        git_dir: Some(std::path::PathBuf::from(
+            "/home/pedro/Desktop/Personal_Projects/ZenMap/.git/worktrees/wt1",
+        )),
+        common_git_dir: Some(std::path::PathBuf::from(
+            "/home/pedro/Desktop/Personal_Projects/ZenMap/.git",
+        )),
+        is_linked_worktree: true,
+    };
+    let cp_check = zenmap::index::cache_paths_for_in(&fake_ws, Some(&bom_cache)).unwrap();
+    assert!(cp_check.index_stem.starts_with("ws_tmp_"));
+    assert!(cp_check.pool_stem.as_deref().unwrap().starts_with("wtpool_"));
+    assert!(!cp_check.pool_stem.as_deref().unwrap().starts_with("wtpool_tmp_"));
+
+    // (c) `gitignore(5)` mid-segment `foo**.rs` does NOT cross `/` to ignore `foo/sub/keep.rs`!
+    let glob_repo = scratch.path().join("glob_repo");
+    fs::create_dir_all(glob_repo.join("foo/sub")).unwrap();
+    fs::write(glob_repo.join(".gitignore"), "foo**.rs\n").unwrap();
+    fs::write(glob_repo.join("foo_gen.rs"), "pub fn dropped_gen() {}\n").unwrap();
+    fs::write(glob_repo.join("foo/sub/keep.rs"), "pub fn kept_nested() {}\n").unwrap();
+    let glob_res = open_or_build_index_in(&glob_repo, false, Some(&bom_cache)).unwrap();
+    let (_, hit_drop) =
+        zenmap::query::run_def(&glob_res.index, "dropped_gen", false, false).unwrap();
+    let (_, hit_keep) =
+        zenmap::query::run_def(&glob_res.index, "kept_nested", false, false).unwrap();
+    assert!(!hit_drop, "foo**.rs should ignore foo_gen.rs");
+    assert!(hit_keep, "foo**.rs must NOT cross `/` to ignore foo/sub/keep.rs");
 }
