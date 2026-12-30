@@ -509,8 +509,10 @@ fn gitignore_chmod_ctime_backslash_future_mtime_spoofed_worktree_and_legacy_kern
     // 9. Round 6 regression: `XDG_CACHE_HOME=/tmp/...` falls back cleanly to `$HOME/.cache/zmap/v1`!
     let out_xdg = Command::new(zmap_bin())
         .env_remove("ZMAP_CACHE_DIR")
+        .env_remove("LOCALAPPDATA")
         .env("XDG_CACHE_HOME", "/tmp/zmap_ramdisk_xdg")
         .env("HOME", scratch.path())
+        .env("USERPROFILE", scratch.path())
         .arg("-C")
         .arg(&racy_repo)
         .args(["def", "brand_new_tick_sym"])

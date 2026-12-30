@@ -79,11 +79,11 @@ jobs:
             target: aarch64-unknown-linux-gnu
             archive: tar.gz
             musl: false
-          - os: macos-15
+          - os: macos-26-intel
             target: aarch64-apple-darwin
             archive: tar.gz
             musl: false
-          - os: macos-15
+          - os: macos-26-intel
             target: x86_64-apple-darwin
             archive: tar.gz
             musl: false
@@ -150,7 +150,9 @@ jobs:
             ! readelf -d "$STAGE/zmap" 2>/dev/null | grep -q 'NEEDED'
           fi
 
-          if [ "${{ matrix.target }}" = "x86_64-apple-darwin" ] && [ "$(uname -m)" = "arm64" ]; then
+          if [ "${{ matrix.target }}" = "aarch64-apple-darwin" ] && [ "$(uname -m)" != "arm64" ]; then
+            file "$STAGE/zmap" | grep -Eq 'Mach-O 64-bit executable arm64'
+          elif [ "${{ matrix.target }}" = "x86_64-apple-darwin" ] && [ "$(uname -m)" = "arm64" ]; then
             file "$STAGE/zmap" | grep -Eq 'Mach-O 64-bit executable x86_64'
           else
             "$STAGE/zmap${EXT}" --version
