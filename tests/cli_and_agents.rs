@@ -1403,6 +1403,11 @@ fn v0110_warm_flag_and_slice_in_file_fallbacks() {
     )
     .unwrap();
     fs::write(
+        repo.join("src/_scientific.py"),
+        "class KgWriterAgent:\n    pass\n\ndef _eval_scientific_claim(claim: str) -> bool:\n    return len(claim) > 0\n",
+    )
+    .unwrap();
+    fs::write(
         repo.join("src/ledger.rs"),
         "pub enum MissShape {\n    MissingFile,\n    MissingSymInFile,\n}\n\npub struct StatsRow {\n    pub miss_slice_sym: u64,\n    pub warm_hits: u64,\n}\n\npub fn reset_row() -> StatsRow {\n    StatsRow { miss_slice_sym: 0, warm_hits: 0 }\n}\n",
     )
@@ -1461,9 +1466,11 @@ fn v0110_warm_flag_and_slice_in_file_fallbacks() {
         // Non-indexed config section header (`Cargo.toml:dependencies`) & Markdown heading (`README.md:Quick Setup`)
         ("Cargo.toml:dependencies", "memmap2 = \"0.9\""),
         ("README.md:Quick Setup", "Run `zmap outline` first."),
-        // `git diff` `b/...` path prefix and wrong-directory guess on a unique workspace filename
+        // `git diff` `b/...` path prefix, wrong-directory guess, and leading-`_` Python filename (`scientific.py` -> `_scientific.py`)
         ("b/src/ledger.rs:StatsRow", "pub struct StatsRow"),
         ("wrong_dir/ledger.rs:StatsRow", "pub struct StatsRow"),
+        ("src/scientific.py:_eval_scientific_claim", "def _eval_scientific_claim"),
+        ("scientific.py:eval_claim", "def _eval_scientific_claim"),
     ] {
         let out = Command::new(zmap_bin())
             .env("ZMAP_CACHE_DIR", &cache)
@@ -1490,6 +1497,8 @@ fn v0110_warm_flag_and_slice_in_file_fallbacks() {
         ("MissingSymInFile", "MissShape.MissingSymInFile"),
         ("miss_slice_sym", "StatsRow.pub miss_slice_sym: u64"),
         ("phase_prompts", "phase_prompts = {"),
+        ("KgWriter", "class KgWriterAgent"),
+        ("eval_claim", "def _eval_scientific_claim"),
     ] {
         let out = Command::new(zmap_bin())
             .env("ZMAP_CACHE_DIR", &cache)
@@ -1513,6 +1522,28 @@ fn v0110_warm_flag_and_slice_in_file_fallbacks() {
         .output()
         .unwrap();
     assert_eq!(local_miss.status.code(), Some(1), "indented local var must not match bare def!");
+
+    // 2c. Cross-directory relative `slice` (`repo/src/ledger.rs:StatsRow` & `../repo/src/scientific.py:eval_claim`)
+    let sibling = scratch.path().join("sibling_cwd");
+    fs::create_dir_all(&sibling).unwrap();
+    for (cwd_dir, rel_spec, expected) in [
+        (scratch.path(), "repo/src/ledger.rs:StatsRow", "pub struct StatsRow"),
+        (&sibling, "../repo/src/scientific.py:eval_claim", "def _eval_scientific_claim"),
+    ] {
+        let out = Command::new(zmap_bin())
+            .env("ZMAP_CACHE_DIR", &cache)
+            .current_dir(cwd_dir)
+            .args(["slice", rel_spec])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "cross-dir slice {rel_spec} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains(expected));
+    }
 
     // 3. Genuinely nonexistent symbol in an indexed file MUST still exit 1, print available symbols, and record `miss_slice_sym`
     let miss = Command::new(zmap_bin())

@@ -55,7 +55,11 @@ pub(crate) fn raw_is_redundant_repo_self(ws_root: &Path, raw: &str) -> bool {
 }
 
 fn strip_redundant_repo_prefix(ws_root: &Path, rel: &str) -> String {
-    let trimmed = rel.trim_end_matches('/');
+    let mut cur = rel;
+    while let Some(rest) = cur.strip_prefix("../") {
+        cur = rest;
+    }
+    let trimmed = cur.trim_end_matches('/');
     if let Some(rn) = ws_root.file_name().and_then(|n| n.to_str())
         && !rn.is_empty()
         && !ws_root.join(rn).exists()
@@ -63,7 +67,7 @@ fn strip_redundant_repo_prefix(ws_root: &Path, rel: &str) -> String {
         if trimmed == rn {
             return String::new();
         }
-        if let Some(rest) = rel.strip_prefix(rn).and_then(|r| r.strip_prefix('/')) {
+        if let Some(rest) = cur.strip_prefix(rn).and_then(|r| r.strip_prefix('/')) {
             return rest.to_string();
         }
     }
@@ -441,6 +445,46 @@ pub(crate) fn resolve_query_file_ids(
             }
             if base_hits.len() == 1 {
                 return Ok(base_hits);
+            }
+        }
+    }
+    // Recover leading/trailing `_` module filenames (`scientific.py` -> `src/_scientific.py`)!
+    if let Some(req_file) = Path::new(norm_clean).file_name().and_then(|n| n.to_str())
+        && let Some((req_stem, req_ext)) = req_file.rsplit_once('.')
+    {
+        let clean_stem = req_stem.trim_matches('_');
+        if !clean_stem.is_empty() {
+            let req_parent =
+                Path::new(norm_clean).parent().and_then(|p| p.file_name()).and_then(|n| n.to_str());
+            let (mut dir_pref_hits, mut any_stem_hits) = (Vec::new(), Vec::new());
+            for (fid, df) in idx.all_files()?.iter().enumerate() {
+                let rel = idx.str_span(df.path)?;
+                let Some(cand_file) = Path::new(rel).file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let Some((c_stem, c_ext)) = cand_file.rsplit_once('.') else {
+                    continue;
+                };
+                if c_ext.eq_ignore_ascii_case(req_ext)
+                    && c_stem.trim_matches('_').eq_ignore_ascii_case(clean_stem)
+                {
+                    if let Some(rp) = req_parent
+                        && Path::new(rel)
+                            .parent()
+                            .and_then(|p| p.file_name())
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|cp| cp.eq_ignore_ascii_case(rp))
+                    {
+                        dir_pref_hits.push(fid as u32);
+                    }
+                    any_stem_hits.push(fid as u32);
+                }
+            }
+            if !dir_pref_hits.is_empty() {
+                return Ok(dir_pref_hits);
+            }
+            if any_stem_hits.len() == 1 {
+                return Ok(any_stem_hits);
             }
         }
     }
@@ -1161,7 +1205,7 @@ pub(super) fn norm_ident_alnum_lower(s: &str) -> String {
     out
 }
 
-fn split_ident_words(s: &str) -> Vec<String> {
+pub(super) fn split_ident_words(s: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut cur = String::new();
     let bytes = s.as_bytes();

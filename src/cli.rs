@@ -534,7 +534,21 @@ fn split_trailing_path_arg<'a>(
 
 fn dir_from_abs_file_spec(work_dir: &Path, spec: &str) -> Option<PathBuf> {
     let (fpart, _) = crate::query::parse_slice_spec(spec)?;
-    Path::new(fpart).is_absolute().then(|| resolve_target_and_subpath(work_dir, fpart).0)
+    if Path::new(fpart).is_absolute() || Path::new(fpart).exists() || work_dir.join(fpart).exists()
+    {
+        return Some(resolve_target_and_subpath(work_dir, fpart).0);
+    }
+    let mut anc = Path::new(fpart).parent();
+    while let Some(p) = anc {
+        if !p.as_os_str().is_empty() && p != Path::new(".") && p != Path::new("..") {
+            let s = p.to_string_lossy();
+            if Path::new(p).exists() || work_dir.join(p).exists() {
+                return Some(resolve_target_and_subpath(work_dir, &s).0);
+            }
+        }
+        anc = p.parent();
+    }
+    None
 }
 
 fn try_parse_context_opt(

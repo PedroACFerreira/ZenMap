@@ -33,7 +33,7 @@ pub(crate) use slice_impact::{
 };
 use slice_impact::{
     find_top_level_unindexed_decl, norm_ident_alnum_lower, resolve_existing_dir_rel_path,
-    resolve_existing_rel_path,
+    resolve_existing_rel_path, split_ident_words,
 };
 
 #[derive(Clone, Debug)]
@@ -1378,6 +1378,36 @@ pub(crate) fn find_ranked_defs_ext(
                     let s_name = strip_raw_ident(idx.str_span(s.name)?);
                     if norm_ident_alnum_lower(s_name) == norm_q {
                         ids.push(sid);
+                    }
+                }
+            }
+            // Multi-word exact-token-subsequence fallback (`KgWriter` -> `KgWriterAgent`,
+            // `build_prompt` -> `_build_system_prompt`) when exact/normalized found 0 hits!
+            if ids.is_empty() && qual_opt.is_none() && norm_q.len() >= 6 {
+                let q_words = split_ident_words(base_name);
+                if q_words.len() >= 2 {
+                    for sid in 0..total_syms {
+                        let s = idx.sym(sid)?;
+                        let s_name = strip_raw_ident(idx.str_span(s.name)?);
+                        let s_words = split_ident_words(s_name);
+                        if s_words.len() < q_words.len() {
+                            continue;
+                        }
+                        let mut si = 0usize;
+                        let mut all_ok = true;
+                        for qw in &q_words {
+                            while si < s_words.len() && s_words[si] != *qw {
+                                si += 1;
+                            }
+                            if si == s_words.len() {
+                                all_ok = false;
+                                break;
+                            }
+                            si += 1;
+                        }
+                        if all_ok {
+                            ids.push(sid);
+                        }
                     }
                 }
             }

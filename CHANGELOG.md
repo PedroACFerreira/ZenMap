@@ -4,6 +4,12 @@ All notable changes to `ZenMap` (`zmap`) are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.13] - 2026-12-31
+
+### Changed
+
+- **Cross-directory relative `:selector` pivoting, leading-`_` filename recovery, and multi-word `def` subsequence fallback (`+231` live queries):** Extended `dir_from_abs_file_spec` and `strip_redundant_repo_prefix` so relative `<repo>/<file>:<selector>` and `../<repo>/<file>:<selector>` targets across `slice`, `def`, `refs`, and `impact` pivot cleanly to the target repository (even when the filename itself omits a leading `_`); added `_`-trimmed filename stem matching in `resolve_query_file_ids` (`scientific.py` -> `src/_scientific.py`); and added zero-I/O multi-word whole-token-subsequence `def` fallback (`def KgWriter` -> `class KgWriterAgent`, `def eval_claim` -> `def _eval_scientific_claim`).
+
 ## [0.1.12] - 2026-12-31
 
 ### Changed
