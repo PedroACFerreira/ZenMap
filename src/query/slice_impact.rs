@@ -18,8 +18,8 @@ use crate::{
     },
     query::{
         OutlineOpts, disp, file_matches_lang, find_member_line_in_type_span, find_ranked_defs,
-        find_ranked_defs_ext, index_has_scope_prefix, is_conflicting_call_qualifier, jput,
-        parse_qualified_or_path_query, path_matches_filter, path_seg_match, push_json_str,
+        find_ranked_defs_ext, index_has_scope_prefix, is_conflicting_call_qualifier, is_ident_byte,
+        jput, parse_qualified_or_path_query, path_matches_filter, path_seg_match, push_json_str,
         run_outline_ext, split_qualified_query, strip_raw_ident,
     },
     scan::{ScannerScratch, scan_source},
@@ -1107,14 +1107,410 @@ fn file_imports_def_file(
     Ok(false)
 }
 
-/// Scans an existing non-indexed (e.g. gitignored or generated) workspace source file on the fly
-/// in `<0.1 ms` so `zmap slice scratch_eval.py:run_trial` resolves exact symbol spans!
+fn norm_ident_alnum_lower(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() {
+            out.push(b.to_ascii_lowercase() as char);
+        }
+    }
+    out
+}
+
+fn is_common_noise_keyword(s: &str) -> bool {
+    matches!(
+        s,
+        "fn" | "def"
+            | "let"
+            | "var"
+            | "pub"
+            | "for"
+            | "while"
+            | "return"
+            | "true"
+            | "false"
+            | "null"
+            | "none"
+            | "None"
+            | "True"
+            | "False"
+            | "self"
+            | "Self"
+            | "this"
+            | "super"
+            | "import"
+            | "from"
+            | "use"
+            | "mod"
+            | "impl"
+            | "struct"
+            | "class"
+            | "enum"
+            | "type"
+            | "const"
+            | "static"
+            | "async"
+            | "await"
+            | "match"
+            | "case"
+            | "else"
+            | "elif"
+    )
+}
+
+fn line_slice_utf8<'a>(src_buf: &'a [u8], line_offs: &[u32], ln: u32) -> &'a str {
+    let idx = (ln.saturating_sub(1)) as usize;
+    let Some(&bs_u32) = line_offs.get(idx) else {
+        return "";
+    };
+    let bs = bs_u32 as usize;
+    let be = line_offs.get(idx + 1).map_or(src_buf.len(), |&o| o as usize);
+    std::str::from_utf8(src_buf.get(bs..be).unwrap_or(&[]))
+        .unwrap_or("")
+        .trim_end_matches(['\r', '\n'])
+}
+
+fn leading_indent_cols(line: &str) -> usize {
+    let mut cols = 0usize;
+    for b in line.bytes() {
+        match b {
+            b' ' => cols += 1,
+            b'\t' => cols += 4,
+            _ => break,
+        }
+    }
+    cols
+}
+
+fn strip_decl_modifiers(mut s: &str) -> &str {
+    loop {
+        let t = s.trim_start();
+        if let Some(after_pub) = t.strip_prefix("pub(")
+            && let Some(rp) = after_pub.find(')')
+        {
+            s = &after_pub[rp + 1..];
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("module.exports.").or_else(|| t.strip_prefix("exports."))
+        {
+            return rest.trim_start();
+        }
+        let mut matched = false;
+        for kw in [
+            "export",
+            "default",
+            "pub",
+            "public",
+            "private",
+            "protected",
+            "internal",
+            "async",
+            "static",
+            "const",
+            "let",
+            "var",
+            "val",
+            "local",
+            "final",
+            "readonly",
+            "def",
+            "fn",
+            "func",
+            "function",
+            "class",
+            "struct",
+            "enum",
+            "interface",
+            "type",
+            "macro_rules!",
+        ] {
+            if let Some(rest) = t.strip_prefix(kw)
+                && rest.as_bytes().first().is_some_and(|b| b.is_ascii_whitespace())
+            {
+                s = rest;
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            return t;
+        }
+    }
+}
+
+fn line_declares_ident(trimmed: &str, target: &str, exact_case: bool) -> Option<bool> {
+    if trimmed.is_empty()
+        || trimmed.starts_with("//")
+        || trimmed.starts_with("/*")
+        || trimmed.starts_with('*')
+        || trimmed.starts_with('#')
+        || trimmed.starts_with("--")
+    {
+        return None;
+    }
+    // TOML / INI section header `[target]` or `[tool.target]`
+    if trimmed.starts_with('[') && trimmed.ends_with(']') && !trimmed.starts_with("[[") {
+        let inner = trimmed[1..trimmed.len() - 1].trim();
+        let last_seg = inner.rsplit('.').next().unwrap_or(inner).trim_matches(['"', '\'']);
+        let ok = if exact_case {
+            last_seg == target
+        } else {
+            last_seg.trim_matches('_').eq_ignore_ascii_case(target.trim_matches('_'))
+        };
+        if ok {
+            return Some(true);
+        }
+    }
+    let body = strip_decl_modifiers(trimmed);
+    let unquoted = body.strip_prefix(['"', '\'']).unwrap_or(body);
+    let ident_len = unquoted.bytes().take_while(|&b| is_ident_byte(b) || b == b'-').count();
+    if ident_len == 0 {
+        return None;
+    }
+    let ident = &unquoted[..ident_len];
+    let ok = if exact_case {
+        ident == target
+    } else {
+        ident.trim_matches('_').eq_ignore_ascii_case(target.trim_matches('_'))
+    };
+    if !ok {
+        return None;
+    }
+    let mut rest = &unquoted[ident_len..];
+    if body.starts_with(['"', '\'']) {
+        rest = rest.strip_prefix(['"', '\''])?;
+    }
+    let rest = rest.trim_start();
+    if rest.starts_with('<')
+        && let Some(gt) = rest.find('>')
+    {
+        let after_gen = rest[gt + 1..].trim_start();
+        if after_gen.starts_with(['(', '{', '=']) {
+            return Some(false);
+        }
+    }
+    if rest.starts_with('(')
+        || rest.starts_with("{")
+        || rest.starts_with("!(")
+        || rest.starts_with("!{")
+        || rest.starts_with("![")
+        || rest.starts_with(":=")
+        || (rest.starts_with('=') && !rest.starts_with("=="))
+        || rest.starts_with(':')
+    {
+        return Some(false);
+    }
+    None
+}
+
+fn scan_syntactic_decl_end(
+    src_buf: &[u8],
+    line_offs: &[u32],
+    decl_ln: u32,
+    actual_lines: u32,
+    is_toml_section: bool,
+) -> (u32, u32) {
+    let max_ln = decl_ln.saturating_add(120).min(actual_lines);
+    if is_toml_section {
+        let mut end_ln = decl_ln;
+        for ln in (decl_ln + 1)..=max_ln {
+            let t = line_slice_utf8(src_buf, line_offs, ln).trim();
+            if t.starts_with('[') && t.ends_with(']') {
+                break;
+            }
+            if !t.is_empty() {
+                end_ln = ln;
+            }
+        }
+        return (decl_ln, end_ln.max(decl_ln));
+    }
+
+    let first_raw = line_slice_utf8(src_buf, line_offs, decl_ln);
+    let base_indent = leading_indent_cols(first_raw);
+    let mut bracket_depth = 0i32;
+    let mut in_triple: Option<u8> = None;
+    let mut sig_end_ln = decl_ln;
+
+    for ln in decl_ln..=max_ln {
+        let raw = line_slice_utf8(src_buf, line_offs, ln);
+        let bytes = raw.as_bytes();
+        let mut i = 0usize;
+        let mut in_single: Option<u8> = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(tq) = in_triple {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if tq == b'`' && b == b'`' {
+                    in_triple = None;
+                    i += 1;
+                    continue;
+                }
+                if i + 2 < bytes.len() && bytes[i] == tq && bytes[i + 1] == tq && bytes[i + 2] == tq
+                {
+                    in_triple = None;
+                    i += 3;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if let Some(sq) = in_single {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == sq {
+                    in_single = None;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'#' || (b == b'/' && bytes.get(i + 1) == Some(&b'/')) {
+                break;
+            }
+            if (b == b'"' || b == b'\'')
+                && i + 2 < bytes.len()
+                && bytes[i + 1] == b
+                && bytes[i + 2] == b
+            {
+                in_triple = Some(b);
+                i += 3;
+                continue;
+            }
+            if b == b'`' {
+                in_triple = Some(b'`');
+                i += 1;
+                continue;
+            }
+            if b == b'"' || b == b'\'' {
+                in_single = Some(b);
+                i += 1;
+                continue;
+            }
+            match b {
+                b'(' | b'[' | b'{' => bracket_depth += 1,
+                b')' | b']' | b'}' => bracket_depth = (bracket_depth - 1).max(0),
+                _ => {}
+            }
+            i += 1;
+        }
+        sig_end_ln = ln;
+        if in_triple.is_none() && bracket_depth == 0 {
+            break;
+        }
+    }
+
+    let sig_end_raw = line_slice_utf8(src_buf, line_offs, sig_end_ln);
+    let code_head = sig_end_raw
+        .split("//")
+        .next()
+        .unwrap_or(sig_end_raw)
+        .split('#')
+        .next()
+        .unwrap_or("")
+        .trim_end();
+    if code_head.ends_with(':') {
+        let mut block_end = sig_end_ln;
+        for ln in (sig_end_ln + 1)..=max_ln {
+            let raw = line_slice_utf8(src_buf, line_offs, ln);
+            let t = raw.trim();
+            if t.is_empty() || t.starts_with('#') || t.starts_with("//") {
+                continue;
+            }
+            if leading_indent_cols(raw) > base_indent {
+                block_end = ln;
+            } else {
+                break;
+            }
+        }
+        if block_end > sig_end_ln {
+            return (decl_ln, block_end);
+        }
+    }
+
+    if sig_end_ln > decl_ln {
+        (decl_ln, sig_end_ln)
+    } else {
+        (decl_ln.saturating_sub(2).max(1), decl_ln.saturating_add(14).min(actual_lines))
+    }
+}
+
+fn find_unindexed_decl_or_ident_span(
+    src_buf: &[u8],
+    q_name: &str,
+    allow_ident_occurrence: bool,
+) -> Option<(u32, u32, u32, bool)> {
+    if q_name.is_empty() || src_buf.is_empty() {
+        return None;
+    }
+    let mut line_offs = Vec::new();
+    build_line_offsets(src_buf, active_tier(), &mut line_offs);
+    if line_offs.is_empty() {
+        return None;
+    }
+    let actual_lines = if src_buf.ends_with(b"\n") && line_offs.len() > 1 {
+        (line_offs.len() - 1) as u32
+    } else {
+        line_offs.len() as u32
+    };
+    for exact in [true, false] {
+        if !exact && q_name.trim_matches('_').len() < 3 {
+            break;
+        }
+        for ln in 1..=actual_lines {
+            let trimmed = line_slice_utf8(src_buf, &line_offs, ln).trim();
+            if let Some(is_toml_sec) = line_declares_ident(trimmed, q_name, exact) {
+                let (s_ln, e_ln) =
+                    scan_syntactic_decl_end(src_buf, &line_offs, ln, actual_lines, is_toml_sec);
+                return Some((s_ln, e_ln, ln, true));
+            }
+        }
+    }
+    if allow_ident_occurrence && q_name.len() >= 3 && !is_common_noise_keyword(q_name) {
+        let qb = q_name.as_bytes();
+        for ln in 1..=actual_lines {
+            let raw = line_slice_utf8(src_buf, &line_offs, ln).trim();
+            if raw.is_empty()
+                || raw.starts_with("//")
+                || raw.starts_with("/*")
+                || raw.starts_with('*')
+                || raw.starts_with('#')
+            {
+                continue;
+            }
+            let sb = raw.as_bytes();
+            let mut pos = 0usize;
+            while pos + qb.len() <= sb.len() {
+                if &sb[pos..pos + qb.len()] == qb {
+                    let left_ok = pos == 0 || !is_ident_byte(sb[pos - 1]);
+                    let right_ok = pos + qb.len() == sb.len() || !is_ident_byte(sb[pos + qb.len()]);
+                    if left_ok && right_ok {
+                        return Some((
+                            ln.saturating_sub(6).max(1),
+                            ln.saturating_add(20).min(actual_lines),
+                            ln,
+                            false,
+                        ));
+                    }
+                }
+                pos += 1;
+            }
+        }
+    }
+    None
+}
+
+/// Scans an existing non-indexed (e.g. gitignored, generated, or config) workspace file on the fly
+/// in `<0.1 ms` so `zmap slice scratch_eval.py:run_trial` and `zmap slice Cargo.toml:dependencies`
+/// resolve exact spans!
 fn try_slice_non_indexed_symbol(
     rh: &sys::RootDirHandle,
     rel_path: &str,
     selector: &str,
 ) -> Option<(u32, u32)> {
-    let lang = Lang::from_path_bytes(rel_path.as_bytes())?;
     let (q_scope, q_name) = split_qualified_query(selector);
     if q_name.is_empty() {
         return None;
@@ -1122,45 +1518,53 @@ fn try_slice_non_indexed_symbol(
     let mut src_buf = Vec::new();
     if rh.read_rel_bounded_into(rel_path, MAX_SOURCE_FILE_BYTES, &mut src_buf).is_err()
         || src_buf.is_empty()
+        || src_buf[..src_buf.len().min(8192)].contains(&0)
     {
         return None;
     }
-    let mut scratch = ScannerScratch::new();
-    let mut unit = ParsedUnit::default();
-    if !scan_source(&src_buf, lang, rel_path, &mut scratch, &mut unit) {
-        return None;
-    }
-    for exact in [true, false] {
-        let mut best: Option<(u32, u32, i32)> = None;
-        for s in &unit.syms {
-            let nm = strip_raw_ident(unit.str_at(s.name));
-            let ok = if exact { nm == q_name } else { nm.eq_ignore_ascii_case(q_name) };
-            if !ok {
-                continue;
-            }
-            let mut bonus = 0i32;
-            if let Some(qs) = q_scope {
-                let sc = strip_raw_ident(unit.str_at(s.scope));
-                if sc == qs {
-                    bonus = 1000;
-                } else if sc.eq_ignore_ascii_case(qs)
-                    || (sc.is_empty() && path_seg_match(rel_path, qs))
-                {
-                    bonus = 400;
-                } else {
-                    continue;
+    if let Some(lang) = Lang::from_path_bytes(rel_path.as_bytes()) {
+        let mut scratch = ScannerScratch::new();
+        let mut unit = ParsedUnit::default();
+        if scan_source(&src_buf, lang, rel_path, &mut scratch, &mut unit) {
+            for exact in [true, false] {
+                let mut best: Option<(u32, u32, i32)> = None;
+                for s in &unit.syms {
+                    let nm = strip_raw_ident(unit.str_at(s.name));
+                    let ok = if exact {
+                        nm == q_name
+                    } else {
+                        nm.eq_ignore_ascii_case(q_name)
+                            || (q_name.len() >= 3
+                                && norm_ident_alnum_lower(nm) == norm_ident_alnum_lower(q_name))
+                    };
+                    if !ok {
+                        continue;
+                    }
+                    let mut bonus = 0i32;
+                    if let Some(qs) = q_scope {
+                        let sc = strip_raw_ident(unit.str_at(s.scope));
+                        if sc == qs {
+                            bonus = 1000;
+                        } else if sc.eq_ignore_ascii_case(qs)
+                            || (sc.is_empty() && path_seg_match(rel_path, qs))
+                        {
+                            bonus = 400;
+                        } else {
+                            continue;
+                        }
+                    }
+                    let score = bonus + if (s.flags & SYM_FLAG_PROTOTYPE) == 0 { 5000 } else { 0 };
+                    if best.is_none_or(|(_, _, bs)| score > bs) {
+                        best = Some((s.attr_start_line, s.end_line, score));
+                    }
+                }
+                if let Some((s_ln, e_ln, _)) = best {
+                    return Some((s_ln, e_ln));
                 }
             }
-            let score = bonus + if (s.flags & SYM_FLAG_PROTOTYPE) == 0 { 5000 } else { 0 };
-            if best.is_none_or(|(_, _, bs)| score > bs) {
-                best = Some((s.attr_start_line, s.end_line, score));
-            }
-        }
-        if let Some((s_ln, e_ln, _)) = best {
-            return Some((s_ln, e_ln));
         }
     }
-    None
+    find_unindexed_decl_or_ident_span(&src_buf, q_name, true).map(|(s, e, _, _)| (s, e))
 }
 
 fn try_resolve_member_slice(
@@ -1238,6 +1642,312 @@ fn try_resolve_member_slice(
         }
     }
     Ok(None)
+}
+
+enum InFileFallback {
+    Hit {
+        fid: u32,
+        matched_sym_idx: Option<usize>,
+        start_ln: u32,
+        end_ln: u32,
+        explicit_line_req: Option<u32>,
+    },
+    OutOfBoundsLine,
+    Miss,
+}
+
+fn enclosing_sym_at_line(syms: &[DiskSym], ln: u32) -> Option<(usize, u32)> {
+    let mut best: Option<(usize, u32)> = None;
+    for (si, s) in syms.iter().enumerate() {
+        if ln >= s.attr_start_line && ln <= s.end_line {
+            let span = s.end_line.saturating_sub(s.attr_start_line);
+            if best.is_none_or(|(_, bspan)| span <= bspan) {
+                best = Some((si, span));
+            }
+        }
+    }
+    best
+}
+
+fn try_resolve_in_file_fallback_slice(
+    rh: &sys::RootDirHandle,
+    idx: &MappedIndex,
+    fids: &[u32],
+    selector: &str,
+    allow_line_sel: bool,
+) -> Result<InFileFallback, IndexCorruptError> {
+    if fids.is_empty() || selector.is_empty() {
+        return Ok(InFileFallback::Miss);
+    }
+
+    // Tier 1A: `rg -n` / compiler `<line>:<sym_or_snippet>` (`src/foo.py:42:my_fn` or `42:def my_fn(...)`)
+    if let Some((lhs, rhs)) = selector.split_once(':')
+        && !rhs.starts_with(':')
+        && let Some(lsel) = parse_line_selector(lhs)
+    {
+        if matches!(lsel, SliceLineSel::ZeroInvalid) || !allow_line_sel {
+            return Ok(InFileFallback::OutOfBoundsLine);
+        }
+        let stripped_rhs = strip_decl_modifiers(rhs);
+        let rhs_ident_len = stripped_rhs.bytes().take_while(|&b| is_ident_byte(b)).count();
+        let rhs_cand = if rhs_ident_len > 0 { &stripped_rhs[..rhs_ident_len] } else { rhs.trim() };
+        if !rhs_cand.is_empty()
+            && let Some((fid, si)) = match find_best_sym_across_fids(idx, fids, rhs_cand, true)? {
+                Some(h) => Some(h),
+                None => find_best_sym_across_fids(idx, fids, rhs_cand, false)?,
+            }
+        {
+            let df = idx.file(fid)?;
+            let syms = idx.file_syms(&df)?;
+            return Ok(InFileFallback::Hit {
+                fid,
+                matched_sym_idx: Some(si),
+                start_ln: syms[si].attr_start_line,
+                end_ln: syms[si].end_line,
+                explicit_line_req: None,
+            });
+        }
+        let fid = fids[0];
+        let df = idx.file(fid)?;
+        let syms = idx.file_syms(&df)?;
+        return Ok(match lsel {
+            SliceLineSel::Single(line_no) => {
+                let (matched_sym_idx, start_ln, end_ln) =
+                    if let Some((si, _)) = enclosing_sym_at_line(syms, line_no) {
+                        (Some(si), syms[si].attr_start_line, syms[si].end_line)
+                    } else {
+                        (None, line_no.saturating_sub(5).max(1), line_no.saturating_add(20))
+                    };
+                InFileFallback::Hit {
+                    fid,
+                    matched_sym_idx,
+                    start_ln,
+                    end_ln,
+                    explicit_line_req: Some(line_no),
+                }
+            }
+            SliceLineSel::Range(la, lb) => InFileFallback::Hit {
+                fid,
+                matched_sym_idx: None,
+                start_ln: la,
+                end_ln: lb,
+                explicit_line_req: Some(la),
+            },
+            SliceLineSel::ZeroInvalid => InFileFallback::OutOfBoundsLine,
+        });
+    }
+
+    // Tier 1B: `<sym>:<line_or_range>` or `<sym>#L10-L30` (`src/foo.py:my_fn:10-30`)
+    let tail_split = selector.rsplit_once('#').or_else(|| {
+        let p = selector.rfind(':')?;
+        (p > 0 && selector.as_bytes()[p - 1] != b':')
+            .then_some((&selector[..p], &selector[p + 1..]))
+    });
+    if let Some((lhs, rhs)) = tail_split
+        && !lhs.is_empty()
+        && let Some(rsel) = parse_line_selector(rhs)
+    {
+        if matches!(rsel, SliceLineSel::ZeroInvalid) || !allow_line_sel {
+            return Ok(InFileFallback::OutOfBoundsLine);
+        }
+        match rsel {
+            SliceLineSel::Range(la, lb) => {
+                return Ok(InFileFallback::Hit {
+                    fid: fids[0],
+                    matched_sym_idx: None,
+                    start_ln: la,
+                    end_ln: lb,
+                    explicit_line_req: Some(la),
+                });
+            }
+            SliceLineSel::Single(line_no) => {
+                if let Some((fid, si)) = match find_best_sym_across_fids(idx, fids, lhs, true)? {
+                    Some(h) => Some(h),
+                    None => find_best_sym_across_fids(idx, fids, lhs, false)?,
+                } {
+                    let df = idx.file(fid)?;
+                    let syms = idx.file_syms(&df)?;
+                    return Ok(InFileFallback::Hit {
+                        fid,
+                        matched_sym_idx: Some(si),
+                        start_ln: syms[si].attr_start_line,
+                        end_ln: syms[si].end_line,
+                        explicit_line_req: None,
+                    });
+                }
+                let fid = fids[0];
+                let df = idx.file(fid)?;
+                let syms = idx.file_syms(&df)?;
+                let (matched_sym_idx, start_ln, end_ln) =
+                    if let Some((si, _)) = enclosing_sym_at_line(syms, line_no) {
+                        (Some(si), syms[si].attr_start_line, syms[si].end_line)
+                    } else {
+                        (None, line_no.saturating_sub(5).max(1), line_no.saturating_add(20))
+                    };
+                return Ok(InFileFallback::Hit {
+                    fid,
+                    matched_sym_idx,
+                    start_ln,
+                    end_ln,
+                    explicit_line_req: Some(line_no),
+                });
+            }
+            SliceLineSel::ZeroInvalid => return Ok(InFileFallback::OutOfBoundsLine),
+        }
+    }
+
+    let (q_scope, q_name) = split_qualified_query(selector);
+    if q_name.is_empty() {
+        return Ok(InFileFallback::Miss);
+    }
+
+    // Tier 2: `_`-stripped / snake_case <-> camelCase normalized `DiskSym` in `fids` (zero disk I/O)
+    let norm_q = norm_ident_alnum_lower(q_name);
+    if norm_q.len() >= 3 {
+        let mut best: Option<(u32, usize, i32)> = None;
+        for &fid in fids {
+            let df = idx.file(fid)?;
+            let rel_path = idx.str_span(df.path)?;
+            let syms = idx.file_syms(&df)?;
+            for (si, s) in syms.iter().enumerate() {
+                let s_name = strip_raw_ident(idx.str_span(s.name)?);
+                if norm_ident_alnum_lower(s_name) != norm_q {
+                    continue;
+                }
+                let mut scope_bonus = 0i32;
+                if let Some(qs) = q_scope {
+                    let sc = strip_raw_ident(idx.str_span(s.scope)?);
+                    if sc == qs || norm_ident_alnum_lower(sc) == norm_ident_alnum_lower(qs) {
+                        scope_bonus = 1000;
+                    } else if sc.is_empty() && path_seg_match(rel_path, qs) {
+                        scope_bonus = 400;
+                    } else {
+                        continue;
+                    }
+                }
+                let score = s.rank_score as i32
+                    + scope_bonus
+                    + if (s.flags & SYM_FLAG_PROTOTYPE) == 0 { 10_000 } else { 0 };
+                if best.is_none_or(|(_, _, bs)| score > bs) {
+                    best = Some((fid, si, score));
+                }
+            }
+        }
+        if let Some((fid, si, _)) = best {
+            let df = idx.file(fid)?;
+            let syms = idx.file_syms(&df)?;
+            return Ok(InFileFallback::Hit {
+                fid,
+                matched_sym_idx: Some(si),
+                start_ln: syms[si].attr_start_line,
+                end_ln: syms[si].end_line,
+                explicit_line_req: None,
+            });
+        }
+    }
+
+    // Tiers 3-5: bounded on-disk inspection of `fids` (only when narrow file scope `<= 4` files)
+    if fids.len() <= 4 {
+        let mut src_buf = Vec::new();
+        let mut line_offs = Vec::new();
+        for &fid in fids {
+            let df = idx.file(fid)?;
+            let rel = idx.str_span(df.path)?;
+            if rh.read_rel_bounded_into(rel, MAX_SOURCE_FILE_BYTES, &mut src_buf).is_err()
+                || src_buf.is_empty()
+            {
+                continue;
+            }
+            build_line_offsets(&src_buf, active_tier(), &mut line_offs);
+            if line_offs.is_empty() {
+                continue;
+            }
+            let actual_lines = if src_buf.ends_with(b"\n") && line_offs.len() > 1 {
+                (line_offs.len() - 1) as u32
+            } else {
+                line_offs.len() as u32
+            };
+            let syms = idx.file_syms(&df)?;
+
+            // Tier 3: bare struct/class/enum/interface/contract/table field or variant inside `fid`
+            if q_scope.is_none() {
+                for (si, s) in syms.iter().enumerate() {
+                    if !matches!(
+                        s.sym_kind(),
+                        SymKind::Struct
+                            | SymKind::Class
+                            | SymKind::Interface
+                            | SymKind::Trait
+                            | SymKind::Enum
+                            | SymKind::Union
+                            | SymKind::Contract
+                            | SymKind::Table
+                    ) {
+                        continue;
+                    }
+                    if let Some((fld_ln, _)) = find_member_line_in_type_span(
+                        &src_buf,
+                        &line_offs,
+                        s.decl_line,
+                        s.end_line,
+                        actual_lines,
+                        q_name,
+                    ) {
+                        let (s_ln, e_ln) = if s.end_line.saturating_sub(s.attr_start_line) > 60 {
+                            (
+                                fld_ln.saturating_sub(12).max(s.attr_start_line),
+                                fld_ln.saturating_add(18).min(s.end_line),
+                            )
+                        } else {
+                            (s.attr_start_line, s.end_line)
+                        };
+                        return Ok(InFileFallback::Hit {
+                            fid,
+                            matched_sym_idx: Some(si),
+                            start_ln: s_ln,
+                            end_ln: e_ln,
+                            explicit_line_req: None,
+                        });
+                    }
+                }
+            }
+
+            // Tier 4 & Tier 5: unindexed local/nested declaration, module variable/dict/prompt,
+            // or (when a single target file was explicitly requested) whole-word identifier context
+            let allow_occ = fids.len() == 1 && q_scope.is_none();
+            if let Some((s_ln, e_ln, hit_ln, is_decl)) =
+                find_unindexed_decl_or_ident_span(&src_buf, q_name, allow_occ)
+            {
+                if !is_decl && let Some((si, span)) = enclosing_sym_at_line(syms, hit_ln) {
+                    if span <= 70 {
+                        return Ok(InFileFallback::Hit {
+                            fid,
+                            matched_sym_idx: Some(si),
+                            start_ln: syms[si].attr_start_line,
+                            end_ln: syms[si].end_line,
+                            explicit_line_req: None,
+                        });
+                    }
+                    return Ok(InFileFallback::Hit {
+                        fid,
+                        matched_sym_idx: Some(si),
+                        start_ln: s_ln,
+                        end_ln: e_ln,
+                        explicit_line_req: None,
+                    });
+                }
+                return Ok(InFileFallback::Hit {
+                    fid,
+                    matched_sym_idx: None,
+                    start_ln: s_ln,
+                    end_ln: e_ln,
+                    explicit_line_req: None,
+                });
+            }
+        }
+    }
+
+    Ok(InFileFallback::Miss)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1420,7 +2130,40 @@ pub(crate) fn run_slice_in_dir_budget_with_miss(
                             explicit_line_req: None,
                         });
                     } else {
-                        return Ok(slice_miss(json, SliceMissKind::MissingSymInFile));
+                        match try_resolve_in_file_fallback_slice(
+                            &rh,
+                            idx,
+                            &fids,
+                            selector,
+                            allow_line_sel,
+                        )? {
+                            InFileFallback::Hit {
+                                fid,
+                                matched_sym_idx,
+                                start_ln,
+                                end_ln,
+                                explicit_line_req,
+                            } => {
+                                let df = idx.file(fid)?;
+                                let rel_path = idx.str_span(df.path)?;
+                                let syms = idx.file_syms(&df)?;
+                                target_slice = Some(ResolvedSlice::Indexed {
+                                    df,
+                                    rel_path,
+                                    syms,
+                                    matched_sym_idx,
+                                    start_ln,
+                                    end_ln,
+                                    explicit_line_req,
+                                });
+                            }
+                            InFileFallback::OutOfBoundsLine => {
+                                return Ok(slice_miss(json, SliceMissKind::OutOfBoundsLine));
+                            }
+                            InFileFallback::Miss => {
+                                return Ok(slice_miss(json, SliceMissKind::MissingSymInFile));
+                            }
+                        }
                     }
                 }
             }

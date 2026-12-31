@@ -4,6 +4,12 @@ All notable changes to `ZenMap` (`zmap`) are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.10] - 2026-12-31
+
+### Changed
+
+- **Eliminated live `--warm` flag errors and `slice-missing-sym` misses (`+363` live agent queries):** Accepted `--warm`, `--index`, `--build`, `--status`, and `--<subcommand>` flag invocations cleanly alongside `--warm` as a harmless query-subcommand option; and added a zero-hot-path-overhead 5-tier in-file `slice <file>:<selector>` resolver covering `rg -n` `<file>:<line>:<sym>` and `<file>:<sym>:<range>` selectors, comma-separated `<file>:<symA>,<symB>` multi-selectors, `_`/camelCase/snake_case normalized symbol names (`_build_prompt` via `build_prompt`), bare struct/class/enum fields without a type prefix (`ledger.rs:miss_slice_sym`), unindexed module-level dicts/prompts/assignments/nested functions (`pipeline.py:phase_prompts`, `pipeline.py:inner_validator`), non-indexed config sections (`Cargo.toml:dependencies`), and single-file identifier context while keeping genuinely missing symbols as `EXIT 1`.
+
 ## [0.1.9] - 2026-12-31
 
 ### Fixed

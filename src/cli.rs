@@ -858,7 +858,7 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
     };
 
     if let Some(first) = rem.first().map(String::as_str)
-        && matches!(first, "stats" | "doctor" | "verify" | "bench")
+        && matches!(first, "stats" | "doctor" | "verify" | "bench" | "status" | "--status")
         && !work_dir.join(first).exists()
     {
         match first {
@@ -866,6 +866,9 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
             "doctor" => doctor = true,
             "verify" => verify = true,
             "bench" => bench = true,
+            "status" | "--status" if cache_arg.is_none() => {
+                cache_arg = Some("status".to_string());
+            }
             _ => {}
         }
         rem.remove(0);
@@ -1163,6 +1166,8 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
         {
             let promoted = rem.remove(fi);
             rem.insert(0, promoted);
+        } else if rem[0].starts_with("--") && is_known_sub_tok(&rem[0][2..]) {
+            rem[0].drain(..2);
         }
     }
 
@@ -1283,7 +1288,7 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                         "--no-tests" => no_tests = true,
                         "--tests" | "--include-tests" => no_tests = false,
                         "--no-sigs" | "--names-only" => no_sigs = true,
-                        "-s" | "--signatures" | "-i" | "--ignore-case" => {}
+                        "-s" | "--signatures" | "-i" | "--ignore-case" | "--warm" | "--index" => {}
                         other if other.starts_with('-') => {
                             maybe_record_cli_error_detail(CliErrCategory::Flag, other);
                             eprintln!("zmap outline: unknown option '{other}'");
@@ -1550,8 +1555,8 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                             k += 1;
                             continue;
                         }
-                        "-i" | "--ignore-case" | "--exact" => {
-                            if s != "--exact" {
+                        "-i" | "--ignore-case" | "--exact" | "--warm" | "--index" => {
+                            if matches!(s, "-i" | "--ignore-case") {
                                 ignore_case = true;
                             }
                             k += 1;
@@ -1777,6 +1782,10 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                         }
                         "--tests" | "--include-tests" | "-a" | "--all" => {
                             no_tests = false;
+                            k += 1;
+                            continue;
+                        }
+                        "--warm" | "--index" => {
                             k += 1;
                             continue;
                         }
@@ -2012,7 +2021,7 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                             continue;
                         }
                         "--no-tests" | "--tests" | "--include-tests" | "-i" | "--ignore-case"
-                        | "-a" | "--all" => {
+                        | "-a" | "--all" | "--warm" | "--index" => {
                             k += 1;
                             continue;
                         }
@@ -2170,7 +2179,14 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                     }
                     if matches!(
                         s,
-                        "--no-tests" | "--tests" | "-i" | "--ignore-case" | "-a" | "--all"
+                        "--no-tests"
+                            | "--tests"
+                            | "-i"
+                            | "--ignore-case"
+                            | "-a"
+                            | "--all"
+                            | "--warm"
+                            | "--index"
                     ) {
                         k += 1;
                         continue;
@@ -2252,33 +2268,43 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                     vec![fp.to_string()]
                 }
             } else {
-                raw_specs
-                    .iter()
-                    .map(|&sp| {
-                        let base = if let Some(ref rng) = lines_opt
-                            && !sp.contains(':')
-                            && !sp.contains('#')
-                        {
-                            format!("{sp}:{rng}")
-                        } else {
-                            qualify_with_scope_and_file(
-                                sp,
-                                scope_opt.as_deref(),
-                                sub_file_filter.as_deref(),
-                            )
-                        };
-                        if let Some(sc) = scope_opt.as_deref().filter(|s| !s.is_empty())
-                            && let Some((fpart, sympart)) = crate::query::parse_slice_spec(&base)
-                            && !sympart.contains('.')
-                            && !sympart.contains("::")
-                            && !sympart.bytes().all(|b| b.is_ascii_digit() || b == b'-')
-                        {
-                            format!("{fpart}:{sc}.{sympart}")
-                        } else {
-                            base
+                let mut out_specs = Vec::with_capacity(raw_specs.len());
+                for &sp in raw_specs {
+                    let base = if let Some(ref rng) = lines_opt
+                        && !sp.contains(':')
+                        && !sp.contains('#')
+                    {
+                        format!("{sp}:{rng}")
+                    } else {
+                        qualify_with_scope_and_file(
+                            sp,
+                            scope_opt.as_deref(),
+                            sub_file_filter.as_deref(),
+                        )
+                    };
+                    let qualified = if let Some(sc) = scope_opt.as_deref().filter(|s| !s.is_empty())
+                        && let Some((fpart, sympart)) = crate::query::parse_slice_spec(&base)
+                        && !sympart.contains('.')
+                        && !sympart.contains("::")
+                        && !sympart.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+                    {
+                        format!("{fpart}:{sc}.{sympart}")
+                    } else {
+                        base
+                    };
+                    if !qualified.ends_with(')')
+                        && let Some((fpart, sympart)) = crate::query::parse_slice_spec(&qualified)
+                        && sympart.contains(',')
+                        && !sympart.contains(['(', ')', '<', '>'])
+                    {
+                        for part in sympart.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                            out_specs.push(format!("{fpart}:{part}"));
                         }
-                    })
-                    .collect()
+                    } else {
+                        out_specs.push(qualified);
+                    }
+                }
+                out_specs
             };
             let specs_refs: Vec<&str> = owned_specs.iter().map(String::as_str).collect();
             let specs = specs_refs.as_slice();
@@ -2413,6 +2439,7 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                         "--no-tests" => no_tests = true,
                         "--tests" | "--include-tests" | "-a" | "--all" => no_tests = false,
                         "-i" | "--ignore-case" => ignore_case = true,
+                        "--warm" | "--index" => {}
                         other if other.starts_with('-') => {
                             maybe_record_cli_error_detail(CliErrCategory::Flag, other);
                             eprintln!("zmap files: unknown option '{other}'");
@@ -2456,7 +2483,7 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
             let target = sub_args
                 .iter()
                 .find(|a| !a.starts_with('-'))
-                .map_or_else(|| work_dir.clone(), |p| work_dir.join(p));
+                .map_or_else(|| work_dir.clone(), |p| resolve_target_and_subpath(&work_dir, p).0);
             let rebuild_now = force_rebuild || sub == "build";
             match open_or_build_index(&target, rebuild_now) {
                 Ok(opened) => {

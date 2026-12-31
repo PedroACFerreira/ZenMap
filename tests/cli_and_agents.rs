@@ -1378,3 +1378,108 @@ fn v019_symlink_containment_and_java_cpp_solidity_field_return_typerefs() {
         assert!(txt.contains(expected_substr), "expected {expected_substr} for {sym}, got: {txt}");
     }
 }
+
+#[test]
+fn v0110_warm_flag_and_slice_in_file_fallbacks() {
+    let scratch = TestScratchDir::new("v0110_telemetry");
+    let cache = scratch.path().join("cache");
+    let repo = scratch.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[dependencies]\nmemmap2 = \"0.9\"\n\n[dev-dependencies]\ntempfile = \"3\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/pipeline.py"),
+        "phase_prompts = {\n    \"intro\": \"hello\",\n    \"outro\": \"world\",\n}\n\ndef _build_prompt(topic: str) -> str:\n    def inner_validator(raw: str) -> bool:\n        return len(raw) > 0\n    assert inner_validator(topic)\n    return phase_prompts[\"intro\"] + topic\n\ndef run_stage(seed: str) -> str:\n    custom_metric_tag = \"stage_alpha\"\n    return _build_prompt(seed + custom_metric_tag)\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/ledger.rs"),
+        "pub struct StatsRow {\n    pub miss_slice_sym: u64,\n    pub warm_hits: u64,\n}\n\npub fn reset_row() -> StatsRow {\n    StatsRow { miss_slice_sym: 0, warm_hits: 0 }\n}\n",
+    )
+    .unwrap();
+
+    // Enable local redacted telemetry in this isolated test cache
+    let tel = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .args(["--telemetry", "on"])
+        .output()
+        .unwrap();
+    assert!(tel.status.success());
+
+    // 1. `--warm`, `--index`, `--outline`, and `outline --warm` succeed with zero CLI errors!
+    for args in [
+        &["--warm"][..],
+        &["--index"][..],
+        &["--outline", "src"][..],
+        &["outline", "--warm", "src"][..],
+        &["--status"][..],
+    ] {
+        let out = Command::new(zmap_bin())
+            .env("ZMAP_CACHE_DIR", &cache)
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "args {args:?} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 2. All real-world `slice <file>:<selector>` shapes that previously triggered `slice-missing-sym`!
+    for (spec, expected) in [
+        // Lowercase module-level multi-line dict assignment
+        ("src/pipeline.py:phase_prompts", "\"outro\": \"world\""),
+        // Underscore-stripped / camelCase normalized match against `def _build_prompt`
+        ("src/pipeline.py:build_prompt", "def _build_prompt"),
+        ("src/pipeline.py:buildPrompt", "def _build_prompt"),
+        // Nested helper function inside an outer Python function
+        ("src/pipeline.py:inner_validator", "def inner_validator"),
+        // In-file local variable / identifier occurrence inside a single specified file
+        ("src/pipeline.py:custom_metric_tag", "stage_alpha"),
+        // `rg -n` copy-paste `<file>:<line>:<sym_or_snippet>` and `<file>:<sym>:<range>`
+        ("src/pipeline.py:6:def _build_prompt", "def _build_prompt"),
+        ("src/pipeline.py:run_stage:12-14", "custom_metric_tag"),
+        // Comma-separated multi-symbol selector in one file
+        ("src/ledger.rs:StatsRow,reset_row", "pub fn reset_row"),
+        // Bare struct field without `StatsRow.` prefix when file is given
+        ("src/ledger.rs:miss_slice_sym", "pub miss_slice_sym: u64"),
+        // Non-indexed config section header (`Cargo.toml:dependencies`)
+        ("Cargo.toml:dependencies", "memmap2 = \"0.9\""),
+    ] {
+        let out = Command::new(zmap_bin())
+            .env("ZMAP_CACHE_DIR", &cache)
+            .current_dir(&repo)
+            .args(["slice", spec])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "slice {spec} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let txt = String::from_utf8_lossy(&out.stdout);
+        assert!(txt.contains(expected), "slice {spec} missing {expected:?}, got:\n{txt}");
+    }
+
+    // 3. Genuinely nonexistent symbol in an indexed file MUST still exit 1 and record `miss_slice_sym`
+    let miss = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .current_dir(&repo)
+        .args(["slice", "src/ledger.rs:totally_nonexistent_ident_xyz"])
+        .output()
+        .unwrap();
+    assert_eq!(miss.status.code(), Some(1));
+
+    let st = fs::read_to_string(cache.join("stats.json")).unwrap();
+    assert!(st.contains("\"cli_errors\":0"), "expected 0 cli_errors, got: {st}");
+    assert!(st.contains("\"miss_slice_sym\":1"), "expected exactly 1 miss_slice_sym, got: {st}");
+}
