@@ -31,7 +31,8 @@ pub(crate) enum ShimKind {
 impl ShimKind {
     pub(crate) fn from_arg0(arg0: &str) -> Option<Self> {
         let base = Path::new(arg0).file_name().and_then(|s| s.to_str()).unwrap_or(arg0);
-        match base.strip_suffix(".exe").unwrap_or(base) {
+        let low = base.to_ascii_lowercase();
+        match low.strip_suffix(".exe").unwrap_or(&low) {
             "ctags" | "universal-ctags" => Some(Self::Ctags),
             "etags" => Some(Self::Etags),
             "readtags" => Some(Self::Readtags),
@@ -110,7 +111,15 @@ fn candidate_ino_tag(cand: &Path) -> Option<String> {
     #[cfg(not(unix))]
     {
         let _ = m;
-        Some(cand.to_string_lossy().into_owned())
+        let canon = fs::canonicalize(cand).unwrap_or_else(|_| cand.to_path_buf());
+        let norm = canon.to_string_lossy().to_ascii_lowercase();
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for &b in norm.as_bytes() {
+            let c = if b == b'\\' { b'/' } else { b };
+            h ^= c as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        Some(format!("{h:016x}"))
     }
 }
 
@@ -124,22 +133,34 @@ fn is_usable_real_candidate(cand: &Path, self_exe: Option<&Path>) -> bool {
     {
         return false;
     }
+    let mut self_size: u64 = 0;
     if let Some(se) = self_exe {
         if cand == se {
             return false;
         }
-        if let (Ok(m1), Ok(m2)) = (crate::sys::stat_nofollow(cand), crate::sys::stat_nofollow(se))
-            && m1.dev != 0
-            && m1.dev == m2.dev
-            && m1.ino == m2.ino
-        {
-            return false;
+        if let (Ok(m1), Ok(m2)) = (crate::sys::stat_nofollow(cand), crate::sys::stat_nofollow(se)) {
+            self_size = m2.size;
+            if m1.dev != 0 && m1.dev == m2.dev && m1.ino == m2.ino {
+                return false;
+            }
         }
     }
-    match fs::canonicalize(cand) {
-        Ok(canon) => self_exe != Some(canon.as_path()) && !file_contains_self_marker(&canon),
-        Err(_) => !file_contains_self_marker(cand),
+    let check_target = fs::canonicalize(cand).ok();
+    if let Some(ref canon) = check_target
+        && self_exe == Some(canon.as_path())
+    {
+        return false;
     }
+    let probe = check_target.as_deref().unwrap_or(cand);
+    // Fast size screen: skip scanning multi-MiB binaries (`ast-grep.exe`, stock `ctags.exe`)
+    // that are much larger than `zmap` itself.
+    if self_size > 0
+        && let Ok(mc) = fs::metadata(probe)
+        && mc.len() > self_size.saturating_add(2 << 20).max(4 << 20)
+    {
+        return true;
+    }
+    !file_contains_self_marker(probe)
 }
 
 /// Iterates candidate executable paths across `$PATH`, optional `~/.local/bin`, and Unix system dirs.

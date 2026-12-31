@@ -79,7 +79,7 @@ jobs:
             target: aarch64-unknown-linux-gnu
             archive: tar.gz
             musl: false
-          - os: macos-26-intel
+          - os: macos-15
             target: aarch64-apple-darwin
             archive: tar.gz
             musl: false
@@ -125,6 +125,8 @@ jobs:
 
       - name: Verify linkage, sign, & package archive
         shell: bash
+        env:
+          COPYFILE_DISABLE: "1"
         run: |
           set -euo pipefail
           STAGE="dist/zmap-${{ matrix.target }}"
@@ -215,7 +217,10 @@ jobs:
           )
           VER="${GITHUB_REF_NAME#v}"
           awk -v ver="$VER" '
-            $0 ~ "^## \\[" ver "\\]" { found=1; next }
+            index($0, "## [" ver "]") == 1 {
+              rest = substr($0, length("## [" ver "]") + 1)
+              if (rest == "" || rest ~ /^[ \t\r-]/) { found=1; next }
+            }
             found && /^## \[/ { exit }
             found { print }
           ' CHANGELOG.md > release-notes.md

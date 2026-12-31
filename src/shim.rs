@@ -45,7 +45,77 @@ pub(crate) fn run_shim(kind: ShimKind, raw_args: &[String]) -> i32 {
     }
 }
 
+fn normalize_shim_path(raw: &str) -> String {
+    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!("//{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.to_string()
+    };
+    if stripped.contains('\\') { stripped.replace('\\', "/") } else { stripped }
+}
+
+fn ctags_lang_bits(token: &str) -> u64 {
+    const fn bit(l: Lang) -> u64 {
+        1u64 << ((l as u8) & 63)
+    }
+    match token.trim().to_ascii_lowercase().as_str() {
+        "all" | "*" => u64::MAX,
+        "rust" | "rs" => bit(Lang::Rust),
+        "typescript" | "ts" => bit(Lang::TypeScript) | bit(Lang::Tsx),
+        "tsx" => bit(Lang::Tsx),
+        "javascript" | "js" | "jsx" => bit(Lang::JavaScript) | bit(Lang::Tsx),
+        "python" | "py" => bit(Lang::Python),
+        "go" | "golang" => bit(Lang::Go),
+        "c" => bit(Lang::C),
+        "c++" | "cpp" | "cxx" => bit(Lang::Cpp),
+        "java" => bit(Lang::Java),
+        "solidity" | "sol" => bit(Lang::Solidity),
+        "sql" => bit(Lang::Sql),
+        other => {
+            let ext = match other {
+                "c#" | "csharp" => "cs",
+                "ruby" => "rb",
+                "kotlin" => "kt",
+                s => s.trim_start_matches('.'),
+            };
+            let probe = format!("x.{ext}");
+            Lang::from_path_bytes(probe.as_bytes()).map_or(0, bit)
+        }
+    }
+}
+
+fn apply_ctags_languages_arg(spec: &str, mask: &mut Option<u64>) {
+    for part in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(neg) = part.strip_prefix('-') {
+            let cur = mask.get_or_insert(u64::MAX);
+            *cur &= !ctags_lang_bits(neg);
+        } else if let Some(pos) = part.strip_prefix('+') {
+            let cur = mask.get_or_insert(u64::MAX);
+            *cur |= ctags_lang_bits(pos);
+        } else {
+            let cur = mask.get_or_insert(0);
+            *cur |= ctags_lang_bits(part);
+        }
+    }
+}
+
+fn ctags_fallback(kind: ShimKind, raw_args: &[String], t0: Instant) -> i32 {
+    let rc = fallback_or_err(kind, raw_args);
+    maybe_record_shim_query(
+        false,
+        0,
+        512,
+        512,
+        t0.elapsed().as_micros() as u64,
+        TelemetryKind::ShimCtagsFallback,
+    );
+    rc
+}
+
 fn run_ctags_or_etags(default_etags: bool, raw_args: &[String]) -> i32 {
+    let t0 = Instant::now();
     let fb_kind = if default_etags { ShimKind::Etags } else { ShimKind::Ctags };
     let mut cached_real: Option<bool> = None;
     let mut has_real = || *cached_real.get_or_insert_with(|| find_real_tool(fb_kind).is_some());
@@ -56,6 +126,7 @@ fn run_ctags_or_etags(default_etags: bool, raw_args: &[String]) -> i32 {
     let mut out_file: Option<String> = None;
     let mut append = false;
     let mut sort_tags = true;
+    let mut lang_filter: Option<u64> = None;
     let mut paths: Vec<PathBuf> = Vec::new();
 
     let mut i = 0usize;
@@ -76,7 +147,7 @@ fn run_ctags_or_etags(default_etags: bool, raw_args: &[String]) -> i32 {
             "-f" | "-o" => {
                 i += 1;
                 let Some(v) = raw_args.get(i) else {
-                    return fallback_or_err(fb_kind, raw_args);
+                    return ctags_fallback(fb_kind, raw_args, t0);
                 };
                 out_file = Some(v.clone());
             }
@@ -89,12 +160,13 @@ fn run_ctags_or_etags(default_etags: bool, raw_args: &[String]) -> i32 {
                 || a.starts_with("--languages="))
                 && has_real() =>
             {
-                return fallback_or_err(fb_kind, raw_args);
+                return ctags_fallback(fb_kind, raw_args, t0);
             }
-            _ if a.starts_with("--fields=")
-                || a.starts_with("--extras=")
-                || a.starts_with("--languages=") => {}
-            _ if a.starts_with('-') && a != "-" => return fallback_or_err(fb_kind, raw_args),
+            _ if a.starts_with("--languages=") => {
+                apply_ctags_languages_arg(&a["--languages=".len()..], &mut lang_filter);
+            }
+            _ if a.starts_with("--fields=") || a.starts_with("--extras=") => {}
+            _ if a.starts_with('-') && a != "-" => return ctags_fallback(fb_kind, raw_args, t0),
             _ => paths.push(PathBuf::from(a)),
         }
         i += 1;
@@ -102,10 +174,10 @@ fn run_ctags_or_etags(default_etags: bool, raw_args: &[String]) -> i32 {
 
     if !recursive {
         if paths.is_empty() {
-            return fallback_or_err(fb_kind, raw_args);
+            return ctags_fallback(fb_kind, raw_args, t0);
         }
         if paths.iter().any(|p| !p.is_dir() && Lang::from_path(p).is_none()) && has_real() {
-            return fallback_or_err(fb_kind, raw_args);
+            return ctags_fallback(fb_kind, raw_args, t0);
         }
     }
 
@@ -121,8 +193,17 @@ fn run_ctags_or_etags(default_etags: bool, raw_args: &[String]) -> i32 {
             raw_dest.as_str()
         };
 
-    let t0 = Instant::now();
-    match emit_tags(recursive, &paths, format, ex_line_nums, sort_tags, append, target_dest) {
+    let lang_mask = lang_filter.unwrap_or(u64::MAX);
+    match emit_tags(
+        recursive,
+        &paths,
+        format,
+        ex_line_nums,
+        sort_tags,
+        append,
+        lang_mask,
+        target_dest,
+    ) {
         Ok((rebuilt, pool_hits, emitted, est_raw)) => {
             maybe_record_shim_query(
                 rebuilt,
@@ -295,6 +376,7 @@ fn collect_rows_from_file(
 fn collect_rows_from_index(
     opened: &crate::index::OpenIndexResult,
     need_exact_source_lines: bool,
+    lang_mask: u64,
     rows: &mut Vec<TagRow>,
 ) -> Result<(), crate::index::format::IndexCorruptError> {
     let idx = &opened.index;
@@ -306,6 +388,9 @@ fn collect_rows_from_index(
     let tier = active_tier();
 
     for df in all_files {
+        if (lang_mask & (1u64 << (df.lang & 63))) == 0 {
+            continue;
+        }
         let syms = idx.file_syms(df)?;
         if syms.is_empty() {
             continue;
@@ -360,6 +445,7 @@ fn write_direct_stream(dest: &Path, out_bytes: &[u8]) -> io::Result<()> {
     f.flush()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_tags(
     recursive: bool,
     paths: &[PathBuf],
@@ -367,6 +453,7 @@ fn emit_tags(
     ex_line_nums: bool,
     sort_tags: bool,
     append: bool,
+    lang_mask: u64,
     dest: &str,
 ) -> io::Result<(bool, usize, usize, usize)> {
     let mut rows: Vec<TagRow> = Vec::new();
@@ -389,14 +476,15 @@ fn emit_tags(
         rebuilt = opened.rebuilt;
         pool_hits = opened.build_stats.as_ref().map_or(0, |b| b.pool_hits);
         est_raw_bytes = (opened.index.file_count() as usize).saturating_mul(3200).min(98_304);
-        if collect_rows_from_index(&opened, need_exact_source_lines, &mut rows).is_err() {
+        if collect_rows_from_index(&opened, need_exact_source_lines, lang_mask, &mut rows).is_err()
+        {
             rows.clear();
             let (ws, bad_tag) = (opened.ws, opened.index.trailer.file_id_tag);
             drop(opened.index);
             let fresh = rebuild_after_corruption(&ws, bad_tag)?;
             rebuilt = true;
             est_raw_bytes = (fresh.index.file_count() as usize).saturating_mul(3200).min(98_304);
-            collect_rows_from_index(&fresh, need_exact_source_lines, &mut rows)
+            collect_rows_from_index(&fresh, need_exact_source_lines, lang_mask, &mut rows)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?;
         }
     } else {
@@ -427,9 +515,12 @@ fn emit_tags(
                     common_git_dir: None,
                     is_linked_worktree: false,
                 };
-                let p_str = p.to_string_lossy();
+                let p_str = normalize_shim_path(&p.to_string_lossy());
                 let p_clean = p_str.strip_prefix("./").unwrap_or(&p_str).trim_end_matches('/');
                 for df in crate::git::walk_workspace_files(&sub_ws)? {
+                    if (lang_mask & (1u64 << ((df.lang as u8) & 63))) == 0 {
+                        continue;
+                    }
                     let abs = sub_abs.join(&df.rel_slash);
                     let disp = if p == Path::new(".") || p_clean.is_empty() {
                         df.rel_slash.clone()
@@ -446,8 +537,10 @@ fn emit_tags(
                         &mut rows,
                     );
                 }
-            } else if let Some(lang) = Lang::from_path(p) {
-                let disp = p.to_string_lossy();
+            } else if let Some(lang) = Lang::from_path(p)
+                && (lang_mask & (1u64 << ((lang as u8) & 63))) != 0
+            {
+                let disp = normalize_shim_path(&p.to_string_lossy());
                 let clean_disp = disp.strip_prefix("./").unwrap_or(&disp);
                 collect_rows_from_file(
                     p,
@@ -761,7 +854,10 @@ fn serve_readtags_from_index(
             let Ok(s) = idx.sym(sid) else { continue };
             let Ok(nm) = idx.str_span(s.name) else { continue };
             let hit = queries.iter().any(|&q| match (icase, prefix_match) {
-                (true, true) => nm.len() >= q.len() && nm[..q.len()].eq_ignore_ascii_case(q),
+                (true, true) => {
+                    nm.len() >= q.len()
+                        && nm.as_bytes()[..q.len()].eq_ignore_ascii_case(q.as_bytes())
+                }
                 (true, false) => nm.eq_ignore_ascii_case(q),
                 (false, true) => nm.starts_with(q),
                 (false, false) => nm == q,
@@ -771,6 +867,13 @@ fn serve_readtags_from_index(
             }
         }
     }
+
+    let root_handle = RootDirHandle::open(&opened.ws.root);
+    let mut dir_cache = ParentDirFdCache::new();
+    let mut read_buf = Vec::new();
+    let mut line_offs = Vec::new();
+    let mut loaded_fid: Option<(u32, bool)> = None;
+    let tier = active_tier();
 
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
@@ -786,8 +889,8 @@ fn serve_readtags_from_index(
         }
         let disp_path = abs_f
             .strip_prefix(&cwd_canon)
-            .map(|r| r.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| rel_ws.to_string());
+            .map(|r| normalize_shim_path(&r.to_string_lossy()))
+            .unwrap_or_else(|_| rel_ws.replace('\\', "/"));
         let Ok(nm) = idx.str_span(s.name) else { continue };
         let Ok(sig) = idx.str_span(s.sig) else { continue };
         let Ok(scope) = idx.str_span(s.scope) else { continue };
@@ -800,7 +903,35 @@ fn serve_readtags_from_index(
         if line_nums {
             let _ = write!(line_buf, "{}", s.decl_line);
         } else {
-            line_buf.push_str(&escape_vi_pattern(sig));
+            let has_src = if let Some((fid, ok)) = loaded_fid
+                && fid == s.file_id
+            {
+                ok
+            } else {
+                let ok = dir_cache
+                    .read_rel_with_hint(
+                        &root_handle,
+                        rel_ws,
+                        None,
+                        MAX_SOURCE_FILE_BYTES,
+                        &mut read_buf,
+                    )
+                    .is_ok()
+                    && !read_buf.is_empty()
+                    && {
+                        build_line_offsets(&read_buf, tier, &mut line_offs);
+                        !line_offs.is_empty()
+                    };
+                loaded_fid = Some((s.file_id, ok));
+                ok
+            };
+            if has_src {
+                let (decl_ln, _) = extract_decl_line(&read_buf, &line_offs, s.decl_line);
+                let pat_src = if decl_ln.is_empty() { sig } else { decl_ln.as_str() };
+                line_buf.push_str(&escape_vi_pattern(pat_src));
+            } else {
+                line_buf.push_str(&escape_vi_pattern(sig));
+            }
         }
         if show_ext {
             let _ = write!(line_buf, ";\"\tkind:{kind_ch}\tline:{}", s.decl_line);
@@ -1071,7 +1202,7 @@ const AST_KEYWORDS: &[&str] = &[
     "object",
     "override",
     "package",
-    " payable",
+    "payable",
     "private",
     "protected",
     "public",
@@ -1081,7 +1212,6 @@ const AST_KEYWORDS: &[&str] = &[
     "returns",
     "select",
     "self",
-    "Self",
     "static",
     "string",
     "struct",
@@ -1242,7 +1372,7 @@ fn extract_ast_anchor<'a>(pat: &'a str, lang: Option<&str>) -> Option<&'a str> {
                 }
                 let tok = &pat[start..i];
                 if tok.len() >= 3 {
-                    if AST_KEYWORDS.iter().any(|&kw| kw.trim() == tok) {
+                    if AST_KEYWORDS.iter().any(|&kw| kw.eq_ignore_ascii_case(tok)) {
                         if best_kw.is_none_or(|prev| tok.len() > prev.len()) {
                             best_kw = Some(tok);
                         }
@@ -1443,8 +1573,17 @@ fn run_ast_grep(raw_args: &[String]) -> i32 {
                 forwarded.push(a.to_string());
             }
             "--json" => {
-                json_style = Some("pretty".to_string());
-                forwarded.push(a.to_string());
+                if let Some(next) = raw_args.get(idx + 1).map(String::as_str)
+                    && matches!(next, "pretty" | "stream" | "compact")
+                {
+                    idx += 1;
+                    json_style = Some(next.to_string());
+                    forwarded.push(a.to_string());
+                    forwarded.push(next.to_string());
+                } else {
+                    json_style = Some("pretty".to_string());
+                    forwarded.push(a.to_string());
+                }
             }
             _ if a.starts_with("--json=") => {
                 json_style = Some(a["--json=".len()..].to_string());
@@ -1569,9 +1708,19 @@ fn run_ast_grep(raw_args: &[String]) -> i32 {
     let mut narrowed: Option<Vec<String>> = None;
     let mut used_idx = false;
     let mut over_cap = false;
+    let zrg_bin = find_in_search_paths(&["zrg"], true, sys::is_executable_file);
+    let is_sql = lang.as_deref().is_some_and(|l| {
+        matches!(
+            l.to_ascii_lowercase().as_str(),
+            "sql" | "postgres" | "postgresql" | "sqlite" | "mysql"
+        )
+    });
 
-    // Tier 1: Standalone ZMAPIDX1 declaration lookup (~1-4 ms, zero companion dependencies).
-    if let Some(ref l) = lang
+    // Tier 1: Standalone ZMAPIDX1 declaration lookup (~1-4 ms) when `zrg` is not installed.
+    // Only trusted when `!files.is_empty()` so nested `def`s / destructured `export const { a }` /
+    // `vendor/` files fall through cleanly to Tier-2 without false negatives.
+    if zrg_bin.is_none()
+        && let Some(ref l) = lang
         && let Some((langs, decl_id)) = decl_ident_from_pattern(l, &pat)
         && let Ok(cwd_canon) = fs::canonicalize(&cwd)
         && let Ok(opened) = open_or_build_index(&cwd, false)
@@ -1615,13 +1764,13 @@ fn run_ast_grep(raw_args: &[String]) -> i32 {
                 }
                 let disp = abs_f
                     .strip_prefix(&cwd_canon)
-                    .map(|r| r.to_string_lossy().into_owned())
-                    .unwrap_or_else(|_| abs_f.to_string_lossy().into_owned());
+                    .map(|r| normalize_shim_path(&r.to_string_lossy()))
+                    .unwrap_or_else(|_| normalize_shim_path(&abs_f.to_string_lossy()));
                 if !files.contains(&disp) {
                     files.push(disp);
                 }
             }
-            if ok {
+            if ok && !files.is_empty() {
                 if files.len() <= max_candidates {
                     used_idx = true;
                     narrowed = Some(files);
@@ -1632,14 +1781,21 @@ fn run_ast_grep(raw_args: &[String]) -> i32 {
         }
     }
 
-    // Tier 2: Companion `zrg` trigram literal pre-filter (~5-10 ms across all languages & AST shapes).
+    // Tier 2: Companion `zrg` trigram literal pre-filter (~5-10 ms across all languages & AST shapes),
+    // falling back to `rg` when `zrg` is absent so empty/nested/vendor queries stay fast and sound.
     let has_anchor = extract_ast_anchor(&pat, lang.as_deref());
+    let grep_bin = zrg_bin.or_else(|| find_in_search_paths(&["rg"], true, sys::is_executable_file));
     if narrowed.is_none()
+        && !over_cap
         && let Some(anchor) = has_anchor
-        && let Some(zrg_bin) = find_in_search_paths(&["zrg"], true, sys::is_executable_file)
+        && let Some(bin) = grep_bin
     {
-        let mut cmd = Command::new(zrg_bin);
-        cmd.args(["--color=never", "--no-messages", "-l", "-F", "-e", anchor, "--"]);
+        let mut cmd = Command::new(bin);
+        cmd.args(["--color=never", "--no-messages", "-l", "-F"]);
+        if is_sql {
+            cmd.arg("-i");
+        }
+        cmd.args(["-e", anchor, "--"]);
         if target_paths.is_empty() {
             cmd.arg(".");
         } else {
@@ -1654,8 +1810,8 @@ fn run_ast_grep(raw_args: &[String]) -> i32 {
                     let s = String::from_utf8_lossy(&out.stdout);
                     let mut files: Vec<String> = Vec::new();
                     for line in s.lines() {
-                        let clean = line.trim_end_matches('\r');
-                        let clean = clean.strip_prefix("./").unwrap_or(clean);
+                        let norm = normalize_shim_path(line.trim_end_matches('\r'));
+                        let clean = norm.strip_prefix("./").unwrap_or(&norm);
                         if !clean.is_empty() {
                             files.push(clean.to_string());
                             if files.len() > max_candidates {

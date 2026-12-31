@@ -20,7 +20,7 @@ use std::{
 
 use crate::sys::{
     atomic_replace_file, create_private_dir_all, le_u64, open_nosym_ro, open_private_rw,
-    open_private_temp,
+    open_private_temp, try_lock_exclusive,
 };
 
 #[inline(always)]
@@ -433,16 +433,29 @@ pub fn cache_secret_for_dir(dir: &Path) -> Option<[u8; 32]> {
     }
     let key_path = dir.join("zmap.key");
     let read_existing = |kp: &Path| -> State {
+        #[cfg(windows)]
+        match fs::symlink_metadata(kp) {
+            Ok(sm) if sm.file_type().is_symlink() || !sm.is_file() => return State::Invalid,
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => return State::Missing,
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => return State::Invalid,
+            Err(_) => return State::Transient,
+        }
         let mut opts = OpenOptions::new();
         opts.read(true);
         #[cfg(unix)]
         opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            opts.share_mode(7);
+        }
         let mut f = match opts.open(kp) {
             Ok(f) => f,
             Err(e) if e.kind() == ErrorKind::NotFound => return State::Missing,
             #[cfg(unix)]
             Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return State::Invalid,
-            #[cfg(target_os = "freebsd")]
+            #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
             Err(e) if e.raw_os_error() == Some(libc::EMLINK) => return State::Invalid,
             #[cfg(target_os = "netbsd")]
             Err(e) if e.raw_os_error() == Some(libc::EFTYPE) => return State::Invalid,
@@ -461,8 +474,11 @@ pub fn cache_secret_for_dir(dir: &Path) -> Option<[u8; 32]> {
             }
         }
         #[cfg(not(unix))]
-        if !f.metadata().is_ok_and(|m| m.is_file() && m.len() == 32) {
-            return State::Invalid;
+        {
+            let Ok(m) = f.metadata() else { return State::Transient };
+            if !m.is_file() || m.file_type().is_symlink() || m.len() != 32 {
+                return State::Invalid;
+            }
         }
         let mut k = [0u8; 32];
         match f.read_exact(&mut k) {
@@ -480,7 +496,7 @@ pub fn cache_secret_for_dir(dir: &Path) -> Option<[u8; 32]> {
             create_private_dir_all(dir).ok()?;
             let lock_file = open_private_rw(&dir.join("zmap.key.lock"), false).ok()?;
             let dl = Instant::now() + Duration::from_secs(2);
-            while lock_file.try_lock().is_err() {
+            while try_lock_exclusive(&lock_file).is_err() {
                 if Instant::now() >= dl {
                     return valid_opt(read_existing(&key_path));
                 }

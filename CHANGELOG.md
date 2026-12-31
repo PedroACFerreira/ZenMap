@@ -4,6 +4,15 @@ All notable changes to `ZenMap` (`zmap`) are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-12-31
+
+### Changed
+
+- **Post-build cache pruning, stem-grouped TTL, and calmer CPU defaults:** Enforced the 512 MiB global ceiling and 64 MiB temporary-worktree ceiling immediately after index builds (including macOS `/var/folders`, Windows `%TEMP%`, and `.worktrees` paths), grouped sibling `.zmi`/`.dirs`/`.lock` and `.zmp`/`.d.zmp` artifacts by stem during expiry/LRU eviction, eliminated the redundant full-file page scan before `outline`, and capped default background worker threads to half of logical cores (up to 8, overridable via `ZMAP_THREADS`).
+- **Richer `slice`, `def`, `refs`, `impact`, and CLI flag ergonomics:** Added `-C`/`-A`/`-B` context padding on `slice` without colliding with global `-C <dir>`, GitHub `#L10-L20` / `:10..20` / `:line:col` selectors, safe line-slicing on non-indexed workspace config/doc files, basename-collision resolution across matching files, `Scope::method` caller labels in `refs`, `-n`/`--limit`, `-l`/`--lang`, `--no-tests` on `def`/`outline`, multi-symbol `refs`, and subcommand aliases (`map`, `defs`, `callers`, `show`).
+- **Deeper 10-language lexer & scanner accuracy:** Added Python 3.12 PEP 695 `type` aliases, PEP 701 multiline & raw `rf"..."` f-strings, and full multiline constant spans; TSX JSX apostrophes, class arrow methods, destructured `export const`, and `<Component />` references; Rust `pub static mut`, `const` generics in `impl`, inline `mod` scopes, `Self::method()` callers, and `r#ident` queries; C/C++ `#if`/`#else` brace-stack snapshots, `#if 0` apostrophe/digit-separator safety, `using` aliases, and `Foo::~Foo()`; Go multiline `const`/`var` spans; Java `@interface` & `static final`; Solidity `type X is Y` & `immutable`; and compound SQL `CREATE` bodies.
+- **Cross-platform, security, wrapper, and installer hardening:** Hardened `.git/config` untrusted-hook detection against `\` line continuations and `[filter]`/`[includeIf]` sections, preserved Windows OneDrive/ProjFS/NTFS-Dedup reparse files and CRLF racy-clean Git checks, fixed UTF-8 prefix slicing in `readtags -i -p`, matched `ast-grep --json stream` and SQL `-i` semantics, added Solaris/SVR4 `gzip + tar` fallback in `--update` and `install.sh`, and preserved `%USERPROFILE%` `REG_EXPAND_SZ` `Path` entries in `install.ps1`.
+
 ## [0.1.1] - 2026-12-30
 
 ### Changed

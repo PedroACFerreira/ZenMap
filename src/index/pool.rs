@@ -529,20 +529,20 @@ where
     F: FnMut(&mut dyn FnMut(PoolKey, &mut dyn FnMut(&mut Vec<u8>, &mut Vec<u8>))),
 {
     let lock_path = cache_dir.join(format!("{pool_stem}.lock"));
-    // For large cold builds (`est_new_items > 64`), always use non-blocking `try_lock()` so 64+
-    // concurrent sibling worktrees NEVER serialize on `wtpool.lock`; for tiny incremental branch
-    // deltas (`<= 64` items, ~0.1 ms write), retry briefly so sibling branch edits persist 100% of deltas!
+    // For large cold builds (`est_new_items > 64`), always use non-blocking `try_lock_exclusive`
+    // so 64+ concurrent sibling worktrees NEVER serialize on `wtpool.lock`; for tiny incremental
+    // branch deltas (`<= 64` items, ~0.1 ms write), retry briefly so sibling branch edits persist 100% of deltas!
     let Ok(_guard) = sys::open_private_rw(&lock_path, false) else {
         return Ok(());
     };
-    if _guard.try_lock().is_err() {
+    if sys::try_lock_exclusive(&_guard).is_err() {
         if est_new_items > 64 {
             return Ok(());
         }
         let mut acquired = false;
         for _ in 0..4 {
             std::thread::yield_now();
-            if _guard.try_lock().is_ok() {
+            if sys::try_lock_exclusive(&_guard).is_ok() {
                 acquired = true;
                 break;
             }
@@ -730,8 +730,9 @@ where
         return Err(e);
     }
     if !write_delta_only {
-        // Publish compacted `base` FIRST, then unlink `delta` so lock-free readers never miss an entry!
-        let _ = std::fs::remove_file(&d_path);
+        // Publish compacted `base` FIRST, then retire-rename + unlink `delta` so lock-free readers
+        // never miss an entry and mapped `d.zmp` handles on Windows never block compaction!
+        sys::retire_remove_file(&d_path);
     }
     Ok(())
 }

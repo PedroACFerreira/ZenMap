@@ -9,26 +9,118 @@ param(
     [string]$Version = "latest"
 )
 $ErrorActionPreference = "Stop"
-[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+$ProgressPreference = "SilentlyContinue"
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch {}
+
+function Set-UserPathEntry {
+    param(
+        [string]$TargetDir,
+        [switch]$Remove
+    )
+    $NormTarget = $TargetDir.TrimEnd("\")
+    $RegKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)
+    if (-not $RegKey) { return }
+    try {
+        $HasPath = $RegKey.GetValueNames() -contains "Path"
+        $RawPath = if ($HasPath) {
+            [string]$RegKey.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        } else {
+            ""
+        }
+        $Kind = if ($HasPath) {
+            $RegKey.GetValueKind("Path")
+        } else {
+            [Microsoft.Win32.RegistryValueKind]::ExpandString
+        }
+        $Parts = if ($RawPath) { $RawPath -split ";" | Where-Object { $_ -ne "" } } else { @() }
+        $ExpandNorm = {
+            param([string]$Entry)
+            [Environment]::ExpandEnvironmentVariables($Entry).TrimEnd("\")
+        }
+        if ($Remove) {
+            $Filtered = @($Parts | Where-Object { (& $ExpandNorm $_) -ine $NormTarget })
+            if ($Filtered.Count -ne $Parts.Count) {
+                $NewRaw = $Filtered -join ";"
+                if ($NewRaw.Contains("%")) { $Kind = [Microsoft.Win32.RegistryValueKind]::ExpandString }
+                $RegKey.SetValue("Path", $NewRaw, $Kind)
+                $SessionParts = @($env:Path -split ";" | Where-Object { $_ -ne "" -and $_.TrimEnd("\") -ine $NormTarget })
+                $env:Path = $SessionParts -join ";"
+            }
+        } else {
+            $AlreadyPresent = $Parts | Where-Object { (& $ExpandNorm $_) -ieq $NormTarget }
+            if (-not $AlreadyPresent) {
+                $NewRaw = (@($TargetDir) + $Parts) -join ";"
+                if ($NewRaw.Contains("%")) { $Kind = [Microsoft.Win32.RegistryValueKind]::ExpandString }
+                $RegKey.SetValue("Path", $NewRaw, $Kind)
+                $env:Path = "$TargetDir;$env:Path"
+                Write-Host "Added $TargetDir to your User PATH"
+            }
+        }
+    } finally {
+        $RegKey.Close()
+    }
+}
+
+function Test-IsZmapBinary {
+    param([string]$FilePath)
+    if (-not (Test-Path -LiteralPath $FilePath)) { return $false }
+    try {
+        $Item = Get-Item -LiteralPath $FilePath -Force
+        if ($Item.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $true }
+        if ($Item.Length -gt 16MB -or $Item.Length -lt 16) { return $false }
+        $Bytes = [IO.File]::ReadAllBytes($FilePath)
+        $Text = [Text.Encoding]::ASCII.GetString($Bytes)
+        return $Text.Contains("ZMAP_SELF_7C3E9A")
+    } catch {
+        return $false
+    }
+}
 
 $DestExe = Join-Path $InstallDir "zmap.exe"
+$ShimNames = @("zenmap", "ctags", "universal-ctags", "etags", "readtags", "ast-grep")
 if ($Uninstall) {
-    if (Test-Path $DestExe) {
+    if (Test-Path -LiteralPath $DestExe) {
         $env:ZMAP_INSTALL_DIR = $InstallDir
         try { & $DestExe --unwire-agents | Out-Null } catch {}
-        Remove-Item -Force -ErrorAction SilentlyContinue $DestExe
+        Remove-Item -Force -ErrorAction SilentlyContinue -LiteralPath $DestExe
     }
-    Get-ChildItem -Path $InstallDir -Filter "zmap.exe.old*" -ErrorAction SilentlyContinue | ForEach-Object {
-        Remove-Item -Force -ErrorAction SilentlyContinue $_.FullName
+    foreach ($Shim in $ShimNames) {
+        $ShimExe = Join-Path $InstallDir "$Shim.exe"
+        $BakExe = Join-Path $InstallDir "$Shim.exe.bak-pre-zmap"
+        if ((Test-Path -LiteralPath $ShimExe) -and ($Shim -eq "zenmap" -or (Test-Path -LiteralPath $BakExe) -or (Test-IsZmapBinary $ShimExe))) {
+            Remove-Item -Force -ErrorAction SilentlyContinue -LiteralPath $ShimExe
+        }
+        if ((Test-Path -LiteralPath $BakExe) -and -not (Test-Path -LiteralPath $ShimExe)) {
+            Move-Item -Force -Path $BakExe -Destination $ShimExe -ErrorAction SilentlyContinue
+        }
+        Get-ChildItem -Path $InstallDir -Filter "$Shim.exe.old*" -Force -ErrorAction SilentlyContinue | ForEach-Object {
+            Remove-Item -Force -ErrorAction SilentlyContinue -LiteralPath $_.FullName
+        }
+        Get-ChildItem -Path $InstallDir -Filter ".$Shim.exe.new.*" -Force -ErrorAction SilentlyContinue | ForEach-Object {
+            Remove-Item -Force -ErrorAction SilentlyContinue -LiteralPath $_.FullName
+        }
     }
-    $CfgFile = if ($env:ZMAP_CONFIG_DIR) { Join-Path $env:ZMAP_CONFIG_DIR "autoupdate" } else { Join-Path $env:APPDATA "zmap\autoupdate" }
-    Remove-Item -Force -ErrorAction SilentlyContinue $CfgFile
+    Get-ChildItem -Path $InstallDir -Filter "zmap.exe.old*" -Force -ErrorAction SilentlyContinue | ForEach-Object {
+        Remove-Item -Force -ErrorAction SilentlyContinue -LiteralPath $_.FullName
+    }
+    Get-ChildItem -Path $InstallDir -Filter ".zmap.exe.new.*" -Force -ErrorAction SilentlyContinue | ForEach-Object {
+        Remove-Item -Force -ErrorAction SilentlyContinue -LiteralPath $_.FullName
+    }
+    if (-not (Test-Path -LiteralPath $InstallDir) -or @(Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue).Count -eq 0) {
+        Set-UserPathEntry -TargetDir $InstallDir -Remove
+    }
+    $CfgDir = if ($env:ZMAP_CONFIG_DIR) { $env:ZMAP_CONFIG_DIR } else { Join-Path $env:APPDATA "zmap" }
+    $CfgFile = Join-Path $CfgDir "autoupdate"
+    Remove-Item -Force -ErrorAction SilentlyContinue -LiteralPath $CfgFile
     Write-Host "Uninstalled zmap.exe from $InstallDir"
     exit 0
 }
 
 $RepoSlug = if ($env:ZMAP_GITHUB_REPO) { $env:ZMAP_GITHUB_REPO } else { "PedroACFerreira/ZenMap" }
-$IsArm64 = ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") -or ($env:PROCESSOR_ARCHITEW6432 -eq "ARM64")
+$OsArch = try { [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() } catch { "" }
+$IsArm64 = ($OsArch -eq "Arm64") -or ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") -or ($env:PROCESSOR_ARCHITEW6432 -eq "ARM64")
 $Arch = if ($IsArm64) { "aarch64-pc-windows-msvc" } else { "x86_64-pc-windows-msvc" }
 $Archive = "zmap-$Arch.zip"
 $BaseUrl = if ($Version -eq "latest") {
@@ -61,6 +153,17 @@ try {
             throw "SHA-256 mismatch for $Archive"
         }
 
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $ZipRef = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+        try {
+            foreach ($Entry in $ZipRef.Entries) {
+                if ($Entry.FullName -match '^[\\/ ]|:|(^|[\\/])\s*\.\.\s*([\\/]|$)') {
+                    throw "Refusing $Archive: unsafe archive path $($Entry.FullName)"
+                }
+            }
+        } finally {
+            $ZipRef.Dispose()
+        }
         Expand-Archive -Path $ZipPath -DestinationPath $StageDir -Force
         $RootExe = Join-Path $StageDir "zmap.exe"
         if (Test-Path $RootExe) {
@@ -92,14 +195,7 @@ try {
         Copy-Item -Path $SourceExe -Destination $DestExe -Force
     }
 
-    $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
-    $Parts = if ($UserPath) { $UserPath -split ";" | Where-Object { $_ -ne "" } } else { @() }
-    if (-not ($Parts | Where-Object { $_.TrimEnd("\") -ieq $InstallDir.TrimEnd("\") })) {
-        $NewUserPath = (@($InstallDir) + $Parts) -join ";"
-        [Environment]::SetEnvironmentVariable("Path", $NewUserPath, "User")
-        $env:Path = "$InstallDir;$env:Path"
-        Write-Host "Added $InstallDir to your User PATH"
-    }
+    Set-UserPathEntry -TargetDir $InstallDir
 
     Write-Host "Installed zmap.exe to $DestExe"
     $AutoMode = if ($NoAutoUpdate) { "off" } else { "on" }

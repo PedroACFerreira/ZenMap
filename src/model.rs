@@ -64,7 +64,8 @@ impl Lang {
             b"py" | b"pyi" | b"pyw" => Some(Self::Python),
             b"go" => Some(Self::Go),
             b"c" => Some(Self::C),
-            b"h" | b"cc" | b"cpp" | b"cxx" | b"hh" | b"hpp" | b"hxx" | b"ipp" | b"cu" | b"cuh" => {
+            b"h" | b"cc" | b"cpp" | b"cxx" | b"hh" | b"hpp" | b"hxx" | b"ipp" | b"inl" | b"tpp"
+            | b"txx" | b"inc" | b"cu" | b"cuh" => {
                 if &buf[..ext.len()] == b"h" {
                     Some(Self::C)
                 } else {
@@ -453,9 +454,16 @@ pub fn is_test_path(rel_slash: &str) -> bool {
         b".test.tsx",
         b".test.js",
         b".test.jsx",
+        b".test.mjs",
+        b".test.mts",
+        b".test.cjs",
         b".spec.ts",
         b".spec.tsx",
         b".spec.js",
+        b".spec.jsx",
+        b".spec.mjs",
+        b".spec.mts",
+        b".spec.cjs",
         b"test.java",
         b"tests.java",
         b".t.sol",

@@ -84,7 +84,14 @@ pub(in crate::scan) fn extract_c_cpp(ctx: &mut ExtractCtx<'_>) {
                 meta.clear();
                 i += 1;
             }
-            TKind::Ident => {
+            TKind::Ident | TKind::Other
+                if t.kind == TKind::Ident
+                    || (t.slice(ctx.src) == b"~"
+                        && i + 2 < n
+                        && toks[i + 1].kind == TKind::Ident
+                        && toks[i + 2].kind == TKind::LParen
+                        && scopes.last().is_some_and(|sc| sc.is_type_body)) =>
+            {
                 let s = t.slice(ctx.src);
                 let decl_line = ctx.line(t.off);
                 let attr_line = meta.attr_or(decl_line);
@@ -160,6 +167,49 @@ pub(in crate::scan) fn extract_c_cpp(ctx: &mut ExtractCtx<'_>) {
                     continue;
                 }
 
+                if s == b"using" {
+                    let semi = skip_to_semi(ctx.lex, i + 1, n);
+                    if i + 2 < semi
+                        && toks[i + 1].kind == TKind::Ident
+                        && toks[i + 1].slice(ctx.src) != b"namespace"
+                    {
+                        let mut eq_p = i + 2;
+                        while eq_p < semi
+                            && toks[eq_p].kind == TKind::LBrack
+                            && let Some(cb) = ctx.lex.close_of(eq_p)
+                        {
+                            eq_p = cb + 1;
+                        }
+                        if eq_p < semi && toks[eq_p].kind == TKind::Eq {
+                            let tname = toks[i + 1].slice(ctx.src);
+                            let sig_last = semi.saturating_sub(1).max(i + 1);
+                            let sig_end = toks[sig_last].off + toks[sig_last].len as u32;
+                            let end_ln = if semi < n {
+                                ctx.line(toks[semi].off).max(decl_line)
+                            } else {
+                                decl_line
+                            };
+                            ctx.emit_sym(
+                                tname,
+                                cur_scope,
+                                t.off,
+                                sig_end,
+                                meta.doc,
+                                Span32::default(),
+                                SymKind::TypeAlias,
+                                SYM_FLAG_EXPORTED,
+                                attr_line,
+                                decl_line,
+                                end_ln,
+                                false,
+                            );
+                        }
+                    }
+                    meta.clear();
+                    i = (semi + 1).min(n);
+                    continue;
+                }
+
                 if matches!(s, b"class" | b"struct" | b"union" | b"enum") {
                     let mut p = i + 1;
                     if s == b"enum"
@@ -179,27 +229,63 @@ pub(in crate::scan) fn extract_c_cpp(ctx: &mut ExtractCtx<'_>) {
                         };
                         let mut q = p + 1;
                         let q_lim = (p + 129).min(n);
-                        let mut base_name: &[u8] = b"";
+                        let mut bases: [&[u8]; 16] = [b""; 16];
+                        let mut base_cnt = 0usize;
                         while q < q_lim
                             && !matches!(
                                 toks[q].kind,
                                 TKind::LBrace | TKind::Semi | TKind::LParen | TKind::Eq
                             )
                         {
+                            if toks[q].kind == TKind::LAngle {
+                                q = skip_angles(toks, q, q_lim);
+                                continue;
+                            }
                             if toks[q].kind == TKind::Colon && q + 1 < n && kind != SymKind::Enum {
-                                let mut bk = q + 1;
-                                while bk < n
-                                    && toks[bk].kind == TKind::Ident
-                                    && matches!(
-                                        toks[bk].slice(ctx.src),
-                                        b"public" | b"protected" | b"private" | b"virtual"
+                                q += 1;
+                                while q < q_lim
+                                    && !matches!(
+                                        toks[q].kind,
+                                        TKind::LBrace | TKind::Semi | TKind::Eq
                                     )
                                 {
-                                    bk += 1;
+                                    let mut cur_base: &[u8] = b"";
+                                    while q < q_lim
+                                        && !matches!(
+                                            toks[q].kind,
+                                            TKind::Comma | TKind::LBrace | TKind::Semi | TKind::Eq
+                                        )
+                                    {
+                                        if toks[q].kind == TKind::LAngle {
+                                            q = skip_angles(toks, q, q_lim);
+                                            continue;
+                                        }
+                                        if toks[q].kind == TKind::LParen
+                                            && let Some(cp) = ctx.lex.close_of(q)
+                                        {
+                                            q = cp + 1;
+                                            continue;
+                                        }
+                                        if toks[q].kind == TKind::Ident {
+                                            let w = toks[q].slice(ctx.src);
+                                            if !matches!(
+                                                w,
+                                                b"public" | b"protected" | b"private" | b"virtual"
+                                            ) {
+                                                cur_base = w;
+                                            }
+                                        }
+                                        q += 1;
+                                    }
+                                    if !cur_base.is_empty() && base_cnt < bases.len() {
+                                        bases[base_cnt] = cur_base;
+                                        base_cnt += 1;
+                                    }
+                                    if q < q_lim && toks[q].kind == TKind::Comma {
+                                        q += 1;
+                                    }
                                 }
-                                if bk < n && toks[bk].kind == TKind::Ident {
-                                    base_name = toks[bk].slice(ctx.src);
-                                }
+                                break;
                             }
                             q += 1;
                         }
@@ -207,7 +293,7 @@ pub(in crate::scan) fn extract_c_cpp(ctx: &mut ExtractCtx<'_>) {
                             let cb = ctx.lex.close_of(q).unwrap_or(q);
                             let end_ln = ctx.line(toks[cb].off);
                             let sig_end = toks[q - 1].off + toks[q - 1].len as u32;
-                            if !base_name.is_empty() {
+                            for &base_name in &bases[..base_cnt] {
                                 ctx.emit_ref(
                                     base_name,
                                     cname,
@@ -250,10 +336,7 @@ pub(in crate::scan) fn extract_c_cpp(ctx: &mut ExtractCtx<'_>) {
                     }
                 }
 
-                if !matches!(
-                    s,
-                    b"return" | b"else" | b"public" | b"private" | b"protected" | b"using"
-                ) {
+                if !matches!(s, b"return" | b"else" | b"public" | b"private" | b"protected") {
                     let mut p = i;
                     let mut steps = 0usize;
                     let mut is_static_file = false;
@@ -318,36 +401,53 @@ pub(in crate::scan) fn extract_c_cpp(ctx: &mut ExtractCtx<'_>) {
                         && let Some(cp) = ctx.lex.close_of(op)
                     {
                         let name_tok = operator_idx.unwrap_or(op - 1);
-                        let fname = toks[name_tok].slice(ctx.src);
-                        if (operator_idx.is_some() || !is_non_call_keyword(ctx.lang, fname))
+                        let is_dtor = operator_idx.is_none()
+                            && op >= i + 2
+                            && toks[op - 2].kind == TKind::Other
+                            && toks[op - 2].slice(ctx.src) == b"~";
+                        let base_fname = toks[name_tok].slice(ctx.src);
+                        let mut dtor_buf = [0u8; 260];
+                        let fname: &[u8] = if is_dtor {
+                            dtor_buf[0] = b'~';
+                            let clen = base_fname.len().min(dtor_buf.len() - 1);
+                            dtor_buf[1..1 + clen].copy_from_slice(&base_fname[..clen]);
+                            &dtor_buf[..1 + clen]
+                        } else {
+                            base_fname
+                        };
+                        if (operator_idx.is_some()
+                            || is_dtor
+                            || !is_non_call_keyword(ctx.lang, base_fname))
                             && (op >= i + 2
                                 || scopes.last().is_some_and(|sc| {
-                                    sc.is_type_body && ctx.out.bytes_at(sc.name) == fname
+                                    sc.is_type_body && ctx.out.bytes_at(sc.name) == base_fname
                                 }))
                         {
-                            let fscope =
-                                if name_tok >= 2 && toks[name_tok - 1].kind == TKind::Colon2 {
-                                    let mut qp = name_tok - 1;
-                                    if qp >= 1 && toks[qp - 1].kind == TKind::RAngle {
-                                        let mut ad = 1u32;
+                            let qual_anchor = if is_dtor { op - 2 } else { name_tok };
+                            let fscope = if qual_anchor >= 2
+                                && toks[qual_anchor - 1].kind == TKind::Colon2
+                            {
+                                let mut qp = qual_anchor - 1;
+                                if qp >= 1 && toks[qp - 1].kind == TKind::RAngle {
+                                    let mut ad = 1u32;
+                                    qp -= 1;
+                                    while qp > i && ad > 0 {
                                         qp -= 1;
-                                        while qp > i && ad > 0 {
-                                            qp -= 1;
-                                            match toks[qp].kind {
-                                                TKind::RAngle => ad += 1,
-                                                TKind::LAngle => ad -= 1,
-                                                _ => {}
-                                            }
+                                        match toks[qp].kind {
+                                            TKind::RAngle => ad += 1,
+                                            TKind::LAngle => ad -= 1,
+                                            _ => {}
                                         }
                                     }
-                                    if qp >= 1 && toks[qp - 1].kind == TKind::Ident {
-                                        ctx.out.push_bytes(toks[qp - 1].slice(ctx.src))
-                                    } else {
-                                        cur_scope
-                                    }
+                                }
+                                if qp >= 1 && toks[qp - 1].kind == TKind::Ident {
+                                    ctx.out.push_bytes(toks[qp - 1].slice(ctx.src))
                                 } else {
                                     cur_scope
-                                };
+                                }
+                            } else {
+                                cur_scope
+                            };
                             let mut after = cp + 1;
                             let qual_deadline = (cp + 1 + 256).min(n);
                             while after < qual_deadline {
@@ -429,7 +529,7 @@ pub(in crate::scan) fn extract_c_cpp(ctx: &mut ExtractCtx<'_>) {
                             if after < n && matches!(toks[after].kind, TKind::LBrace | TKind::Semi)
                             {
                                 let sig_end = toks[after - 1].off + toks[after - 1].len as u32;
-                                let fn_decl_ln = ctx.line(toks[op - 1].off);
+                                let fn_decl_ln = ctx.line(toks[qual_anchor].off);
                                 let fn_attr_ln = meta.attr_or(fn_decl_ln);
                                 i = ctx.emit_callable(
                                     fname,

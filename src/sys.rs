@@ -255,6 +255,7 @@ mod win_ffi {
         let dev = info.dw_volume_serial_number as u64;
         let is_dir = (info.dw_file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
         let is_reparse = (info.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        let is_sym = if is_reparse { file.metadata()?.file_type().is_symlink() } else { false };
         Ok(FileMeta {
             mtime_sec,
             mtime_nsec,
@@ -263,9 +264,9 @@ mod win_ffi {
             size,
             dev,
             ino,
-            is_dir,
-            is_reg: !is_dir,
-            is_symlink: is_reparse,
+            is_dir: is_dir && !is_sym,
+            is_reg: !is_dir && !is_sym,
+            is_symlink: is_sym,
         })
     }
 
@@ -385,9 +386,8 @@ mod win_ffi {
 }
 
 #[cfg(windows)]
-fn is_windows_reserved_device_path(p: &Path) -> bool {
-    let Some(name) = p.file_name().and_then(|s| s.to_str()) else { return false };
-    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ').as_bytes();
+fn is_windows_reserved_device_segment(seg: &str) -> bool {
+    let stem = seg.split(['.', ':']).next().unwrap_or(seg).trim_end_matches(' ').as_bytes();
     match stem.len() {
         3 => ["CON", "PRN", "AUX", "NUL"].iter().any(|r| stem.eq_ignore_ascii_case(r.as_bytes())),
         4 if matches!(stem[3], b'1'..=b'9') => {
@@ -397,6 +397,17 @@ fn is_windows_reserved_device_path(p: &Path) -> bool {
         7 => stem.eq_ignore_ascii_case(b"CONOUT$"),
         _ => false,
     }
+}
+
+#[cfg(windows)]
+fn is_windows_reserved_device_path(p: &Path) -> bool {
+    p.components().any(|comp| match comp {
+        std::path::Component::Normal(os) => match os.to_str() {
+            Some(s) => s.split(['/', '\\']).any(is_windows_reserved_device_segment),
+            None => os.to_string_lossy().split(['/', '\\']).any(is_windows_reserved_device_segment),
+        },
+        _ => false,
+    })
 }
 
 pub fn open_nosym_ro(p: &Path) -> io::Result<File> {
@@ -426,7 +437,7 @@ pub fn open_nosym_ro(p: &Path) -> io::Result<File> {
     }
     let f = opts.open(p)?;
     #[cfg(windows)]
-    if win_ffi::handle_file_meta(&f)?.is_symlink {
+    if f.metadata()?.file_type().is_symlink() {
         return Err(io::Error::new(ErrorKind::PermissionDenied, "symlink/junction blocked"));
     }
     Ok(f)
@@ -892,7 +903,7 @@ pub(crate) fn open_rel_nosym_unix(
             Some(libc::ENOSYS | libc::EPERM) => {
                 OPENAT2_UNSUPPORTED.store(true, Ordering::Relaxed);
             }
-            Some(libc::EINVAL | libc::EOPNOTSUPP) => {}
+            Some(libc::EINVAL | libc::EOPNOTSUPP | libc::EAGAIN) => {}
             _ => return Err(err),
         }
     }
@@ -1229,6 +1240,15 @@ impl ParentDirFdCache {
 
     #[cfg(unix)]
     #[inline]
+    fn clear_cached_fd(&mut self) {
+        self.cur_fd = None;
+        self.cur_dir.clear();
+        self.cur_dir_id = u32::MAX;
+        self.cur_root_fd = -1;
+    }
+
+    #[cfg(unix)]
+    #[inline]
     fn dir_fd_for(&mut self, root_fd: libc::c_int, parent: &[u8]) -> io::Result<libc::c_int> {
         use std::os::unix::io::AsRawFd;
         if parent.is_empty() {
@@ -1242,10 +1262,7 @@ impl ParentDirFdCache {
             return Ok(f.as_raw_fd());
         }
         // Drop previous FD BEFORE opening the next directory so per-worker FD usage stays <= 1!
-        self.cur_fd = None;
-        self.cur_dir.clear();
-        self.cur_dir_id = u32::MAX;
-        self.cur_root_fd = -1;
+        self.clear_cached_fd();
         let opened = open_rel_nosym_unix(root_fd, parent, true)?;
         let raw = opened.as_raw_fd();
         self.cur_dir.extend_from_slice(parent);
@@ -1292,10 +1309,7 @@ impl ParentDirFdCache {
             {
                 return fstatat_raw_fd(f.as_raw_fd(), leaf_cptr);
             }
-            self.cur_fd = None;
-            self.cur_dir.clear();
-            self.cur_dir_id = u32::MAX;
-            self.cur_root_fd = -1;
+            self.clear_cached_fd();
             let opened = open_rel_nosym_unix(root_fd, dir_rel, true)?;
             let raw = opened.as_raw_fd();
             self.cur_dir_id = dir_id;
@@ -1411,13 +1425,16 @@ impl ParentDirFdCache {
                         if !matches!(err.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) {
                             return Err(err);
                         }
+                        self.clear_cached_fd();
                     }
                     Err(err)
                         if !matches!(err.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) =>
                     {
                         return Err(err);
                     }
-                    Err(_) => {}
+                    Err(_) => {
+                        self.clear_cached_fd();
+                    }
                 }
             }
         }
@@ -1600,6 +1617,15 @@ fn fcntl_lock_unix(fd: libc::c_int, blocking: bool) -> io::Result<()> {
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn windows_handle_matches_path(file: &File, path: &Path) -> bool {
+    match (win_ffi::handle_file_meta(file), win_ffi::query_dir_identity(path)) {
+        (Ok(hm), Some((pdev, pino))) => hm.ino != 0 && hm.dev == pdev && hm.ino == pino,
+        (Ok(hm), None) => hm.ino == 0 && stat_nofollow(path).is_ok_and(|m| m.is_reg),
+        _ => false,
+    }
+}
+
 pub fn acquire_exclusive_lock(lock_path: &Path) -> io::Result<File> {
     if let Some(parent) = lock_path.parent() {
         create_private_dir_all(parent)?;
@@ -1610,14 +1636,8 @@ pub fn acquire_exclusive_lock(lock_path: &Path) -> io::Result<File> {
         let f = open_private_rw(lock_path, false)?;
         lock_exclusive_blocking(&f)?;
         #[cfg(windows)]
-        {
-            match (win_ffi::handle_file_meta(&f), win_ffi::query_dir_identity(lock_path)) {
-                (Ok(hm), Some((pdev, pino))) if hm.ino != 0 && hm.dev == pdev && hm.ino == pino => {
-                    return Ok(f);
-                }
-                (Ok(hm), None) if hm.ino == 0 && lock_path.exists() => return Ok(f),
-                _ => {}
-            }
+        if windows_handle_matches_path(&f, lock_path) {
+            return Ok(f);
         }
         #[cfg(not(windows))]
         if let (Ok(fd_m), Ok(path_m)) = (f.metadata(), stat_nofollow(lock_path))
@@ -1643,8 +1663,24 @@ pub fn is_executable_file(p: &Path) -> bool {
 
 pub fn open_private_rw(path: &Path, truncate: bool) -> io::Result<File> {
     #[cfg(windows)]
-    if is_windows_reserved_device_path(path) {
-        return Err(io::Error::new(ErrorKind::PermissionDenied, "reserved Windows device name"));
+    {
+        if is_windows_reserved_device_path(path) {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "reserved Windows device name",
+            ));
+        }
+        match fs::symlink_metadata(path) {
+            Ok(pm) if pm.file_type().is_symlink() || pm.is_dir() => {
+                return Err(io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "non-regular or symlink cache file",
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
     }
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create(true);
@@ -1653,19 +1689,17 @@ pub fn open_private_rw(path: &Path, truncate: bool) -> io::Result<File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        // `FILE_FLAG_OPEN_REPARSE_POINT` prevents cache files (`stats.json`, `.lock`) from ever
-        // following NTFS junctions or symlinks to overwrite external user files!
-        opts.share_mode(7).custom_flags(0x0020_0000);
+        // Pre-checked `!is_symlink()` above so OneDrive / NTFS Dedup filter reparse points in
+        // `%LOCALAPPDATA%` hydrate cleanly instead of opening raw unhydrated reparse stubs!
+        opts.share_mode(7);
     }
     let f = opts.open(path)?;
     #[cfg(unix)]
     {
-        use std::os::unix::io::AsRawFd;
-        let m = fstat_raw_fd(f.as_raw_fd())?;
-        if !m.is_reg {
+        let std_m = f.metadata()?;
+        if !std_m.file_type().is_file() {
             return Err(io::Error::new(ErrorKind::PermissionDenied, "non-regular cache file"));
         }
-        let std_m = f.metadata()?;
         if std_m.uid() != euid() {
             return Err(io::Error::new(ErrorKind::PermissionDenied, "untrusted cache file"));
         }
@@ -1675,8 +1709,8 @@ pub fn open_private_rw(path: &Path, truncate: bool) -> io::Result<File> {
     }
     #[cfg(windows)]
     {
-        let hm = win_ffi::handle_file_meta(&f)?;
-        if hm.is_symlink || !hm.is_reg {
+        let m = f.metadata()?;
+        if !m.is_file() || m.file_type().is_symlink() {
             return Err(io::Error::new(
                 ErrorKind::PermissionDenied,
                 "non-regular or symlink cache file",
@@ -1724,13 +1758,13 @@ pub fn open_private_temp(target: &Path, tag: &str) -> io::Result<(File, PathBuf)
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
-            opts.share_mode(7).custom_flags(0x0020_0000);
+            opts.share_mode(7);
         }
         match opts.open(&tmp) {
             Ok(f) => {
                 #[cfg(windows)]
-                if let Ok(hm) = win_ffi::handle_file_meta(&f)
-                    && (hm.is_symlink || !hm.is_reg)
+                if let Ok(m) = f.metadata()
+                    && (!m.is_file() || m.file_type().is_symlink())
                 {
                     drop(f);
                     let _ = fs::remove_file(&tmp);
@@ -1746,6 +1780,20 @@ pub fn open_private_temp(target: &Path, tag: &str) -> io::Result<(File, PathBuf)
         }
     }
     Err(io::Error::new(ErrorKind::AlreadyExists, "exhausted temp slots"))
+}
+
+pub fn retire_remove_file(path: &Path) {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let retired = path.with_extension(format!("retire.{}.{seq}", std::process::id()));
+    match fs::rename(path, &retired) {
+        Ok(()) => {
+            let _ = fs::remove_file(&retired);
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(_) => {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 pub fn atomic_replace_file(staged: &Path, target: &Path) -> io::Result<()> {
@@ -1845,7 +1893,7 @@ pub fn create_private_dir_all(dir: &Path) -> io::Result<()> {
         }
         let is_zmap_owned_name = dir.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
             n == "zmap" || n.starts_with("zmap-") || n == "cache" || n == "scratch"
-        });
+        }) || dir.components().any(|c| c.as_os_str() == "zmap");
         if (m.permissions().mode() & 0o077) != 0
             && (!existed || is_zmap_owned_name)
             && !is_umbrella_dir(dir)
@@ -1855,7 +1903,17 @@ pub fn create_private_dir_all(dir: &Path) -> io::Result<()> {
         Ok(())
     }
     #[cfg(not(unix))]
-    fs::create_dir_all(dir)
+    {
+        fs::create_dir_all(dir)?;
+        let m = fs::symlink_metadata(dir)?;
+        if m.file_type().is_symlink() || !m.is_dir() {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "cache directory cannot be a symlink or non-directory",
+            ));
+        }
+        Ok(())
+    }
 }
 
 pub fn env_path(key: &str) -> Option<PathBuf> {
@@ -1887,9 +1945,18 @@ fn canonical_home_dir() -> Option<PathBuf> {
 }
 
 pub fn is_ramdisk_prefix(p: &Path) -> bool {
-    ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", "/dev/shm", "/run/shm"]
-        .iter()
-        .any(|x| p.starts_with(x))
+    [
+        "/tmp",
+        "/private/tmp",
+        "/var/tmp",
+        "/private/var/tmp",
+        "/System/Volumes/Data/private/tmp",
+        "/System/Volumes/Data/private/var/tmp",
+        "/dev/shm",
+        "/run/shm",
+    ]
+    .iter()
+    .any(|x| p.starts_with(x))
 }
 
 pub(crate) fn is_safe_cache_path(p: &Path) -> bool {
@@ -1934,6 +2001,12 @@ fn validate_custom_cache_dir(custom: PathBuf) -> Option<PathBuf> {
     #[cfg(unix)]
     if let Ok(dm) = fs::symlink_metadata(&custom)
         && (dm.file_type().is_symlink() || !dm.file_type().is_dir() || dm.uid() != euid())
+    {
+        return None;
+    }
+    #[cfg(not(unix))]
+    if let Ok(dm) = fs::symlink_metadata(&custom)
+        && (dm.file_type().is_symlink() || !dm.file_type().is_dir())
     {
         return None;
     }
@@ -2009,6 +2082,7 @@ pub fn is_umbrella_dir(canon: &Path) -> bool {
     if matches!(
         trimmed,
         "" | "/home"
+            | "/usr/home"
             | "/Users"
             | "/System"
             | "/Volumes"
@@ -2026,16 +2100,58 @@ pub fn is_umbrella_dir(canon: &Path) -> bool {
             | "/private/tmp"
             | "/private/var"
             | "/root"
-            | "C:"
-            | "c:"
-            | "C:/Users"
-            | "c:/Users"
-            | r"C:\Users"
-            | r"c:\Users"
+            | "/sdcard"
+            | "/storage"
+            | "/storage/emulated"
+            | "/storage/emulated/0"
+            | "/storage/self"
+            | "/storage/self/primary"
+            | "/data"
     ) {
         return true;
     }
-    for prefix in ["/home/", "/Users/"] {
+    if let Some(rest) = trimmed.strip_prefix("/storage/emulated/")
+        && !rest.is_empty()
+        && !rest.contains('/')
+        && rest.bytes().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    let tb = trimmed.as_bytes();
+    if tb.first().is_some_and(u8::is_ascii_alphabetic) && tb.get(1) == Some(&b':') {
+        if tb.len() == 2 {
+            return true;
+        }
+        if matches!(tb.get(2), Some(b'/' | b'\\')) {
+            let rest = &trimmed[3..];
+            let mut parts = rest.split(['/', '\\']);
+            let first = parts.next().unwrap_or("");
+            let second = parts.next();
+            let third = parts.next();
+            let fourth = parts.next();
+            if second.is_none()
+                && ["Users", "Windows", "Program Files", "Program Files (x86)", "ProgramData"]
+                    .iter()
+                    .any(|d| first.eq_ignore_ascii_case(d))
+            {
+                return true;
+            }
+            if first.eq_ignore_ascii_case("Users")
+                && let Some(user) = second
+                && !user.is_empty()
+                && (third.is_none()
+                    || (fourth.is_none()
+                        && third.is_some_and(|sub| {
+                            ["Desktop", "AppData", ".cache", "Library"]
+                                .iter()
+                                .any(|k| sub.eq_ignore_ascii_case(k))
+                        })))
+            {
+                return true;
+            }
+        }
+    }
+    for prefix in ["/home/", "/Users/", "/usr/home/"] {
         if let Some(rest) = trimmed.strip_prefix(prefix) {
             let mut parts = rest.split('/');
             let first = parts.next().unwrap_or("");
@@ -2167,7 +2283,7 @@ pub fn worker_threads() -> usize {
         Some(cg) => avail.min(cg),
         None => avail,
     };
-    avail.clamp(1, 16)
+    (avail / 2).max(avail.min(4)).clamp(1, 8)
 }
 
 #[inline]

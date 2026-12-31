@@ -111,7 +111,9 @@ jobs:
           fi
           "$BIN" --version
           "$BIN" --doctor
-          SMOKE_CACHE="$(mktemp -d "${RUNNER_TEMP}/zmap-musl-cache-XXXXXX")"
+          SMOKE_CACHE="$(pwd)/target/zmap-musl-smoke-cache"
+          rm -rf "$SMOKE_CACHE"
+          mkdir -p "$SMOKE_CACHE"
           ZMAP_CACHE_DIR="$SMOKE_CACHE" "$BIN" outline --budget 500 . >/dev/null
           ZMAP_CACHE_DIR="$SMOKE_CACHE" "$BIN" --verify
           rm -rf "$SMOKE_CACHE"
@@ -119,7 +121,20 @@ jobs:
         run: |
           STAGE="$(mktemp -d "${RUNNER_TEMP}/zmap-stage-XXXXXX")"
           BIN_OUT="$(mktemp -d "${RUNNER_TEMP}/zmap-bin-XXXXXX")"
+          FAKE_HOME="$(mktemp -d "${RUNNER_TEMP}/zmap-home-XXXXXX")"
+          mkdir -p "$FAKE_HOME/.claude" "$FAKE_HOME/.cursor"
           cp target/x86_64-unknown-linux-musl/release/zmap "$STAGE/zmap"
-          sh ./scripts/install.sh --dry-run --no-auto-update --bin-dir "$BIN_OUT"
-          "$STAGE/zmap" --help >/dev/null
-          rm -rf "$STAGE" "$BIN_OUT"
+          cp ./scripts/install.sh "$STAGE/install.sh"
+          chmod 0755 "$STAGE/zmap" "$STAGE/install.sh"
+          DASH_SH="$(command -v dash || echo /bin/sh)"
+          HOME="$FAKE_HOME" TMPDIR="$RUNNER_TEMP" "$DASH_SH" ./scripts/install.sh --dry-run --no-auto-update --bin-dir "$BIN_OUT"
+          HOME="$FAKE_HOME" TMPDIR="$RUNNER_TEMP" "$DASH_SH" "$STAGE/install.sh" --no-auto-update --bin-dir "$BIN_OUT"
+          test -x "$BIN_OUT/zmap"
+          test -L "$BIN_OUT/ctags"
+          test -f "$FAKE_HOME/.claude/skills/zenmap/SKILL.md"
+          HOME="$FAKE_HOME" ZMAP_CACHE_DIR="$FAKE_HOME/.cache/zmap/v1" "$BIN_OUT/zmap" --version >/dev/null
+          HOME="$FAKE_HOME" TMPDIR="$RUNNER_TEMP" "$DASH_SH" "$STAGE/install.sh" --uninstall --bin-dir "$BIN_OUT"
+          test ! -e "$BIN_OUT/zmap"
+          test ! -L "$BIN_OUT/ctags"
+          test ! -e "$FAKE_HOME/.claude/skills/zenmap/SKILL.md"
+          rm -rf "$STAGE" "$BIN_OUT" "$FAKE_HOME"

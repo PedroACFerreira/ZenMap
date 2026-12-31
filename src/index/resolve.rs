@@ -170,7 +170,7 @@ fn strip_known_ext(path: &str) -> &str {
 #[inline]
 fn is_lang_dir_index_file(lang: Lang, base_stem: &str) -> bool {
     match lang {
-        Lang::Rust => base_stem == "mod",
+        Lang::Rust => matches!(base_stem, "mod" | "lib" | "main"),
         Lang::Python => base_stem == "__init__",
         Lang::TypeScript | Lang::Tsx | Lang::JavaScript => base_stem == "index",
         _ => false,
@@ -505,7 +505,10 @@ impl ModuleResolver {
         if !root_dir.is_empty() {
             return self.stem_or_index.get(fnv1a_64(root_dir.as_bytes()));
         }
-        None
+        self.exact
+            .get(fnv1a_64(b"lib.rs"))
+            .or_else(|| self.exact.get(fnv1a_64(b"main.rs")))
+            .or_else(|| self.exact.get(fnv1a_64(b"mod.rs")))
     }
 }
 

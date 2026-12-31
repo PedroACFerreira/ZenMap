@@ -70,6 +70,59 @@ fn is_py_builtin_call(name: &[u8]) -> bool {
             | b"id"
             | b"any"
             | b"all"
+            | b"if"
+            | b"elif"
+            | b"while"
+            | b"for"
+            | b"with"
+            | b"except"
+            | b"assert"
+            | b"return"
+            | b"yield"
+            | b"raise"
+            | b"del"
+            | b"match"
+            | b"case"
+            | b"await"
+            | b"not"
+            | b"and"
+            | b"or"
+            | b"in"
+            | b"is"
+            | b"lambda"
+    )
+}
+
+fn is_py_stmt_keyword(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"if"
+            | b"elif"
+            | b"else"
+            | b"for"
+            | b"while"
+            | b"try"
+            | b"except"
+            | b"finally"
+            | b"with"
+            | b"return"
+            | b"yield"
+            | b"raise"
+            | b"assert"
+            | b"del"
+            | b"pass"
+            | b"break"
+            | b"continue"
+            | b"global"
+            | b"nonlocal"
+            | b"match"
+            | b"case"
+            | b"lambda"
+            | b"def"
+            | b"async"
+            | b"class"
+            | b"import"
+            | b"from"
     )
 }
 
@@ -153,7 +206,15 @@ fn scan_py_body_calls(
                 i += 2;
                 continue;
             }
-            if i + 1 < end && toks[i + 1].kind == TKind::LParen && !is_py_builtin_call(ident) {
+            let is_direct_call = i + 1 < end && toks[i + 1].kind == TKind::LParen;
+            let is_generic_call = !is_direct_call
+                && i + 1 < end
+                && toks[i + 1].kind == TKind::LBrack
+                && ctx.src.get(toks[i + 1].off as usize) == Some(&b'[')
+                && ctx.lex.close_of(i + 1).is_some_and(|rb| {
+                    rb < end && rb + 1 < end && toks[rb + 1].kind == TKind::LParen
+                });
+            if (is_direct_call || is_generic_call) && !is_py_builtin_call(ident) {
                 let has_dot =
                     i >= 2 && toks[i - 1].kind == TKind::Dot && toks[i - 2].kind != TKind::Dot;
                 let (qual, is_attr) = if has_dot && toks[i - 2].kind == TKind::Ident {
@@ -216,6 +277,34 @@ fn inspect_py_suite(
     }
 }
 
+/// Advances across a single logical Python statement (jumping balanced `()`/`[]`/`{}`),
+/// returning `(end_tok_idx, end_line)`.
+fn skip_py_logical_stmt(ctx: &mut ExtractCtx<'_>, start: usize, decl_ln: u32) -> (usize, u32) {
+    let toks = &ctx.lex.toks;
+    let n = toks.len();
+    let mut k = start;
+    while k < n && !matches!(toks[k].kind, TKind::Newline | TKind::LBrace | TKind::RBrace) {
+        if matches!(toks[k].kind, TKind::LParen | TKind::LBrack)
+            && let Some(cb) = ctx.lex.close_of(k)
+        {
+            k = cb + 1;
+            continue;
+        }
+        k += 1;
+    }
+    let end_ln = if k < n && toks[k].kind == TKind::Newline {
+        ctx.line(toks[k].off).max(decl_ln)
+    } else if k >= n {
+        ctx.out.total_lines.max(decl_ln)
+    } else if k > start {
+        let prev = toks[k - 1];
+        ctx.line(prev.off + prev.len.saturating_sub(1) as u32).max(decl_ln)
+    } else {
+        decl_ln
+    };
+    (k, end_ln)
+}
+
 pub(in crate::scan) fn extract_python(
     src: &[u8],
     rel_slash: &str,
@@ -232,12 +321,14 @@ pub(in crate::scan) fn extract_python(
         sig_buf: &mut scratch.sig_buf,
         doc_buf: &mut scratch.doc_buf,
         line_hint: 0,
+        self_type: Span32::default(),
     };
     let toks = &ctx.lex.toks;
     let n = toks.len();
     let mut scopes = ScopeStack::new();
     let mut meta = PendingMeta::default();
     let mut locals = LocalSet::new();
+    let mut top_locals = LocalSet::new();
     let mut i = 0usize;
 
     while i < n {
@@ -271,8 +362,10 @@ pub(in crate::scan) fn extract_python(
                         for kt in &toks[p + 1..cp] {
                             if kt.kind == TKind::Str {
                                 let path_b = strip_py_quotes(kt.slice(ctx.src));
-                                if path_b.starts_with(b"/") {
-                                    meta.route = push_http_route(last_ident, path_b, ctx.out);
+                                if path_b.is_empty() || path_b.starts_with(b"/") {
+                                    let norm =
+                                        if path_b.is_empty() { b"/" as &[u8] } else { path_b };
+                                    meta.route = push_http_route(last_ident, norm, ctx.out);
                                 }
                                 break;
                             }
@@ -484,33 +577,268 @@ pub(in crate::scan) fn extract_python(
 
                 let at_stmt_start = i == 0
                     || matches!(toks[i - 1].kind, TKind::Newline | TKind::LBrace | TKind::RBrace);
-                if scopes.is_empty()
-                    && at_stmt_start
-                    && i + 1 < n
-                    && matches!(toks[i + 1].kind, TKind::Eq | TKind::Colon)
-                    && kw.len() >= 2
-                    && kw.iter().any(|&b| b.is_ascii_uppercase())
-                    && kw.iter().all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-                {
-                    ctx.emit_sym(
+
+                // Python 3.12 PEP 695 `type Alias[T] = ...` at module or class level.
+                if at_stmt_start && kw == b"type" && i + 1 < n && toks[i + 1].kind == TKind::Ident {
+                    let tname = toks[i + 1].slice(ctx.src);
+                    let mut eq_p = i + 2;
+                    if eq_p < n
+                        && toks[eq_p].kind == TKind::LBrack
+                        && ctx.src.get(toks[eq_p].off as usize) == Some(&b'[')
+                        && let Some(rb) = ctx.lex.close_of(eq_p)
+                    {
+                        eq_p = rb + 1;
+                    }
+                    if eq_p < n && toks[eq_p].kind == TKind::Eq && toks[eq_p].len == 1 {
+                        let (stmt_end, end_ln) = skip_py_logical_stmt(&mut ctx, eq_p + 1, decl_ln);
+                        let sig_last = eq_p - 1;
+                        let sig_end = toks[sig_last].off + toks[sig_last].len as u32;
+                        let is_priv = tname.starts_with(b"_")
+                            && !(tname.starts_with(b"__") && tname.ends_with(b"__"));
+                        ctx.emit_sym(
+                            tname,
+                            cur_class,
+                            t.off,
+                            sig_end,
+                            meta.doc,
+                            Span32::default(),
+                            SymKind::TypeAlias,
+                            if !is_priv { SYM_FLAG_EXPORTED } else { 0 },
+                            attr_ln,
+                            decl_ln,
+                            end_ln,
+                            false,
+                        );
+                        if scopes.is_empty() {
+                            scan_py_body_calls(
+                                &mut ctx,
+                                u32::MAX,
+                                eq_p,
+                                stmt_end,
+                                false,
+                                &mut top_locals,
+                            );
+                        }
+                        meta.clear();
+                        i = if stmt_end < n && toks[stmt_end].kind == TKind::Newline {
+                            stmt_end + 1
+                        } else {
+                            stmt_end.max(i + 1)
+                        };
+                        continue;
+                    }
+                }
+
+                if scopes.is_empty() && at_stmt_start {
+                    let is_colon = i + 1 < n && toks[i + 1].kind == TKind::Colon;
+                    let is_eq = i + 1 < n && toks[i + 1].kind == TKind::Eq && toks[i + 1].len == 1;
+                    if !is_py_stmt_keyword(kw) && (is_colon || is_eq) {
+                        let mut ann_end = i + 1;
+                        let mut is_type_alias_ann = false;
+                        if is_colon {
+                            ann_end = i + 2;
+                            while ann_end < n
+                                && !matches!(
+                                    toks[ann_end].kind,
+                                    TKind::Newline | TKind::LBrace | TKind::RBrace
+                                )
+                                && !(toks[ann_end].kind == TKind::Eq && toks[ann_end].len == 1)
+                            {
+                                if toks[ann_end].kind == TKind::Ident
+                                    && toks[ann_end].slice(ctx.src) == b"TypeAlias"
+                                {
+                                    is_type_alias_ann = true;
+                                }
+                                if matches!(toks[ann_end].kind, TKind::LParen | TKind::LBrack)
+                                    && let Some(cb) = ctx.lex.close_of(ann_end)
+                                {
+                                    ann_end = cb + 1;
+                                    continue;
+                                }
+                                ann_end += 1;
+                            }
+                        }
+                        if !is_colon || ann_end > i + 2 {
+                            let eq_opt = (ann_end < n
+                                && toks[ann_end].kind == TKind::Eq
+                                && toks[ann_end].len == 1)
+                                .then_some(ann_end);
+                            let is_type_ctor_rhs = if let Some(eq_i) = eq_opt {
+                                let mut rp = eq_i + 1;
+                                while rp + 2 < n
+                                    && toks[rp].kind == TKind::Ident
+                                    && toks[rp + 1].kind == TKind::Dot
+                                    && toks[rp + 2].kind == TKind::Ident
+                                {
+                                    rp += 2;
+                                }
+                                rp + 1 < n
+                                    && toks[rp].kind == TKind::Ident
+                                    && matches!(
+                                        toks[rp].slice(ctx.src),
+                                        b"TypeVar"
+                                            | b"NewType"
+                                            | b"namedtuple"
+                                            | b"NamedTuple"
+                                            | b"ParamSpec"
+                                            | b"TypeVarTuple"
+                                            | b"TypedDict"
+                                    )
+                                    && matches!(toks[rp + 1].kind, TKind::LParen | TKind::LBrack)
+                            } else {
+                                false
+                            };
+                            let is_all_caps = kw.len() >= 2
+                                && kw.iter().any(|&b| b.is_ascii_uppercase())
+                                && kw.iter().all(|&b| {
+                                    b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'
+                                });
+                            let emit_kind = if is_type_alias_ann || is_type_ctor_rhs {
+                                Some(SymKind::TypeAlias)
+                            } else if is_colon || is_all_caps || kw == b"__all__" {
+                                Some(SymKind::Constant)
+                            } else {
+                                None
+                            };
+                            let rhs_start = eq_opt.map_or(ann_end, |e| e + 1);
+                            let (stmt_end, end_ln) =
+                                skip_py_logical_stmt(&mut ctx, rhs_start, decl_ln);
+                            if let Some(sym_kind) = emit_kind {
+                                let sig_last =
+                                    eq_opt.map_or(ann_end.saturating_sub(1), |e| e - 1).max(i);
+                                let sig_end = toks[sig_last].off + toks[sig_last].len as u32;
+                                let is_priv = kw.starts_with(b"_")
+                                    && !(kw.starts_with(b"__") && kw.ends_with(b"__"));
+                                ctx.emit_sym(
+                                    kw,
+                                    Span32::default(),
+                                    t.off,
+                                    sig_end,
+                                    meta.doc,
+                                    Span32::default(),
+                                    sym_kind,
+                                    if !is_priv { SYM_FLAG_EXPORTED } else { 0 },
+                                    attr_ln,
+                                    decl_ln,
+                                    end_ln,
+                                    false,
+                                );
+                            } else {
+                                top_locals.push(fnv1a_64(kw));
+                            }
+                            if let Some(eq_i) = eq_opt {
+                                scan_py_body_calls(
+                                    &mut ctx,
+                                    u32::MAX,
+                                    eq_i,
+                                    stmt_end,
+                                    false,
+                                    &mut top_locals,
+                                );
+                            }
+                            meta.clear();
+                            i = if stmt_end < n && toks[stmt_end].kind == TKind::Newline {
+                                stmt_end + 1
+                            } else {
+                                stmt_end.max(i + 1)
+                            };
+                            continue;
+                        }
+                    }
+
+                    // Module top-level statements & control headers (`main()`, `app.include_router(...)`).
+                    let is_compound_hdr = matches!(
                         kw,
-                        Span32::default(),
-                        t.off,
-                        t.off + t.len as u32,
-                        Span32::default(),
-                        Span32::default(),
-                        SymKind::Constant,
-                        if !kw.starts_with(b"_") { SYM_FLAG_EXPORTED } else { 0 },
-                        decl_ln,
-                        decl_ln,
-                        decl_ln,
-                        false,
+                        b"if"
+                            | b"elif"
+                            | b"else"
+                            | b"for"
+                            | b"while"
+                            | b"with"
+                            | b"try"
+                            | b"except"
+                            | b"finally"
                     );
+                    let scan_end = if is_compound_hdr {
+                        let mut k = i + 1;
+                        while k < n
+                            && !matches!(
+                                toks[k].kind,
+                                TKind::Colon | TKind::Newline | TKind::LBrace | TKind::RBrace
+                            )
+                        {
+                            if matches!(toks[k].kind, TKind::LParen | TKind::LBrack)
+                                && let Some(cb) = ctx.lex.close_of(k)
+                            {
+                                k = cb + 1;
+                                continue;
+                            }
+                            k += 1;
+                        }
+                        k
+                    } else {
+                        skip_py_logical_stmt(&mut ctx, i, decl_ln).0
+                    };
+                    if i > 0 {
+                        scan_py_body_calls(
+                            &mut ctx,
+                            u32::MAX,
+                            i - 1,
+                            scan_end,
+                            false,
+                            &mut top_locals,
+                        );
+                    } else {
+                        // `scan_py_body_calls` starts at `open_b + 1`; handle `i == 0` directly:
+                        if n > 1 {
+                            let is_direct = toks[1].kind == TKind::LParen;
+                            let is_gen = !is_direct
+                                && toks[1].kind == TKind::LBrack
+                                && ctx.src.get(toks[1].off as usize) == Some(&b'[')
+                                && ctx.lex.close_of(1).is_some_and(|rb| {
+                                    rb + 1 < scan_end && toks[rb + 1].kind == TKind::LParen
+                                });
+                            if (is_direct || is_gen) && !is_py_builtin_call(kw) {
+                                ctx.emit_ref(kw, b"", u32::MAX, decl_ln, RefKind::Call, false);
+                            }
+                        }
+                        scan_py_body_calls(&mut ctx, u32::MAX, 0, scan_end, false, &mut top_locals);
+                    }
+                    meta.clear();
+                    i = if scan_end < n
+                        && matches!(toks[scan_end].kind, TKind::Newline | TKind::Colon)
+                    {
+                        scan_end + 1
+                    } else {
+                        scan_end.max(i + 1)
+                    };
+                    continue;
                 }
                 meta.clear();
                 i += 1;
             }
-            _ => i += 1,
+            _ => {
+                if scopes.is_empty()
+                    && matches!(t.kind, TKind::LParen | TKind::LBrack)
+                    && (i == 0
+                        || matches!(
+                            toks[i - 1].kind,
+                            TKind::Newline | TKind::LBrace | TKind::RBrace
+                        ))
+                {
+                    let decl_ln = ctx.line(t.off);
+                    let (stmt_end, _) = skip_py_logical_stmt(&mut ctx, i, decl_ln);
+                    scan_py_body_calls(&mut ctx, u32::MAX, i, stmt_end, false, &mut top_locals);
+                    meta.clear();
+                    i = if stmt_end < n && toks[stmt_end].kind == TKind::Newline {
+                        stmt_end + 1
+                    } else {
+                        stmt_end.max(i + 1)
+                    };
+                    continue;
+                }
+                i += 1;
+            }
         }
     }
 }
@@ -635,6 +963,68 @@ fn emit_sql_table_ref(
     }
 }
 
+/// Advances to the terminating `;` of a SQL `CREATE` statement, skipping inner `;` statements
+/// inside `BEGIN ... END` compound bodies (while handling `CASE ... END` and `END IF`/`END LOOP`).
+fn skip_sql_create_to_semi(
+    lex: &LexScratch,
+    src: &[u8],
+    start: usize,
+    limit: usize,
+    track_compound: bool,
+) -> usize {
+    if !track_compound {
+        return skip_to_semi(lex, start, limit);
+    }
+    let toks = &lex.toks;
+    let lim = limit.min(toks.len());
+    let mut k = start;
+    let mut begin_depth = 0u32;
+    let mut case_depth = 0u32;
+    while k < lim {
+        match toks[k].kind {
+            TKind::Semi if begin_depth == 0 => return k,
+            TKind::LParen | TKind::LBrace | TKind::LBrack => {
+                if let Some(cb) = lex.close_of(k)
+                    && cb < lim
+                {
+                    k = cb + 1;
+                    continue;
+                }
+            }
+            TKind::Ident => {
+                let w = toks[k].slice(src);
+                if w.eq_ignore_ascii_case(b"BEGIN") {
+                    begin_depth += 1;
+                } else if begin_depth > 0 && w.eq_ignore_ascii_case(b"CASE") {
+                    case_depth += 1;
+                } else if begin_depth > 0 && w.eq_ignore_ascii_case(b"END") {
+                    let next_w = (k + 1 < lim && toks[k + 1].kind == TKind::Ident)
+                        .then(|| toks[k + 1].slice(src));
+                    if let Some(nw) = next_w
+                        && eq_any_icase(nw, &[b"IF", b"LOOP", b"WHILE", b"FOR", b"REPEAT"])
+                    {
+                        k += 2;
+                        continue;
+                    } else if let Some(nw) = next_w
+                        && nw.eq_ignore_ascii_case(b"CASE")
+                    {
+                        case_depth = case_depth.saturating_sub(1);
+                        k += 2;
+                        continue;
+                    } else if case_depth > 0 {
+                        case_depth -= 1;
+                    } else {
+                        begin_depth -= 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    lim
+}
+
 pub(in crate::scan) fn extract_sql(
     src: &[u8],
     rel_slash: &str,
@@ -653,6 +1043,7 @@ pub(in crate::scan) fn extract_sql(
         sig_buf: &mut scratch.sig_buf,
         doc_buf: &mut scratch.doc_buf,
         line_hint: 0,
+        self_type: Span32::default(),
     };
     let toks = &ctx.lex.toks;
     let n = toks.len();
@@ -688,6 +1079,8 @@ pub(in crate::scan) fn extract_sql(
                         b"UNIQUE",
                         b"MATERIALIZED",
                         b"UNLOGGED",
+                        b"RECURSIVE",
+                        b"CONSTRAINT",
                     ],
                 )
             {
@@ -703,12 +1096,14 @@ pub(in crate::scan) fn extract_sql(
                     Some(SymKind::Function)
                 } else if obj.eq_ignore_ascii_case(b"INDEX") {
                     Some(SymKind::SqlIndex)
-                } else if obj.eq_ignore_ascii_case(b"TYPE") {
+                } else if eq_any_icase(obj, &[b"TYPE", b"DOMAIN"]) {
                     Some(SymKind::TypeAlias)
                 } else if obj.eq_ignore_ascii_case(b"SCHEMA") {
                     Some(SymKind::Module)
                 } else if obj.eq_ignore_ascii_case(b"TRIGGER") {
                     Some(SymKind::Trigger)
+                } else if obj.eq_ignore_ascii_case(b"SEQUENCE") {
+                    Some(SymKind::Constant)
                 } else {
                     None
                 };
@@ -760,7 +1155,13 @@ pub(in crate::scan) fn extract_sql(
                         {
                             sig_end = toks[cp].off + 1;
                         }
-                        let semi = skip_to_semi(ctx.lex, q + 1, n);
+                        let semi = skip_sql_create_to_semi(
+                            ctx.lex,
+                            ctx.src,
+                            q + 1,
+                            n,
+                            matches!(kind, SymKind::Function | SymKind::Trigger),
+                        );
                         let end_tok = semi.min(n - 1);
                         let end_ln = ctx
                             .line(toks[end_tok].off + toks[end_tok].len.saturating_sub(1) as u32);
@@ -832,7 +1233,7 @@ fn scan_sql_refs_in_range(
     while k < lim {
         if toks[k].kind == TKind::Ident {
             let w = toks[k].slice(src);
-            if eq_any_icase(w, &[b"FROM", b"JOIN", b"REFERENCES"])
+            if eq_any_icase(w, &[b"FROM", b"JOIN", b"INTO", b"REFERENCES"])
                 || (allow_on_table && w.eq_ignore_ascii_case(b"ON"))
             {
                 emit_sql_table_ref(ctx, src, toks, k + 1, lim, 0, enclosing_sym);

@@ -16,6 +16,7 @@ pub(crate) enum TelemetryKind {
     Slice { found: bool },
     CliError,
     ShimCtags,
+    ShimCtagsFallback,
     ShimReadtags,
     ShimAstGrepNarrowedIdx,
     ShimAstGrepNarrowedZrg,
@@ -313,8 +314,11 @@ fn maybe_record_query_full(
     elapsed_us: u64,
     kind: TelemetryKind,
 ) {
-    let stats_path = dir.join("stats.json");
-    if !sys::stat_nofollow(&stats_path).is_ok_and(|m| m.is_reg) {
+    if std::env::var_os("ZMAP_CACHE_DIR").is_none()
+        && ["RUST_TEST_THREADS", "NEXTEST", "NEXTEST_RUN_ID"]
+            .iter()
+            .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
+    {
         return;
     }
     if !load_ledger_from_dir(dir).telemetry_enabled {
@@ -391,6 +395,7 @@ fn maybe_record_query_full(
             }
             TelemetryKind::CliError => {}
             TelemetryKind::ShimCtags => l.shim_ctags = l.shim_ctags.saturating_add(1),
+            TelemetryKind::ShimCtagsFallback => l.shim_ctags_fb = l.shim_ctags_fb.saturating_add(1),
             TelemetryKind::ShimReadtags => l.shim_readtags = l.shim_readtags.saturating_add(1),
             TelemetryKind::ShimAstGrepNarrowedIdx => {
                 l.ag_narrowed_idx = l.ag_narrowed_idx.saturating_add(1)
@@ -419,10 +424,6 @@ fn maybe_record_query_full(
         }
     }
 
-    if let Ok(sf) = sys::open_private_rw(&stats_path, false) {
-        let s = format_ledger_json(&l);
-        if sys::write_all_at_file(&sf, s.as_bytes(), 0).is_ok() {
-            let _ = sf.set_len(s.len() as u64);
-        }
-    }
+    let _ = write_ledger_unlocked(dir, &l);
+    drop(guard);
 }

@@ -134,6 +134,7 @@ fn ctags_etags_readtags_differential_parity_and_loop_safe_fallback() {
         let fb_out = Command::new(shim_bin_dir.join("ctags"))
             .current_dir(&repo)
             .env("PATH", &prepended_path)
+            .env("ZMAP_CACHE_DIR", &cache)
             .arg("--list-kinds=Rust")
             .output()
             .unwrap();
@@ -146,6 +147,7 @@ fn ctags_etags_readtags_differential_parity_and_loop_safe_fallback() {
         let byp = Command::new(shim_bin_dir.join("ctags"))
             .current_dir(&repo)
             .env("PATH", &prepended_path)
+            .env("ZMAP_CACHE_DIR", &cache)
             .env("ZMAP_BYPASS", "1")
             .arg("--version")
             .output()
@@ -171,6 +173,7 @@ fn ctags_etags_readtags_differential_parity_and_loop_safe_fallback() {
     let rt_exact = Command::new(shim_bin_dir.join("readtags"))
         .current_dir(&repo)
         .env("PATH", &prepended_path)
+        .env("ZMAP_CACHE_DIR", &cache)
         .args(["-t", "tags", "execute_job"])
         .output()
         .unwrap();
@@ -232,6 +235,7 @@ fn ctags_etags_readtags_differential_parity_and_loop_safe_fallback() {
 
     let rt_no_ext = Command::new(shim_bin_dir.join("readtags"))
         .current_dir(&repo)
+        .env("ZMAP_CACHE_DIR", &cache)
         .args(["-t", "sub.tags", "start_engine"])
         .output()
         .unwrap();
@@ -242,6 +246,7 @@ fn ctags_etags_readtags_differential_parity_and_loop_safe_fallback() {
     );
     let rt_with_ext = Command::new(shim_bin_dir.join("readtags"))
         .current_dir(&repo)
+        .env("ZMAP_CACHE_DIR", &cache)
         .args(["-e", "-t", "sub.tags", "start_engine"])
         .output()
         .unwrap();
@@ -288,6 +293,7 @@ fn ctags_etags_readtags_differential_parity_and_loop_safe_fallback() {
     fs::write(&malformed_tags, "tricky_sym\tengine.rs\t/^fn tricky\\").unwrap();
     let rt_mal = Command::new(shim_bin_dir.join("readtags"))
         .current_dir(&repo)
+        .env("ZMAP_CACHE_DIR", &cache)
         .args(["-t", "malformed.tags", "tricky_sym"])
         .output()
         .unwrap();
@@ -323,6 +329,7 @@ fn ctags_etags_readtags_differential_parity_and_loop_safe_fallback() {
 
     let rt_n_only = Command::new(shim_bin_dir.join("readtags"))
         .current_dir(&repo)
+        .env("ZMAP_CACHE_DIR", &cache)
         .args(["-n", "-t", "sub.tags", "start_engine"])
         .output()
         .unwrap();
@@ -340,6 +347,7 @@ fn ctags_etags_readtags_differential_parity_and_loop_safe_fallback() {
     .unwrap();
     let rt_uns = Command::new(shim_bin_dir.join("readtags"))
         .current_dir(&repo)
+        .env("ZMAP_CACHE_DIR", &cache)
         .args(["-t", "unsorted_tricky.tags", "zzz"])
         .output()
         .unwrap();

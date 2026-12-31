@@ -34,7 +34,6 @@ use crate::{
 
 const SLICE_FLAG_TEST: u8 = 1;
 const SLICE_FLAG_TORN: u8 = 2;
-const SLICE_FLAG_HAS_META: u8 = 8;
 const SLICE_FLAG_GIT_CLEAN: u8 = 16;
 
 #[derive(Clone, Copy, Default)]
@@ -192,8 +191,7 @@ impl WorkerBatch {
             self.new_pool_items.push((slice_idx, pk));
         }
         if let Some(mo) = meta_override {
-            flags |= SLICE_FLAG_HAS_META;
-            self.meta_overrides.push((slice_idx, mo));
+            self.meta_overrides.push((file_id, mo));
         }
         self.files.push((
             file_id,
@@ -646,6 +644,9 @@ pub fn build_workspace_index(
                                 crate::git::RACY_TAG_UNVERIFIED,
                             );
                         } else {
+                            if let Some(mo) = meta_override {
+                                batch.meta_overrides.push((fid as u32, mo));
+                            }
                             batch.binary_racy_tags.push((fid as u32, buf_racy_tag));
                         }
                         continue;
@@ -738,7 +739,7 @@ pub fn build_workspace_index(
         let mut handles = Vec::with_capacity(helpers);
         for wid in 1..=helpers {
             if let Ok(h) = std::thread::Builder::new()
-                .stack_size(384 * 1024)
+                .stack_size(512 * 1024)
                 .spawn_scoped(scope, move || run_worker(wid))
             {
                 handles.push(h);
@@ -1023,8 +1024,18 @@ pub fn build_workspace_index(
             for &(bfid, btag) in &wb.binary_racy_tags {
                 file_racy_tags[bfid as usize] = btag;
             }
-            let mut meta_cursor = 0usize;
-            for (slice_idx, &(fid, sl)) in wb.files.iter().enumerate() {
+            for &(mfid, mo) in &wb.meta_overrides {
+                let df = &mut disk_files[mfid as usize];
+                df.mtime_sec = mo.mtime_sec;
+                df.mtime_nsec = mo.mtime_nsec;
+                df.size = mo.size as u32;
+                df.ino_lo = mo.ino as u32;
+                if has_git_index {
+                    df.flags |= FILE_FLAG_DIRTY;
+                }
+                file_ctime_hashes[mfid as usize] = mo.ctime_hash();
+            }
+            for &(fid, sl) in &wb.files {
                 file_racy_tags[fid as usize] = sl.racy_tag;
                 let sym_start = sl.sym_off;
                 let ref_start = streamed_refs as u32;
@@ -1067,22 +1078,6 @@ pub fn build_workspace_index(
                 let df = &mut disk_files[fid as usize];
                 if (sl.flags & SLICE_FLAG_TORN) != 0 {
                     df.mtime_sec = -1;
-                } else if (sl.flags & SLICE_FLAG_HAS_META) != 0 {
-                    while meta_cursor < wb.meta_overrides.len()
-                        && (wb.meta_overrides[meta_cursor].0 as usize) < slice_idx
-                    {
-                        meta_cursor += 1;
-                    }
-                    if meta_cursor < wb.meta_overrides.len()
-                        && wb.meta_overrides[meta_cursor].0 as usize == slice_idx
-                    {
-                        let mo = wb.meta_overrides[meta_cursor].1;
-                        df.mtime_sec = mo.mtime_sec;
-                        df.mtime_nsec = mo.mtime_nsec;
-                        df.size = mo.size as u32;
-                        df.ino_lo = mo.ino as u32;
-                        file_ctime_hashes[fid as usize] = mo.ctime_hash();
-                    }
                 }
                 df.ref_start = ref_start;
                 df.ref_count = (streamed_refs as u32) - ref_start;
@@ -1091,9 +1086,6 @@ pub fn build_workspace_index(
                 }
                 if (sl.flags & SLICE_FLAG_GIT_CLEAN) != 0 {
                     df.flags &= !FILE_FLAG_DIRTY;
-                }
-                if (sl.flags & SLICE_FLAG_HAS_META) != 0 {
-                    df.flags |= FILE_FLAG_DIRTY;
                 }
                 df.line_count = sl.line_count;
             }

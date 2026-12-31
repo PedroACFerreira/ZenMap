@@ -821,6 +821,34 @@ unsafe fn skip_ascii_ws_avx2(hay: &[u8]) -> usize {
     i + unsafe { skip_ascii_ws_sse2(&hay[i..]) }
 }
 
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[target_feature(enable = "neon")]
+unsafe fn skip_ascii_ws_neon(hay: &[u8]) -> usize {
+    use core::arch::aarch64::*;
+    let (mut i, len) = (0usize, hay.len());
+    let sp = vdupq_n_u8(b' ');
+    let tb = vdupq_n_u8(b'\t');
+    let cr = vdupq_n_u8(b'\r');
+    let nl = vdupq_n_u8(b'\n');
+    while i + 16 <= len {
+        let v = unsafe { vld1q_u8(hay.as_ptr().add(i)) };
+        let ok = vorrq_u8(
+            vorrq_u8(vceqq_u8(v, sp), vceqq_u8(v, tb)),
+            vorrq_u8(vceqq_u8(v, cr), vceqq_u8(v, nl)),
+        );
+        let not_ok = vmvnq_u8(ok);
+        let m = unsafe { neon_movemask_nibble(not_ok) };
+        if m != 0 {
+            return i + (m.trailing_zeros() >> 2) as usize;
+        }
+        i += 16;
+    }
+    while i < len && matches!(hay[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    i
+}
+
 /// Skips all ASCII whitespace (`' '`, `'\t'`, `'\r'`, `'\n'`) when newlines are NOT syntactically significant.
 #[inline(always)]
 pub fn skip_all_ws(hay: &[u8], tier: SimdTier) -> usize {
@@ -840,6 +868,10 @@ pub fn skip_all_ws(hay: &[u8], tier: SimdTier) -> usize {
             SimdTier::Sse2 => return i + skip_ascii_ws_sse2(&hay[i..]),
             _ => {}
         }
+    }
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if tier == SimdTier::Neon {
+        return i + unsafe { skip_ascii_ws_neon(&hay[i..]) };
     }
     let _ = tier;
     while i < hay.len() && matches!(hay[i], b' ' | b'\t' | b'\r' | b'\n') {
@@ -903,7 +935,9 @@ mod tests {
         ws[29] = b'\r';
         ws[47] = b'\n';
         ws[73] = b'X';
-        for t in [SimdTier::Scalar, SimdTier::Sse2, SimdTier::Avx2, SimdTier::Avx512] {
+        for t in
+            [SimdTier::Scalar, SimdTier::Sse2, SimdTier::Avx2, SimdTier::Avx512, SimdTier::Neon]
+        {
             assert_eq!(skip_all_ws(&ws, t), 73);
         }
 
@@ -911,7 +945,9 @@ mod tests {
         id[22] = b'$';
         id[55] = b'_';
         id[77] = b'(';
-        for t in [SimdTier::Scalar, SimdTier::Sse2, SimdTier::Avx2, SimdTier::Avx512] {
+        for t in
+            [SimdTier::Scalar, SimdTier::Sse2, SimdTier::Avx2, SimdTier::Avx512, SimdTier::Neon]
+        {
             assert_eq!(skip_ident_cont(&id, t), 77);
             assert_eq!(skip_ident_cont_no_dollar(&id, t), 22);
         }

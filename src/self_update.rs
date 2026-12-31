@@ -284,12 +284,45 @@ pub(crate) fn maybe_spawn_background_autoupdate() {
         cmd.process_group(0).pre_exec(|| {
             libc::signal(libc::SIGPIPE, libc::SIG_DFL);
             libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+            close_extra_fds_on_exec();
             Ok(())
         });
     }
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000 | 0x0000_0200);
     let _ = cmd.spawn();
+}
+
+#[cfg(unix)]
+fn close_extra_fds_on_exec() {
+    // Mark all inherited FDs >= 3 as `FD_CLOEXEC` (never raw `close`, which would break Rust's
+    // internal `CLOEXEC` exec-error pipe inside `pre_exec`).
+    #[cfg(target_os = "linux")]
+    {
+        const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
+        if unsafe {
+            libc::syscall(libc::SYS_close_range, 3 as libc::c_uint, !0u32, CLOSE_RANGE_CLOEXEC)
+        } == 0
+        {
+            return;
+        }
+    }
+    let mut rlim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    let cap =
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) } == 0 && rlim.rlim_cur > 3 {
+            #[allow(clippy::unnecessary_cast)]
+            {
+                (rlim.rlim_cur as u64).min(4096) as libc::c_int
+            }
+        } else {
+            1024
+        };
+    for fd in 3..cap {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags >= 0 && (flags & libc::FD_CLOEXEC) == 0 {
+            let _ = unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+        }
+    }
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -348,13 +381,33 @@ fn extract_tag_from_url(url: &str) -> Option<&str> {
     Some(tag.trim_end_matches('/')).filter(|t| is_valid_release_tag(t))
 }
 
-#[cfg(any(not(windows), test))]
 fn is_safe_archive_entry(entry: &str) -> bool {
     !entry.is_empty()
         && !entry.starts_with(['/', '\\', ' '])
         && !entry.contains(':')
         && !entry.bytes().any(|b| b < 0x20)
         && !entry.split(['/', '\\']).any(|seg| seg.trim() == "..")
+}
+
+fn is_regular_or_dir_tar_line(line: &str) -> bool {
+    let Some(mode) = line.split_ascii_whitespace().next() else { return false };
+    mode.starts_with(['-', 'd'])
+        || (mode.len() == 9
+            && mode.starts_with('r')
+            && mode
+                .bytes()
+                .all(|b| matches!(b, b'r' | b'w' | b'x' | b's' | b'S' | b't' | b'T' | b'-')))
+}
+
+fn current_target_triple(os: &str, arch: &str) -> String {
+    match os {
+        "linux" if cfg!(target_env = "musl") => format!("{arch}-unknown-linux-musl"),
+        "linux" => format!("{arch}-unknown-linux-"),
+        "macos" => format!("{arch}-apple-darwin"),
+        "windows" => format!("{arch}-pc-windows-msvc"),
+        "solaris" | "illumos" => format!("{arch}-pc-{os}"),
+        _ => format!("{arch}-unknown-{os}"),
+    }
 }
 
 fn release_targets() -> Result<Vec<&'static str>, String> {
@@ -365,12 +418,7 @@ fn release_targets() -> Result<Vec<&'static str>, String> {
     {
         arch = "aarch64";
     }
-    let native = match os {
-        "linux" if cfg!(target_env = "musl") => format!("{arch}-unknown-linux-musl"),
-        "linux" => format!("{arch}-unknown-linux-"),
-        "macos" => format!("{arch}-apple-darwin"),
-        _ => format!("{arch}-pc-{os}-msvc"),
-    };
+    let native = current_target_triple(os, arch);
     let want = env::var("ZMAP_UPDATE_TARGET").unwrap_or(native);
     let hits: Vec<_> =
         RELEASE_TARGETS.split_ascii_whitespace().filter(|t| t.starts_with(want.trim())).collect();
@@ -467,6 +515,25 @@ pub(crate) fn sweep_stale_update_dirs(cache_root: &Path) {
 
 #[cfg(windows)]
 fn unpack_archive(archive: &Path, dest: &Path) -> Result<(), String> {
+    let sys_tar = env_path("SystemRoot")
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join("System32")
+        .join("tar.exe");
+    if sys_tar.is_file() {
+        let tvf = run(Command::new(&sys_tar).arg("-tvf").arg(archive)).filter(|s| !s.is_empty());
+        let tf = run(Command::new(&sys_tar).arg("-tf").arg(archive)).filter(|s| !s.is_empty());
+        if let (Some(modes), Some(names)) = (tvf, tf) {
+            if !modes.lines().all(is_regular_or_dir_tar_line) {
+                return Err("refusing release archive: it contains links or special files".into());
+            }
+            if !names.lines().all(is_safe_archive_entry) {
+                return Err("refusing release archive: it contains unsafe paths".into());
+            }
+            if run(Command::new(&sys_tar).arg("-xf").arg(archive).arg("-C").arg(dest)).is_some() {
+                return Ok(());
+            }
+        }
+    }
     const PS_UNZIP: &str = r"$ErrorActionPreference = 'Stop'
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         $z = [System.IO.Compression.ZipFile]::OpenRead($env:ZMAP_UPD_ZIP)
@@ -481,20 +548,58 @@ fn unpack_archive(archive: &Path, dest: &Path) -> Result<(), String> {
 
 #[cfg(not(windows))]
 fn unpack_archive(archive: &Path, dest: &Path) -> Result<(), String> {
-    let list = |flags: &str| {
-        run(Command::new("tar").arg(flags).arg(archive))
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "release archive is corrupt or `tar` is unavailable".to_string())
+    let try_tar_z = || -> Option<Result<(), String>> {
+        let tvzf = run(Command::new("tar").arg("-tvzf").arg(archive)).filter(|s| !s.is_empty())?;
+        let tzf = run(Command::new("tar").arg("-tzf").arg(archive)).filter(|s| !s.is_empty())?;
+        if !tvzf.lines().all(is_regular_or_dir_tar_line) {
+            return Some(
+                Err("refusing release archive: it contains links or special files".into()),
+            );
+        }
+        if !tzf.lines().all(is_safe_archive_entry) {
+            return Some(Err("refusing release archive: it contains unsafe paths".into()));
+        }
+        Some(
+            run(Command::new("tar").arg("-xzf").arg(archive).arg("-C").arg(dest))
+                .map(drop)
+                .ok_or_else(|| "cannot unpack release archive".into()),
+        )
     };
-    if !list("-tvzf")?.lines().all(|l| l.starts_with(['-', 'd'])) {
-        return Err("refusing release archive: it contains links or special files".into());
+    if let Some(res) = try_tar_z() {
+        return res;
     }
-    if !list("-tzf")?.lines().all(is_safe_archive_entry) {
-        return Err("refusing release archive: it contains unsafe paths".into());
-    }
-    run(Command::new("tar").arg("-xzf").arg(archive).arg("-C").arg(dest))
-        .map(drop)
-        .ok_or_else(|| "cannot unpack release archive".into())
+    // Solaris / Illumos / legacy SVR4 `tar` lacks `-z`; decompress via `gzip -dc` into staging first.
+    let raw_tar = dest.join(".zmap-unpacked.tar");
+    let dec = Command::new("gzip")
+        .args(["-dc"])
+        .arg(archive)
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success() && !o.stdout.is_empty())
+        .ok_or_else(|| "release archive is corrupt or `tar`/`gzip` is unavailable".to_string())?;
+    fs::write(&raw_tar, &dec.stdout).map_err(|e| format!("cannot stage tar: {e}"))?;
+    let res = (|| -> Result<(), String> {
+        let tvf = run(Command::new("tar").arg("-tvf").arg(&raw_tar))
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "release archive is corrupt or `tar` is unavailable".to_string())?;
+        let tf = run(Command::new("tar").arg("-tf").arg(&raw_tar))
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "release archive is corrupt or `tar` is unavailable".to_string())?;
+        if !tvf.lines().all(is_regular_or_dir_tar_line) {
+            return Err("refusing release archive: it contains links or special files".into());
+        }
+        if !tf.lines().all(is_safe_archive_entry) {
+            return Err("refusing release archive: it contains unsafe paths".into());
+        }
+        run(Command::new("tar").arg("-xf").arg(&raw_tar).arg("-C").arg(dest))
+            .map(drop)
+            .ok_or_else(|| "cannot unpack release archive".into())
+    })();
+    let _ = fs::remove_file(&raw_tar);
+    res
 }
 
 fn only_files_and_dirs(dir: &Path) -> bool {
@@ -555,17 +660,20 @@ fn sweep_retired_binaries(dir: &Path) {
     }
 }
 
-fn replace_binary(src: &Path, dir: &Path, name: &str) -> Result<(), String> {
+fn replace_binary(src: &Path, dir: &Path, name: &str, prefer_hardlink: bool) -> Result<(), String> {
     let (dst, pid) = (dir.join(name), std::process::id());
     let tmp = dir.join(format!(".{name}.new.{pid}"));
     let _ = fs::remove_file(&tmp);
     let swap = || -> io::Result<()> {
-        fs::copy(src, &tmp)?;
-        #[cfg(unix)]
-        fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
-        OpenOptions::new().write(true).open(&tmp)?.sync_all()?;
+        let linked = prefer_hardlink && fs::hard_link(src, &tmp).is_ok();
+        if !linked {
+            fs::copy(src, &tmp)?;
+            #[cfg(unix)]
+            fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+            OpenOptions::new().write(true).open(&tmp)?.sync_all()?;
+        }
         #[cfg(windows)]
-        if dst.exists() {
+        if fs::symlink_metadata(&dst).is_ok() {
             let old = dir.join(format!("{name}.old.{pid}"));
             let _ = fs::remove_file(&old);
             fs::rename(&dst, &old)?;
@@ -612,8 +720,13 @@ fn refresh_already_wired_skills(new_bin: &Path) {
     for a in crate::tools::collect_harness_audits(&home) {
         if a.wired {
             let prev = fs::read_to_string(&a.skill_path).ok();
-            let _ =
-                crate::tools::write_preserving_hardlinks(&a.skill_path, prev.as_deref(), skill_md);
+            if prev.as_deref() != Some(skill_md) {
+                let _ = crate::tools::write_preserving_hardlinks(
+                    &a.skill_path,
+                    prev.as_deref(),
+                    skill_md,
+                );
+            }
         }
     }
 }
@@ -667,20 +780,21 @@ fn perform_update(check_only: bool, force: bool, json: bool) -> Result<String, S
     };
 
     sweep_retired_binaries(&dir);
+    let zmap_name = format!("zmap{EXE}");
+    replace_binary(&new_bin, &dir, &zmap_name, false)?;
+    let installed_zmap = dir.join(&zmap_name);
     let mut updated_bins = Vec::with_capacity(6);
+    updated_bins.push(zmap_name);
     for &shim_base in crate::wrapper::MANAGED_SHIM_NAMES {
         let shim_name = format!("{shim_base}{EXE}");
         let shim_path = dir.join(&shim_name);
         if fs::symlink_metadata(&shim_path).is_ok_and(|m| m.is_file())
             && crate::wrapper::file_contains_self_marker(&shim_path)
         {
-            replace_binary(&new_bin, &dir, &shim_name)?;
+            replace_binary(&installed_zmap, &dir, &shim_name, cfg!(windows))?;
             updated_bins.push(shim_name);
         }
     }
-    let zmap_name = format!("zmap{EXE}");
-    replace_binary(&new_bin, &dir, &zmap_name)?;
-    updated_bins.insert(0, zmap_name);
     refresh_already_wired_skills(&new_bin);
 
     Ok(if json {
@@ -735,6 +849,14 @@ mod tests {
         assert!(is_safe_archive_entry("zmap-x86_64-unknown-linux-musl/zmap"));
         let unsafe_entries = ["/etc/passwd", "a/../../b", " ../x", "C:\\x", "..", ""];
         assert!(!unsafe_entries.into_iter().any(is_safe_archive_entry));
+
+        assert!(is_regular_or_dir_tar_line("-rwxr-xr-x 0/0 12345 2026-12-30 zmap"));
+        assert!(is_regular_or_dir_tar_line("drwxr-xr-x 0/0 0 2026-12-30 dir/"));
+        assert!(is_regular_or_dir_tar_line("rwxr-xr-x   0/0   12345 Dec 30 22:00 2026 zmap"));
+        assert!(!is_regular_or_dir_tar_line("lrwxrwxrwx 0/0 0 2026-12-30 zmap -> /etc/passwd"));
+        assert_eq!(current_target_triple("freebsd", "x86_64"), "x86_64-unknown-freebsd");
+        assert_eq!(current_target_triple("solaris", "x86_64"), "x86_64-pc-solaris");
+        assert_eq!(current_target_triple("windows", "aarch64"), "aarch64-pc-windows-msvc");
 
         assert!(is_package_managed_binary(Path::new(r"C:\ProgramData\chocolatey\bin\zmap.exe")));
         assert!(is_package_managed_binary(Path::new("/nix/store/abc-zenmap/bin/zmap")));

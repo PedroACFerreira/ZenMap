@@ -116,10 +116,22 @@ pub fn cache_paths_for_in(
 
 fn is_scratch_like_path(p: &Path) -> bool {
     let s = p.to_string_lossy();
-    s.contains("/scratch/")
-        || s.contains("/zmap-test-")
-        || s.starts_with("/tmp/")
-        || s.contains("\\Temp\\")
+    let lc = s.to_ascii_lowercase();
+    lc.contains("/scratch/")
+        || lc.contains("\\scratch\\")
+        || lc.contains("/zmap-test-")
+        || lc.contains("\\zmap-test-")
+        || lc.starts_with("/tmp/")
+        || lc.starts_with("/private/tmp/")
+        || lc.starts_with("/var/tmp/")
+        || lc.starts_with("/private/var/tmp/")
+        || lc.starts_with("/var/folders/")
+        || lc.starts_with("/private/var/folders/")
+        || lc.contains("\\temp\\")
+        || lc.contains("/.worktrees/")
+        || lc.contains("\\.worktrees\\")
+        || lc.contains("/worktrees/")
+        || lc.contains("\\worktrees\\")
 }
 
 const DIRS_MAGIC: &[u8; 8] = b"ZMAPDIR8";
@@ -382,18 +394,17 @@ fn verify_locked_identity(lf: &fs::File, lock_path: &Path) -> bool {
     if sys::try_lock_exclusive(lf).is_err() {
         return false;
     }
+    #[cfg(windows)]
+    {
+        sys::windows_handle_matches_path(lf, lock_path)
+    }
     #[cfg(not(windows))]
     {
         let (Ok(fd_m), Ok(path_m)) = (lf.metadata(), stat_nofollow(lock_path)) else {
             return false;
         };
-        if !sys::same_file_identity(&fd_m, &path_m) {
-            return false;
-        }
+        sys::same_file_identity(&fd_m, &path_m)
     }
-    #[cfg(windows)]
-    let _ = lock_path;
-    true
 }
 
 /// Returns `true` if every watched directory, every indexed file, and every ignore file still
@@ -627,12 +638,30 @@ pub fn is_index_fresh(
             {
                 return false;
             }
-            let cur_tag = if (racy_tag & 0x8000_0000) != 0 {
-                git_oid_racy_tag(&crate::auth::git_blob_sha1(racy_buf))
+            if (racy_tag & 0x8000_0000) != 0 {
+                if git_oid_racy_tag(&crate::auth::git_blob_sha1(racy_buf)) == racy_tag {
+                    return true;
+                }
+                let Some(first_cr) = racy_buf.iter().position(|&b| b == b'\r') else {
+                    return false;
+                };
+                let mut w = first_cr;
+                for r in first_cr..racy_buf.len() {
+                    let b = racy_buf[r];
+                    if b == b'\r' && racy_buf.get(r + 1) == Some(&b'\n') {
+                        continue;
+                    }
+                    racy_buf[w] = b;
+                    w += 1;
+                }
+                if w == racy_buf.len() {
+                    return false;
+                }
+                racy_buf.truncate(w);
+                git_oid_racy_tag(&crate::auth::git_blob_sha1(racy_buf)) == racy_tag
             } else {
-                fast_racy_hash31(racy_buf)
-            };
-            cur_tag == racy_tag
+                fast_racy_hash31(racy_buf) == racy_tag
+            }
         }
     };
 
@@ -685,7 +714,7 @@ pub fn is_index_fresh(
 
         std::thread::scope(|s| {
             for _ in 0..helpers {
-                let _ = std::thread::Builder::new().stack_size(128 * 1024).spawn_scoped(s, worker);
+                let _ = std::thread::Builder::new().stack_size(512 * 1024).spawn_scoped(s, worker);
             }
             worker();
         });
@@ -840,11 +869,16 @@ fn build_locked(
     auth_key: &AuthKey,
     bypass_pool_read: bool,
 ) -> io::Result<OpenIndexResult> {
-    if (sys::unix_now_secs() & 15) == 0 {
-        let _ = prune_cache_dir(&cp.cache_dir, CachePruneMode::PruneExpired);
-    }
     let file_id_tag = random_build_tag(ws.root.to_string_lossy().as_bytes());
     let stats = build_workspace_index(ws, cp, bypass_pool_read, auth_key, file_id_tag)?;
+    if cp.index_stem.contains("_tmp_") || (file_id_tag & 3) == 0 {
+        let _ = prune_cache_dir_excluding(
+            &cp.cache_dir,
+            CachePruneMode::PruneExpired,
+            Some(&cp.index_stem),
+            cp.pool_stem.as_deref(),
+        );
+    }
     let idx = MappedIndex::open(&cp.index_path, auth_key).map_err(|_| {
         io::Error::new(io::ErrorKind::InvalidData, "newly built ZMAPIDX1 failed MAC open")
     })?;
@@ -895,6 +929,8 @@ fn is_managed_zmap_cache_file(name: &str) -> bool {
             || name.contains(".retire.");
     }
     const TMP_PREFIXES: &[&str] = &[
+        "autoupdate.retire.",
+        "autoupdate.stamp.tmp.",
         "dirs.tmp.",
         "dirs.zmap.tmp.",
         "dirs_age.",
@@ -998,6 +1034,15 @@ fn remove_managed_cache_file(cache_dir: &Path, name: &str, p: &Path, mode: Cache
 }
 
 pub fn prune_cache_dir(cache_dir: &Path, mode: CachePruneMode) -> io::Result<CacheSummary> {
+    prune_cache_dir_excluding(cache_dir, mode, None, None)
+}
+
+fn prune_cache_dir_excluding(
+    cache_dir: &Path,
+    mode: CachePruneMode,
+    excl_a: Option<&str>,
+    excl_b: Option<&str>,
+) -> io::Result<CacheSummary> {
     let mut summary = CacheSummary::default();
     if !cache_dir.exists() {
         return Ok(summary);
@@ -1020,7 +1065,7 @@ pub fn prune_cache_dir(cache_dir: &Path, mode: CachePruneMode) -> io::Result<Cac
     };
     let Ok(rd) = fs::read_dir(cache_dir) else { return Ok(summary) };
     let now = sys::unix_now_secs();
-    let mut live: Vec<(PathBuf, u64, u64)> = Vec::new();
+    let mut entries: Vec<(String, bool, PathBuf, u64, u64)> = Vec::new();
 
     for ent in rd.flatten() {
         let p = ent.path();
@@ -1061,70 +1106,110 @@ pub fn prune_cache_dir(cache_dir: &Path, mode: CachePruneMode) -> io::Result<Cac
             }
             continue;
         }
-        let ttl = if name.contains("_tmp_") { SCRATCH_TTL_SECS } else { NORMAL_TTL_SECS };
-        if name.ends_with(".lock") {
-            live.push((
-                p,
-                meta.size,
-                if mode == CachePruneMode::ClearAll || age > ttl { 0 } else { u64::MAX },
-            ));
-            continue;
-        }
-
-        if mode == CachePruneMode::ClearAll || age > ttl {
-            if remove_managed_cache_file(cache_dir, name, &p, mode) {
-                summary.removed_files += 1;
-                summary.removed_bytes += meta.size;
-            }
-        } else {
-            summary.files += 1;
-            summary.total_bytes += meta.size;
-            live.push((p, meta.size, mtime.max(1)));
-        }
+        let is_lock = name.ends_with(".lock");
+        let stem = name.split('.').next().unwrap_or(name).to_string();
+        entries.push((stem, is_lock, p, meta.size, mtime));
     }
 
-    let mut non_lock_live: Vec<(String, PathBuf, u64, u64)> = Vec::with_capacity(live.len());
-    for (p, sz, mt) in live {
-        let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue };
-        if name.ends_with(".lock") {
-            if mt == 0 {
-                let _ = remove_managed_cache_file(cache_dir, name, &p, mode);
-            }
-        } else {
-            non_lock_live.push((name.split('.').next().unwrap_or(name).to_string(), p, sz, mt));
-        }
+    if mode == CachePruneMode::StatusOnly {
+        return Ok(summary);
     }
 
-    let scratch_bytes: u64 = non_lock_live
-        .iter()
-        .filter(|(stem, _, _, _)| stem.contains("_tmp_"))
-        .map(|(_, _, sz, _)| *sz)
-        .sum();
+    // Group all sibling artifacts (`ws_<h>.{zmi,dirs,lock}` and `wtpool_<h>.{zmp,d.zmp,lock}`)
+    // by stem so TTL uses `max(mtime)` across the stem's data files and never splits a base `.zmp`
+    // from a newer `.d.zmp` delta (or `.zmi` from `.dirs`)!
+    entries.sort_unstable_by(|a, b| {
+        a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2))
+    });
 
-    if mode != CachePruneMode::StatusOnly
-        && (summary.total_bytes > MAX_CACHE_TOTAL_BYTES || scratch_bytes > MAX_SCRATCH_CACHE_BYTES)
-    {
-        type StemGroup = (u64, String, Vec<(PathBuf, u64)>);
-        non_lock_live.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        let mut groups: Vec<StemGroup> = Vec::new();
-        for (stem, p, sz, mt) in non_lock_live {
-            if let Some(last) = groups.last_mut()
-                && last.1 == stem
-            {
-                last.0 = last.0.min(mt);
-                last.2.push((p, sz));
+    type StemGroup = (u64, String, Vec<(PathBuf, u64)>);
+    let mut lru_groups: Vec<StemGroup> = Vec::new();
+    let mut scratch_bytes: u64 = 0;
+
+    let mut idx = 0usize;
+    while idx < entries.len() {
+        let mut end = idx + 1;
+        while end < entries.len() && entries[end].0 == entries[idx].0 {
+            end += 1;
+        }
+        let group = &entries[idx..end];
+        let stem = &group[0].0;
+        let ttl = if stem.contains("_tmp_") { SCRATCH_TTL_SECS } else { NORMAL_TTL_SECS };
+        let is_protected = excl_a == Some(stem.as_str()) || excl_b == Some(stem.as_str());
+        let max_data_mt = group.iter().filter(|e| !e.1).map(|e| e.4).max();
+
+        if let Some(stem_mt) = max_data_mt {
+            let stem_age = now.saturating_sub(stem_mt);
+            if !is_protected && (mode == CachePruneMode::ClearAll || stem_age > ttl) {
+                let mut lock_blocked = false;
+                for (_, is_lock, p, sz, _) in group {
+                    if *is_lock {
+                        if !lock_blocked && let Some(name) = p.file_name().and_then(|n| n.to_str())
+                        {
+                            let _ = remove_managed_cache_file(cache_dir, name, p, mode);
+                        }
+                        continue;
+                    }
+                    if lock_blocked {
+                        summary.files += 1;
+                        summary.total_bytes += *sz;
+                        if stem.contains("_tmp_") {
+                            scratch_bytes += *sz;
+                        }
+                        continue;
+                    }
+                    let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue };
+                    if remove_managed_cache_file(cache_dir, name, p, mode) {
+                        summary.removed_files += 1;
+                        summary.removed_bytes += *sz;
+                    } else {
+                        lock_blocked = true;
+                        summary.files += 1;
+                        summary.total_bytes += *sz;
+                        if stem.contains("_tmp_") {
+                            scratch_bytes += *sz;
+                        }
+                    }
+                }
             } else {
-                groups.push((mt, stem, vec![(p, sz)]));
+                let mut live_items = Vec::with_capacity(group.len());
+                let mut stem_bytes = 0u64;
+                for (_, is_lock, p, sz, _) in group {
+                    if !*is_lock {
+                        summary.files += 1;
+                        summary.total_bytes += *sz;
+                        stem_bytes += *sz;
+                        live_items.push((p.clone(), *sz));
+                    }
+                }
+                if stem.contains("_tmp_") {
+                    scratch_bytes += stem_bytes;
+                }
+                if !is_protected && !live_items.is_empty() {
+                    lru_groups.push((stem_mt.max(1), stem.clone(), live_items));
+                }
+            }
+        } else if !is_protected {
+            for (_, _, p, _, lmt) in group {
+                if (mode == CachePruneMode::ClearAll || now.saturating_sub(*lmt) > ttl)
+                    && let Some(name) = p.file_name().and_then(|n| n.to_str())
+                {
+                    let _ = remove_managed_cache_file(cache_dir, name, p, mode);
+                }
             }
         }
+        idx = end;
+    }
+
+    if summary.total_bytes > MAX_CACHE_TOTAL_BYTES || scratch_bytes > MAX_SCRATCH_CACHE_BYTES {
         // Evict ephemeral `*_tmp_*` stems BEFORE persistent `ws_*` / `wtpool_*` project caches.
-        groups.sort_unstable_by(|a, b| {
+        lru_groups.sort_unstable_by(|a, b| {
             let a_tmp = a.1.contains("_tmp_");
             let b_tmp = b.1.contains("_tmp_");
             b_tmp.cmp(&a_tmp).then_with(|| a.0.cmp(&b.0)).then_with(|| a.1.cmp(&b.1))
         });
         let mut live_scratch = scratch_bytes;
-        for (_, stem, items) in groups {
+        for (_, stem, items) in lru_groups {
             let is_tmp = stem.contains("_tmp_");
             let over_total = summary.total_bytes > MAX_CACHE_TOTAL_BYTES;
             let over_scratch = is_tmp && live_scratch > MAX_SCRATCH_CACHE_BYTES;
@@ -1134,6 +1219,7 @@ pub fn prune_cache_dir(cache_dir: &Path, mode: CachePruneMode) -> io::Result<Cac
                 }
                 continue;
             }
+            let mut all_removed = true;
             for (p, sz) in items {
                 let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue };
                 if remove_managed_cache_file(cache_dir, name, &p, mode) {
@@ -1145,8 +1231,14 @@ pub fn prune_cache_dir(cache_dir: &Path, mode: CachePruneMode) -> io::Result<Cac
                     summary.removed_files += 1;
                     summary.removed_bytes += sz;
                 } else {
+                    all_removed = false;
                     break;
                 }
+            }
+            if all_removed {
+                let lock_name = format!("{stem}.lock");
+                let lock_p = cache_dir.join(&lock_name);
+                let _ = remove_managed_cache_file(cache_dir, &lock_name, &lock_p, mode);
             }
         }
     }

@@ -91,7 +91,7 @@ if [ "${UNINSTALL}" -eq 1 ]; then
   for shim in zenmap ctags universal-ctags etags readtags ast-grep; do
     target_shim="${INSTALL_DIR}/${shim}"
     backup_shim="${INSTALL_DIR}/${shim}.bak-pre-zmap"
-    if [ -L "${target_shim}" ]; then
+    if [ -L "${target_shim}" ] || { [ -f "${target_shim}" ] && LC_ALL=C grep -q 'ZMAP_SELF_7C3E9A' "${target_shim}" 2>/dev/null; }; then
       rm -f "${target_shim}"
     fi
     if [ -e "${backup_shim}" ] || [ -L "${backup_shim}" ]; then
@@ -130,25 +130,55 @@ finish_install() {
   fi
 }
 
-SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
-if [ -x "${SCRIPT_DIR}/zmap" ] && [ "${VERSION}" = "latest" ] && [ -z "${ZMAP_FORCE_DOWNLOAD:-}" ]; then
-  if [ "${DRY_RUN}" -eq 1 ]; then
-    echo "[dry-run] Would install local ${SCRIPT_DIR}/zmap into ${INSTALL_DIR}/zmap"
+if [ -f "$0" ] && [ "$(basename -- "$0")" = "install.sh" ] && [ "${VERSION}" = "latest" ] && [ -z "${ZMAP_FORCE_DOWNLOAD:-}" ]; then
+  SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
+  if [ -x "${SCRIPT_DIR}/zmap" ]; then
+    if [ "${DRY_RUN}" -eq 1 ]; then
+      echo "[dry-run] Would install local ${SCRIPT_DIR}/zmap into ${INSTALL_DIR}/zmap"
+      exit 0
+    fi
+    finish_install "${SCRIPT_DIR}/zmap"
     exit 0
   fi
-  finish_install "${SCRIPT_DIR}/zmap"
-  exit 0
 fi
+
+has_glibc_228() {
+  command -v ldd >/dev/null 2>&1 || return 1
+  ldd_out="$(ldd --version 2>&1 | head -n 1 || true)"
+  case "${ldd_out}" in
+    *musl*|*MUSL*) return 1 ;;
+  esac
+  printf '%s\n' "${ldd_out}" | awk '
+    match($0, /[0-9]+\.[0-9]+$/) {
+      v = substr($0, RSTART, RLENGTH)
+      split(v, p, ".")
+      maj = p[1] + 0
+      min = p[2] + 0
+      if (maj > 2 || (maj == 2 && min >= 28)) exit 0
+    }
+    { exit 1 }
+  '
+}
 
 OS="$(uname -s)"
 ARCH="$(uname -m)"
 TARGET=""
+FALLBACK_TARGET=""
 case "${OS}" in
   Linux)
+    LINUX_ARCH=""
     case "${ARCH}" in
-      x86_64|amd64)              TARGET="x86_64-unknown-linux-musl" ;;
-      aarch64|arm64)             TARGET="aarch64-unknown-linux-musl" ;;
+      x86_64|amd64)  LINUX_ARCH="x86_64" ;;
+      aarch64|arm64) LINUX_ARCH="aarch64" ;;
     esac
+    if [ -n "${LINUX_ARCH}" ]; then
+      if has_glibc_228; then
+        TARGET="${LINUX_ARCH}-unknown-linux-gnu"
+        FALLBACK_TARGET="${LINUX_ARCH}-unknown-linux-musl"
+      else
+        TARGET="${LINUX_ARCH}-unknown-linux-musl"
+      fi
+    fi
     ;;
   Darwin)
     if [ "${ARCH}" = "x86_64" ] && [ "$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = "1" ]; then
@@ -167,8 +197,17 @@ if [ "${DRY_RUN}" -eq 1 ]; then
 fi
 
 mkdir -p "${INSTALL_DIR}"
-WORK_BASE="${TMPDIR:-${HOME}/.cache/scratch}"
+CAND_TMP="${TMPDIR:-}"
+case "${CAND_TMP}" in
+  ""|/tmp*|/var/tmp*|/private/tmp*|/private/var/tmp*|/*/shm*)
+    WORK_BASE="${XDG_CACHE_HOME:-${HOME}/.cache}/scratch"
+    ;;
+  *)
+    WORK_BASE="${CAND_TMP}"
+    ;;
+esac
 mkdir -p "${WORK_BASE}"
+chmod 0700 "${WORK_BASE}" 2>/dev/null || true
 STAGE_DIR="$(mktemp -d "${WORK_BASE}/zmap-install-XXXXXX")"
 trap 'rm -rf "${STAGE_DIR}"' EXIT
 trap 'rm -rf "${STAGE_DIR}"; exit 130' INT
@@ -203,53 +242,86 @@ fetch_url() {
   fi
 }
 
-ARCHIVE="zmap-${TARGET}.tar.gz"
 if [ "${VERSION}" = "latest" ]; then
   BASE_URL="https://github.com/${REPO_SLUG}/releases/latest/download"
 else
   BASE_URL="https://github.com/${REPO_SLUG}/releases/download/${VERSION}"
 fi
 
-fetch_url "${BASE_URL}/${ARCHIVE}" "${STAGE_DIR}/${ARCHIVE}"
 fetch_url "${BASE_URL}/SHA256SUMS" "${STAGE_DIR}/SHA256SUMS"
 
-EXPECTED_SUM="$(awk -v f="${ARCHIVE}" '{ sub(/\r$/, ""); if ($2 == f || $2 == ("*" f)) { print $1; exit } }' "${STAGE_DIR}/SHA256SUMS")"
-if [ -z "${EXPECTED_SUM}" ]; then
-  echo "Checksum entry for ${ARCHIVE} missing from SHA256SUMS" >&2
-  exit 1
-fi
+stage_and_verify_target() {
+  cand_target="$1"
+  archive="zmap-${cand_target}.tar.gz"
+  sub_stage="${STAGE_DIR}/${cand_target}"
+  mkdir -p "${sub_stage}"
 
-if command -v sha256sum >/dev/null 2>&1; then
-  ACTUAL_SUM="$(sha256sum "${STAGE_DIR}/${ARCHIVE}" | awk '{ print $1 }')"
-elif command -v shasum >/dev/null 2>&1; then
-  ACTUAL_SUM="$(shasum -a 256 "${STAGE_DIR}/${ARCHIVE}" | awk '{ print $1 }')"
-elif command -v sha256 >/dev/null 2>&1; then
-  ACTUAL_SUM="$(sha256 -q "${STAGE_DIR}/${ARCHIVE}")"
-else
-  echo "No SHA-256 tool (sha256sum, shasum, or sha256) found to verify archive." >&2
-  exit 1
-fi
+  expected_sum="$(awk -v f="${archive}" '{ sub(/\r$/, ""); if ($2 == f || $2 == ("*" f)) { print tolower($1); exit } }' "${STAGE_DIR}/SHA256SUMS")"
+  if [ -z "${expected_sum}" ]; then
+    return 1
+  fi
+  fetch_url "${BASE_URL}/${archive}" "${sub_stage}/${archive}" || return 1
 
-if [ "${ACTUAL_SUM}" != "${EXPECTED_SUM}" ]; then
-  echo "SHA-256 mismatch for ${ARCHIVE}: expected ${EXPECTED_SUM}, got ${ACTUAL_SUM}" >&2
-  exit 1
-fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual_sum="$(sha256sum "${sub_stage}/${archive}" | awk '{ print tolower($1) }')"
+  elif command -v shasum >/dev/null 2>&1; then
+    actual_sum="$(shasum -a 256 "${sub_stage}/${archive}" | awk '{ print tolower($1) }')"
+  elif command -v sha256 >/dev/null 2>&1; then
+    actual_sum="$(sha256 -q "${sub_stage}/${archive}" | tr 'A-F' 'a-f')"
+  else
+    echo "No SHA-256 tool (sha256sum, shasum, or sha256) found to verify archive." >&2
+    exit 1
+  fi
 
-tar -xzf "${STAGE_DIR}/${ARCHIVE}" -C "${STAGE_DIR}"
+  if [ "${actual_sum}" != "${expected_sum}" ]; then
+    echo "SHA-256 mismatch for ${archive}: expected ${expected_sum}, got ${actual_sum}" >&2
+    exit 1
+  fi
+
+  if tar_list="$(tar -tzf "${sub_stage}/${archive}" 2>/dev/null)"; then
+    printf '%s\n' "${tar_list}" | awk '/^[/\\ ]|(^|[/\\])\.\.([/\\]|$)/ { exit 1 }' || {
+      echo "Refusing ${archive}: archive contains unsafe paths." >&2
+      exit 1
+    }
+    tar -xzf "${sub_stage}/${archive}" -C "${sub_stage}" || return 1
+  elif command -v gzip >/dev/null 2>&1; then
+    gzip -dc "${sub_stage}/${archive}" > "${sub_stage}/pkg.tar" || return 1
+    tar -tf "${sub_stage}/pkg.tar" | awk '/^[/\\ ]|(^|[/\\])\.\.([/\\]|$)/ { exit 1 }' || {
+      echo "Refusing ${archive}: archive contains unsafe paths." >&2
+      exit 1
+    }
+    tar -xf "${sub_stage}/pkg.tar" -C "${sub_stage}" || return 1
+    rm -f "${sub_stage}/pkg.tar"
+  else
+    return 1
+  fi
+  EXTRACTED_BIN=""
+  if [ -f "${sub_stage}/zmap" ]; then
+    EXTRACTED_BIN="${sub_stage}/zmap"
+  else
+    for cand in "${sub_stage}"/*/zmap; do
+      if [ -f "${cand}" ]; then
+        EXTRACTED_BIN="${cand}"
+        break
+      fi
+    done
+  fi
+  if [ -z "${EXTRACTED_BIN}" ]; then
+    return 1
+  fi
+  chmod 0755 "${EXTRACTED_BIN}"
+  ZMAP_AUTOUPDATE_CHILD=1 "${EXTRACTED_BIN}" --version >/dev/null 2>&1 || return 1
+  return 0
+}
+
 EXTRACTED_BIN=""
-if [ -f "${STAGE_DIR}/zmap" ]; then
-  EXTRACTED_BIN="${STAGE_DIR}/zmap"
-else
-  for cand in "${STAGE_DIR}"/*/zmap; do
-    if [ -f "${cand}" ]; then
-      EXTRACTED_BIN="${cand}"
-      break
-    fi
-  done
-fi
-if [ -z "${EXTRACTED_BIN}" ]; then
-  echo "Archive ${ARCHIVE} did not contain a zmap binary" >&2
-  exit 1
+if ! stage_and_verify_target "${TARGET}"; then
+  if [ -n "${FALLBACK_TARGET}" ] && stage_and_verify_target "${FALLBACK_TARGET}"; then
+    :
+  else
+    echo "Failed to download or verify a runnable zmap archive for ${TARGET}${FALLBACK_TARGET:+ (or ${FALLBACK_TARGET})}" >&2
+    exit 1
+  fi
 fi
 
 finish_install "${EXTRACTED_BIN}"

@@ -150,6 +150,56 @@ fn has_fenced_block(path: &Path) -> bool {
     fs::read_to_string(path).is_ok_and(|s| find_fence_bounds(&s).is_some())
 }
 
+fn has_multiple_hardlinks(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(path).is_ok_and(|m| m.nlink() > 1)
+    }
+    #[cfg(windows)]
+    {
+        use std::{ffi::c_void, os::windows::io::AsRawHandle};
+        #[repr(C)]
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct WinFileTime {
+            lo: u32,
+            hi: u32,
+        }
+        #[repr(C)]
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct ByHandleFileInformation {
+            dw_file_attributes: u32,
+            ft_creation_time: WinFileTime,
+            ft_last_access_time: WinFileTime,
+            ft_last_write_time: WinFileTime,
+            dw_volume_serial_number: u32,
+            n_file_size_high: u32,
+            n_file_size_low: u32,
+            n_number_of_links: u32,
+            n_file_index_high: u32,
+            n_file_index_low: u32,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetFileInformationByHandle(
+                h_file: *mut c_void,
+                lp_file_information: *mut ByHandleFileInformation,
+            ) -> i32;
+        }
+        let Ok(file) = fs::File::open(path) else { return false };
+        let mut info = ByHandleFileInformation::default();
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+        ok != 0 && info.n_number_of_links > 1
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 pub(crate) fn write_preserving_hardlinks(
     path: &Path,
     existing: Option<&str>,
@@ -166,7 +216,7 @@ pub(crate) fn write_preserving_hardlinks(
         path.to_path_buf()
     };
 
-    if let Some(orig) = existing {
+    if let Some(orig) = existing.filter(|_| has_multiple_hardlinks(&resolved)) {
         let (mut bf, bak) = sys::open_private_temp(&resolved, "bak")?;
         bf.write_all(orig.as_bytes())?;
         bf.flush()?;
@@ -256,12 +306,15 @@ fn delegates_to_canonical_grok_agents(home: &Path, doc_path: &Path) -> bool {
     if !grok_agents.is_file() || !doc_path.is_file() {
         return false;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if let (Ok(gm), Ok(dm)) = (fs::metadata(&grok_agents), fs::metadata(doc_path))
-            && gm.dev() == dm.dev()
-            && gm.ino() == dm.ino()
+    if let (Ok(gc), Ok(dc)) = (fs::canonicalize(&grok_agents), fs::canonicalize(doc_path)) {
+        if gc == dc {
+            return true;
+        }
+        if let (Ok(gm), Ok(dm)) = (sys::stat_nofollow(&gc), sys::stat_nofollow(&dc))
+            && gm.dev != 0
+            && gm.ino != 0
+            && gm.dev == dm.dev
+            && gm.ino == dm.ino
         {
             return true;
         }
@@ -316,10 +369,12 @@ pub(crate) fn run_audit_agents(
             if !a.detected {
                 continue;
             }
-            if let Some(parent) = a.skill_path.parent() {
-                fs::create_dir_all(parent)?;
+            let existing_skill = fs::read(&a.skill_path).ok();
+            if existing_skill.as_deref() != Some(EMBEDDED_SKILL_MD.as_bytes()) {
+                let existing_str =
+                    existing_skill.as_deref().and_then(|b| std::str::from_utf8(b).ok());
+                write_preserving_hardlinks(&a.skill_path, existing_str, EMBEDDED_SKILL_MD)?;
             }
-            fs::write(&a.skill_path, EMBEDDED_SKILL_MD)?;
             if let Some(dp) = &a.doc_path {
                 if dp.extension().and_then(|e| e.to_str()) == Some("mdc") {
                     upsert_fenced_block_body(dp, CURSOR_MDC_RULE_BODY, CURSOR_MDC_FRONTMATTER)?;

@@ -270,20 +270,94 @@ fn scan_unquoted(s: &[u8], mut pred: impl FnMut(u8) -> bool) -> Option<usize> {
     None
 }
 
-/// Iterates comment-stripped Git config sections and `(key, Option<val>)` directives, handling
-/// UTF-8 BOM, `#`/`;` comments outside `"..."` quotes (`\"`, `\\`), and inline `[sec] k = v`.
-fn for_each_git_config_item<F>(cfg: &[u8], mut f: F) -> bool
+fn splice_git_config_continuations(body: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if !body.contains(&b'\\') {
+        return std::borrow::Cow::Borrowed(body);
+    }
+    let mut out = Vec::with_capacity(body.len());
+    let (mut i, mut in_quote, mut in_comment) = (0usize, false, false);
+    while i < body.len() {
+        let c = body[i];
+        if in_comment {
+            out.push(c);
+            if c == b'\n' {
+                in_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'\\' {
+            if body.get(i + 1) == Some(&b'\n') {
+                i += 2;
+                continue;
+            }
+            if body.get(i + 1) == Some(&b'\r') && body.get(i + 2) == Some(&b'\n') {
+                i += 3;
+                continue;
+            }
+            out.push(b'\\');
+            if let Some(&next) = body.get(i + 1) {
+                out.push(next);
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if c == b'"' {
+            in_quote = !in_quote;
+        } else if !in_quote && (c == b'#' || c == b';') {
+            in_comment = true;
+        } else if c == b'\n' {
+            in_quote = false;
+        }
+        out.push(c);
+        i += 1;
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+fn scan_comment_and_quotes(s: &[u8]) -> (usize, bool) {
+    let (mut in_quote, mut escaped) = (false, false);
+    for (i, &c) in s.iter().enumerate() {
+        if escaped {
+            escaped = false;
+        } else if c == b'\\' {
+            escaped = true;
+        } else if c == b'"' {
+            in_quote = !in_quote;
+        } else if !in_quote && (c == b'#' || c == b';') {
+            return (i, false);
+        }
+    }
+    (s.len(), in_quote || escaped)
+}
+
+/// Iterates comment-stripped Git config sections and `(key, Option<val>)` directives after
+/// splicing `\\\r?\n` line continuations, handling UTF-8 BOM, `#`/`;` comments outside `"..."`
+/// quotes (`\"`, `\\`), inline `[sec] k = v`, and optional fail-closed malformed syntax checks.
+fn visit_git_config_items<F>(cfg: &[u8], fail_on_malformed: bool, mut f: F) -> bool
 where
     F: FnMut(&[u8], Option<(&[u8], Option<&[u8]>)>) -> bool,
 {
-    let body = cfg.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(cfg);
+    if fail_on_malformed && cfg.contains(&0) {
+        return true;
+    }
+    let raw_body = cfg.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(cfg);
+    let body = splice_git_config_continuations(raw_body);
     let mut cur_sec: &[u8] = b"";
     for raw_line in body.split(|&b| b == b'\n') {
         let cr_trimmed = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
-        let cut = scan_unquoted(cr_trimmed, |c| c == b'#' || c == b';').unwrap_or(cr_trimmed.len());
+        let (cut, malformed_quote) = scan_comment_and_quotes(cr_trimmed);
+        if fail_on_malformed && malformed_quote {
+            return true;
+        }
         let mut line = cr_trimmed[..cut].trim_ascii();
         while line.first() == Some(&b'[') {
             let Some(close) = scan_unquoted(&line[1..], |c| c == b']').map(|i| i + 1) else {
+                if fail_on_malformed {
+                    return true;
+                }
                 break;
             };
             cur_sec = line[1..close].trim_ascii();
@@ -309,6 +383,13 @@ where
         }
     }
     false
+}
+
+fn for_each_git_config_item<F>(cfg: &[u8], f: F) -> bool
+where
+    F: FnMut(&[u8], Option<(&[u8], Option<&[u8]>)>) -> bool,
+{
+    visit_git_config_items(cfg, false, f)
 }
 
 /// Section-aware raw-byte check for `[extensions] objectformat = sha256`.
@@ -1721,7 +1802,7 @@ fn walk_workspace_inner(ws: &WorkspaceInfo, need_stamps: bool) -> io::Result<Wal
             let mut handles = Vec::with_capacity(helpers);
             for _ in 0..helpers {
                 if let Ok(h) = std::thread::Builder::new()
-                    .stack_size(256 * 1024)
+                    .stack_size(512 * 1024)
                     .spawn_scoped(s, run_walk_worker)
                 {
                     handles.push(h);
@@ -1772,8 +1853,22 @@ fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
         && haystack.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
 }
 
+#[inline]
+fn is_dangerous_git_section(sec: &[u8]) -> bool {
+    let head_end = sec
+        .iter()
+        .position(|&b| b.is_ascii_whitespace() || b == b'.' || b == b'"')
+        .unwrap_or(sec.len());
+    let head = &sec[..head_end];
+    head.eq_ignore_ascii_case(b"filter")
+        || head.eq_ignore_ascii_case(b"include")
+        || head.eq_ignore_ascii_case(b"includeif")
+        || starts_with_ascii_ci(sec, b"filter")
+        || starts_with_ascii_ci(sec, b"include")
+}
+
 fn config_has_untrusted_exec_hooks(dir: &Path) -> bool {
-    const HOOK_KEYS: [&[u8]; 8] = [
+    const HOOK_KEYS: [&[u8]; 9] = [
         b"external",
         b"textconv",
         b"promisor",
@@ -1782,19 +1877,25 @@ fn config_has_untrusted_exec_hooks(dir: &Path) -> bool {
         b"uploadpack",
         b"fsmonitor",
         b"hookspath",
+        b"alternaterefs",
     ];
+    const EXEC_EXACT_KEYS: [&[u8]; 7] =
+        [b"filter", b"include", b"includeif", b"clean", b"smudge", b"process", b"alternaterefs"];
     for name in ["config", "config.worktree"] {
         let cfg = match read_source_bounded(&dir.join(name), 256 * 1024) {
             Ok(b) => b,
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(_) => return true,
         };
-        if for_each_git_config_item(&cfg, |sec, kv| {
-            starts_with_ascii_ci(sec, b"filter")
-                || starts_with_ascii_ci(sec, b"include")
+        if visit_git_config_items(&cfg, true, |sec, kv| {
+            is_dangerous_git_section(sec)
                 || HOOK_KEYS.iter().any(|n| contains_ascii_ci(sec, n))
                 || kv.is_some_and(|(k, _)| {
                     HOOK_KEYS.iter().any(|n| contains_ascii_ci(k, n))
+                        || k.split(|&b| b == b'.').any(|seg| {
+                            let s = seg.trim_ascii();
+                            EXEC_EXACT_KEYS.iter().any(|ek| s.eq_ignore_ascii_case(ek))
+                        })
                         || (starts_with_ascii_ci(sec, b"diff")
                             && k.eq_ignore_ascii_case(b"command"))
                 })
