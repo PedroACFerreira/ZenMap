@@ -1387,6 +1387,51 @@ fn extract_ast_anchor<'a>(pat: &'a str, lang: Option<&str>) -> Option<&'a str> {
     best_ident.or(best_str).or(best_kw)
 }
 
+fn contains_ascii_icase(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    let first_lo = needle[0].to_ascii_lowercase();
+    let first_hi = needle[0].to_ascii_uppercase();
+    let limit = haystack.len() - needle.len() + 1;
+    for i in 0..limit {
+        let b = haystack[i];
+        if (b == first_lo || b == first_hi)
+            && haystack[i..i + needle.len()].eq_ignore_ascii_case(needle)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn matches_standalone_ast_lang(lang_low: &str, df_lang: Lang, rel_ws: &str) -> bool {
+    match lang_low {
+        "rs" | "rust" => df_lang == Lang::Rust,
+        "py" | "python" => df_lang == Lang::Python,
+        "go" | "golang" => df_lang == Lang::Go,
+        "ts" | "typescript" => df_lang == Lang::TypeScript,
+        "tsx" => {
+            df_lang == Lang::Tsx
+                && rel_ws.len() >= 4
+                && rel_ws.as_bytes()[rel_ws.len() - 4..].eq_ignore_ascii_case(b".tsx")
+        }
+        "jsx" => {
+            df_lang == Lang::Tsx
+                && rel_ws.len() >= 4
+                && rel_ws.as_bytes()[rel_ws.len() - 4..].eq_ignore_ascii_case(b".jsx")
+        }
+        "java" => df_lang == Lang::Java,
+        "sol" | "solidity" => df_lang == Lang::Solidity,
+        "sql" | "postgres" | "postgresql" | "sqlite" | "mysql" => df_lang == Lang::Sql,
+        "c" => df_lang == Lang::C,
+        _ => false,
+    }
+}
+
 fn decl_ident_from_pattern<'a>(lang_raw: &str, pat: &'a str) -> Option<(&'static [Lang], &'a str)> {
     let p = pat.trim_start();
     let l = lang_raw.to_ascii_lowercase();
@@ -1708,7 +1753,17 @@ fn run_ast_grep(raw_args: &[String]) -> i32 {
     let mut narrowed: Option<Vec<String>> = None;
     let mut used_idx = false;
     let mut over_cap = false;
-    let zrg_bin = find_in_search_paths(&["zrg"], true, sys::is_executable_file);
+    let no_ext_grep = std::env::var_os("ZMAP_NO_GREP_FOR_TEST").is_some_and(|v| v == "1");
+    let zrg_bin = if no_ext_grep {
+        None
+    } else {
+        find_in_search_paths(&["zrg"], true, sys::is_executable_file)
+    };
+    let grep_bin = if no_ext_grep {
+        None
+    } else {
+        zrg_bin.clone().or_else(|| find_in_search_paths(&["rg"], true, sys::is_executable_file))
+    };
     let is_sql = lang.as_deref().is_some_and(|l| {
         matches!(
             l.to_ascii_lowercase().as_str(),
@@ -1717,8 +1772,6 @@ fn run_ast_grep(raw_args: &[String]) -> i32 {
     });
 
     // Tier 1: Standalone ZMAPIDX1 declaration lookup (~1-4 ms) when `zrg` is not installed.
-    // Only trusted when `!files.is_empty()` so nested `def`s / destructured `export const { a }` /
-    // `vendor/` files fall through cleanly to Tier-2 without false negatives.
     if zrg_bin.is_none()
         && let Some(ref l) = lang
         && let Some((langs, decl_id)) = decl_ident_from_pattern(l, &pat)
@@ -1731,6 +1784,7 @@ fn run_ast_grep(raw_args: &[String]) -> i32 {
         rebuilt = opened.rebuilt;
         pool_hits = opened.build_stats.as_ref().map_or(0, |b| b.pool_hits);
         est_raw_bytes = (opened.index.file_count() as usize).saturating_mul(3200).min(98_304);
+        let has_vendor = opened.ws.root.join("vendor").exists() || cwd.join("vendor").exists();
         let scope_prefixes: Option<Vec<PathBuf>> = if target_paths.is_empty() {
             Some(vec![cwd_canon.clone()])
         } else {
@@ -1770,7 +1824,7 @@ fn run_ast_grep(raw_args: &[String]) -> i32 {
                     files.push(disp);
                 }
             }
-            if ok && !files.is_empty() {
+            if ok && !has_vendor && (!files.is_empty() || grep_bin.is_none()) {
                 if files.len() <= max_candidates {
                     used_idx = true;
                     narrowed = Some(files);
@@ -1784,11 +1838,10 @@ fn run_ast_grep(raw_args: &[String]) -> i32 {
     // Tier 2: Companion `zrg` trigram literal pre-filter (~5-10 ms across all languages & AST shapes),
     // falling back to `rg` when `zrg` is absent so empty/nested/vendor queries stay fast and sound.
     let has_anchor = extract_ast_anchor(&pat, lang.as_deref());
-    let grep_bin = zrg_bin.or_else(|| find_in_search_paths(&["rg"], true, sys::is_executable_file));
     if narrowed.is_none()
         && !over_cap
         && let Some(anchor) = has_anchor
-        && let Some(bin) = grep_bin
+        && let Some(ref bin) = grep_bin
     {
         let mut cmd = Command::new(bin);
         cmd.args(["--color=never", "--no-messages", "-l", "-F"]);
@@ -1826,6 +1879,117 @@ fn run_ast_grep(raw_args: &[String]) -> i32 {
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+
+    // Tier 3: Zero-companion standalone literal pre-filter across ZMAPIDX1-indexed files when
+    // neither `zrg` nor `rg` is installed on the host (e.g. fresh Ubuntu, macOS, or Windows).
+    if narrowed.is_none()
+        && !over_cap
+        && grep_bin.is_none()
+        && let (Some(l), Some(anchor)) = (lang.as_deref(), has_anchor)
+    {
+        let lang_low = l.to_ascii_lowercase();
+        let supported = matches!(
+            lang_low.as_str(),
+            "rs" | "rust"
+                | "py"
+                | "python"
+                | "go"
+                | "golang"
+                | "ts"
+                | "typescript"
+                | "tsx"
+                | "jsx"
+                | "java"
+                | "sol"
+                | "solidity"
+                | "sql"
+                | "postgres"
+                | "postgresql"
+                | "sqlite"
+                | "mysql"
+                | "c"
+        );
+        if supported
+            && let Ok(cwd_canon) = fs::canonicalize(&cwd)
+            && let Ok(opened) = open_or_build_index(&cwd, false)
+            && cwd_canon.starts_with(&opened.ws.root)
+            && !opened.ws.root.join("sgconfig.yml").exists()
+            && !opened.ws.root.join("sgconfig.yaml").exists()
+            && !opened.ws.root.join("vendor").exists()
+            && !cwd.join("vendor").exists()
+            && opened.index.file_count() <= 8192
+        {
+            rebuilt = rebuilt || opened.rebuilt;
+            pool_hits = pool_hits.max(opened.build_stats.as_ref().map_or(0, |b| b.pool_hits));
+            est_raw_bytes = (opened.index.file_count() as usize).saturating_mul(3200).min(98_304);
+            let scope_prefixes: Option<Vec<PathBuf>> = if target_paths.is_empty() {
+                Some(vec![cwd_canon.clone()])
+            } else {
+                target_paths.iter().map(|tp| fs::canonicalize(cwd.join(tp)).ok()).collect()
+            };
+            if let Some(prefixes) = scope_prefixes {
+                let root_h = RootDirHandle::open(&opened.ws.root);
+                let mut dir_cache = ParentDirFdCache::new();
+                let mut read_buf = Vec::new();
+                let mut files: Vec<String> = Vec::new();
+                let mut ok = true;
+                let anchor_b = anchor.as_bytes();
+                for fid in 0..opened.index.file_count() {
+                    let Ok(df) = opened.index.file(fid) else {
+                        ok = false;
+                        break;
+                    };
+                    let Ok(rel_ws) = opened.index.str_span(df.path) else {
+                        ok = false;
+                        break;
+                    };
+                    if !matches_standalone_ast_lang(&lang_low, df.lang_enum(), rel_ws) {
+                        continue;
+                    }
+                    let abs_f = opened.ws.root.join(rel_ws);
+                    if !prefixes.iter().any(|pfx| abs_f == *pfx || abs_f.starts_with(pfx)) {
+                        continue;
+                    }
+                    if dir_cache
+                        .read_rel_with_hint(
+                            &root_h,
+                            rel_ws,
+                            None,
+                            MAX_SOURCE_FILE_BYTES,
+                            &mut read_buf,
+                        )
+                        .is_err()
+                    {
+                        ok = false;
+                        break;
+                    }
+                    let hit = if is_sql {
+                        contains_ascii_icase(&read_buf, anchor_b)
+                    } else {
+                        sys::contains_subslice(&read_buf, anchor_b)
+                    };
+                    if hit {
+                        let disp = abs_f
+                            .strip_prefix(&cwd_canon)
+                            .map(|r| normalize_shim_path(&r.to_string_lossy()))
+                            .unwrap_or_else(|_| normalize_shim_path(&abs_f.to_string_lossy()));
+                        files.push(disp);
+                        if files.len() > max_candidates {
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    if files.len() <= max_candidates {
+                        used_idx = true;
+                        narrowed = Some(files);
+                    } else {
+                        over_cap = true;
+                    }
+                }
             }
         }
     }

@@ -433,16 +433,49 @@ fn ctags_etags_readtags_differential_parity_and_loop_safe_fallback() {
             "expected ZMAPIDX1-narrowed ast-grep invocation on py_pkg/alpha.py, got: {sg_out}"
         );
 
-        // Zero-match JSON fast exit: exits 1 with `[]` without spawning stock ast-grep!
-        let sg_miss = Command::new(bin_d.join("ast-grep"))
-            .current_dir(&repo)
-            .env("ZMAP_CACHE_DIR", &cache)
-            .env("HOME", &fake_home)
-            .args(["-l", "python", "--json=compact", "-p", "def missing_py_symbol_999($$$): $$$"])
-            .output()
-            .unwrap();
-        assert_eq!(sg_miss.status.code(), Some(1));
-        assert_eq!(String::from_utf8_lossy(&sg_miss.stdout), "[]\n");
+        // Zero-match JSON fast exit: exits 1 with `[]` without spawning stock ast-grep
+        // (both with companion `zrg`/`rg` AND on clean hosts with `ZMAP_NO_GREP_FOR_TEST=1`)!
+        for no_grep in ["0", "1"] {
+            let sg_miss = Command::new(bin_d.join("ast-grep"))
+                .current_dir(&repo)
+                .env("ZMAP_CACHE_DIR", &cache)
+                .env("HOME", &fake_home)
+                .env("ZMAP_NO_GREP_FOR_TEST", no_grep)
+                .args([
+                    "-l",
+                    "python",
+                    "--json=compact",
+                    "-p",
+                    "def missing_py_symbol_999($$$): $$$",
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(sg_miss.status.code(), Some(1), "no_grep={no_grep}");
+            assert_eq!(String::from_utf8_lossy(&sg_miss.stdout), "[]\n");
+
+            // Standalone expression/call narrowing + `--json stream` empty output without `zrg`/`rg`!
+            let sg_expr_miss = Command::new(bin_d.join("ast-grep"))
+                .current_dir(&repo)
+                .env("ZMAP_CACHE_DIR", &cache)
+                .env("HOME", &fake_home)
+                .env("ZMAP_NO_GREP_FOR_TEST", no_grep)
+                .args(["-l", "rust", "--json", "stream", "-p", "nonexistent_call_999($$$)"])
+                .output()
+                .unwrap();
+            assert_eq!(sg_expr_miss.status.code(), Some(1), "stream no_grep={no_grep}");
+            assert_eq!(String::from_utf8_lossy(&sg_expr_miss.stdout), "");
+
+            let sg_expr_hit = Command::new(bin_d.join("ast-grep"))
+                .current_dir(&repo)
+                .env("ZMAP_CACHE_DIR", &cache)
+                .env("HOME", &fake_home)
+                .env("ZMAP_NO_GREP_FOR_TEST", no_grep)
+                .args(["-l", "rust", "-p", "start_engine($P)"])
+                .output()
+                .unwrap();
+            assert!(sg_expr_hit.status.success(), "expr hit no_grep={no_grep}");
+            assert!(String::from_utf8_lossy(&sg_expr_hit.stdout).contains("engine.rs"));
+        }
 
         // Rewrite flag (`-r`) passes straight through untouched to stock ast-grep!
         let sg_rw = Command::new(bin_d.join("ast-grep"))
@@ -525,8 +558,8 @@ fn ctags_etags_readtags_differential_parity_and_loop_safe_fallback() {
             .unwrap();
         let st_str = String::from_utf8_lossy(&st_json.stdout);
         assert!(
-            st_str.contains("\"shim_queries\":6") && st_str.contains("\"ag_fb_no_anchor\":0"),
-            "expected 6 wrapper queries and 0 no-anchor fallbacks, got: {st_str}"
+            st_str.contains("\"shim_queries\":11") && st_str.contains("\"ag_fb_no_anchor\":0"),
+            "expected 11 wrapper queries and 0 no-anchor fallbacks, got: {st_str}"
         );
 
         // `--unwire-agents` removes shims and restores original `ast-grep` byte-for-byte!

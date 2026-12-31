@@ -532,4 +532,22 @@ fn round_two_telemetry_security_scanner_and_slice_regressions() {
         assert!(rt_hit.status.success());
         assert!(String::from_utf8_lossy(&rt_hit.stdout).contains("café_loader"));
     }
+
+    // 7. Cross-platform (`Unix` + `Windows`) standalone `ast-grep` wrapper zero-match JSON & stream exit!
+    {
+        let sg_dir = scratch.path().join("sg_cross");
+        fs::create_dir_all(&sg_dir).unwrap();
+        let sg_name = format!("ast-grep{}", std::env::consts::EXE_SUFFIX);
+        let sg_shim = sg_dir.join(&sg_name);
+        fs::copy(zmap_bin(), &sg_shim).unwrap();
+        let sg_miss = Command::new(&sg_shim)
+            .env("ZMAP_CACHE_DIR", &cache)
+            .env("ZMAP_NO_GREP_FOR_TEST", "1")
+            .current_dir(&repo)
+            .args(["-l", "rust", "--json=compact", "-p", "missing_cross_os_sym_777($$$)"])
+            .output()
+            .unwrap();
+        assert_eq!(sg_miss.status.code(), Some(1));
+        assert_eq!(String::from_utf8_lossy(&sg_miss.stdout), "[]\n");
+    }
 }
