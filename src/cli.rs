@@ -30,11 +30,11 @@ const HELP_TEXT: &str = "\
 zmap — Sub-5ms structural codebase map, call-graph refs, blast-radius impact & ctags shim
 
 USAGE:
-  zmap outline [path] [--depth N] [--exported] [--budget <tokens>] [--json]
-  zmap def <symbol>... [--json]
-  zmap refs <symbol> [--callers] [--impls] [--no-tests] [--json]
+  zmap outline [path] [--depth N] [--exported] [--budget <tokens>] [-l <lang>] [-n N] [--json]
+  zmap def <symbol>... [--scope <Type>] [-f <file>] [-l <lang>] [-n N] [--no-tests] [--json]
+  zmap refs <symbol>... [--scope <Type>] [--callers] [--impls] [--no-tests] [-l <lang>] [-n N] [--json]
   zmap impact [<symbol_or_file>] [--git-diff] [--depth N] [--json]
-  zmap slice <file:symbol_or_line>... [--json]
+  zmap slice <file:symbol_or_line>... [-C N] [--scope <Type>] [-f <file>] [-L <start-end>] [--json]
 
 MANAGEMENT & DIAGNOSTICS:
   zmap --update [--check] [--force]      Self-update from GitHub Releases (SHA-256 verified)
@@ -224,6 +224,71 @@ fn try_parse_limit_or_lang(
     None
 }
 
+fn try_parse_str_flag(
+    sub_args: &[String],
+    k: &mut usize,
+    cmd: &str,
+    shorts_and_longs: &[&str],
+    prefixes: &[&str],
+    value_label: &str,
+    out: &mut Option<String>,
+) -> Option<Result<(), i32>> {
+    let cur = sub_args[*k].as_str();
+    for &pfx in prefixes {
+        if let Some(v) = cur.strip_prefix(pfx) {
+            if v.is_empty() {
+                maybe_record_cli_error();
+                eprintln!("zmap {cmd}: {cur} requires a {value_label}");
+                return Some(Err(2));
+            }
+            *out = Some(v.to_string());
+            return Some(Ok(()));
+        }
+    }
+    if shorts_and_longs.contains(&cur) {
+        *k += 1;
+        let Some(v) = sub_args.get(*k).filter(|v| !v.is_empty()) else {
+            maybe_record_cli_error();
+            eprintln!("zmap {cmd}: {cur} requires a {value_label}");
+            return Some(Err(2));
+        };
+        *out = Some(v.clone());
+        return Some(Ok(()));
+    }
+    None
+}
+
+fn qualify_with_scope_and_file(raw_sym: &str, scope: Option<&str>, file: Option<&str>) -> String {
+    let with_scope = if let Some(sc) = scope.filter(|s| !s.is_empty())
+        && !raw_sym.contains("::")
+        && !raw_sym.contains('.')
+        && !raw_sym.contains(':')
+        && !raw_sym.contains('/')
+        && !raw_sym.contains('#')
+    {
+        format!("{sc}.{raw_sym}")
+    } else {
+        raw_sym.to_string()
+    };
+    let already_has_file = with_scope.contains('/')
+        || with_scope.contains('\\')
+        || crate::query::parse_slice_spec(&with_scope)
+            .is_some_and(|(fp, _)| fp.contains('.') || fp.contains('/') || fp.contains('\\'));
+    if let Some(fp) = file.filter(|f| !f.is_empty())
+        && !already_has_file
+    {
+        format!("{fp}:{with_scope}")
+    } else {
+        with_scope
+    }
+}
+
+fn dir_from_abs_file_spec(work_dir: &Path, spec: &str) -> Option<PathBuf> {
+    let (fpart, _) = crate::query::parse_slice_spec(spec)?;
+    let p = Path::new(fpart);
+    (p.is_absolute() && p.is_file()).then(|| p.parent().unwrap_or(work_dir).to_path_buf())
+}
+
 fn try_parse_context_opt(
     sub_args: &[String],
     k: &mut usize,
@@ -346,6 +411,14 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                 } else {
                     rem.push("-C".to_string());
                     rem.push(v.clone());
+                }
+            }
+            s if s.starts_with("-C") && s.len() > 2 => {
+                let v = &s[2..];
+                if rem.is_empty() || v.parse::<usize>().is_err() {
+                    cwd = Some(PathBuf::from(v));
+                } else {
+                    rem.push(s.to_string());
                 }
             }
             "--cwd" => {
@@ -685,7 +758,7 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
     let t0 = Instant::now();
 
     match sub {
-        "outline" | "map" | "symbols" => {
+        "outline" | "map" | "symbols" | "tree" | "overview" | "structure" => {
             let mut scope_arg: Option<String> = None;
             let mut max_depth: Option<usize> = None;
             let mut exported_only = false;
@@ -693,6 +766,7 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
             let mut token_budget: Option<usize> = None;
             let mut limit: Option<usize> = None;
             let (mut lang_mask, mut has_lang) = (u64::MAX, false);
+            let (mut ign_b, mut ign_a) = (0u32, 0u32);
             let mut end_opts = false;
             let mut k = 0usize;
             while k < sub_args.len() {
@@ -710,7 +784,21 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                         &mut limit,
                         &mut lang_mask,
                         &mut has_lang,
-                    ) {
+                    )
+                    .or_else(|| {
+                        try_parse_context_opt(sub_args, &mut k, "outline", &mut ign_b, &mut ign_a)
+                    })
+                    .or_else(|| {
+                        try_parse_str_flag(
+                            sub_args,
+                            &mut k,
+                            "outline",
+                            &["-f", "--file", "--path"],
+                            &["--file=", "--path="],
+                            "path",
+                            &mut scope_arg,
+                        )
+                    }) {
                         if let Err(c) = res {
                             return c;
                         }
@@ -779,10 +867,12 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
             });
             finish_query(res, est_raw, true, t0, DirectCmd::Outline)
         }
-        "def" | "defs" | "find" => {
+        "def" | "defs" | "find" | "search" | "lookup" | "symbol" | "sym" | "locate" => {
             let mut pos_args: Vec<&str> = Vec::new();
             let mut no_tests = false;
             let mut limit: Option<usize> = None;
+            let mut scope_opt: Option<String> = None;
+            let mut file_opt: Option<String> = None;
             let (mut lang_mask, mut has_lang) = (u64::MAX, false);
             let (mut ign_b, mut ign_a) = (0u32, 0u32);
             let mut end_opts = false;
@@ -805,6 +895,28 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                     )
                     .or_else(|| {
                         try_parse_context_opt(sub_args, &mut k, "def", &mut ign_b, &mut ign_a)
+                    })
+                    .or_else(|| {
+                        try_parse_str_flag(
+                            sub_args,
+                            &mut k,
+                            "def",
+                            &["-s", "--scope"],
+                            &["--scope="],
+                            "scope name",
+                            &mut scope_opt,
+                        )
+                    })
+                    .or_else(|| {
+                        try_parse_str_flag(
+                            sub_args,
+                            &mut k,
+                            "def",
+                            &["-f", "--file", "--path"],
+                            &["--file=", "--path="],
+                            "file or directory path",
+                            &mut file_opt,
+                        )
                     }) {
                         if let Err(c) = res {
                             return c;
@@ -831,7 +943,7 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                 eprintln!("zmap def: missing <symbol> argument");
                 return 2;
             }
-            let (syms, target_dir): (&[&str], PathBuf) = if pos_args.len() >= 2
+            let (raw_syms, mut target_dir): (&[&str], PathBuf) = if pos_args.len() >= 2
                 && let Some(&last) = pos_args.last()
                 && (work_dir.join(last).is_dir()
                     || (pos_args.len() == 2
@@ -842,22 +954,61 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
             {
                 (&pos_args[..pos_args.len() - 1], work_dir.join(last))
             } else {
-                (&pos_args[..], work_dir)
+                (&pos_args[..], work_dir.clone())
             };
+            let file_filter = if let Some(ref fp) = file_opt {
+                let cand = work_dir.join(fp);
+                if cand.is_dir() {
+                    target_dir = cand;
+                    None
+                } else {
+                    if Path::new(fp).is_absolute() && Path::new(fp).is_file() {
+                        target_dir = Path::new(fp).parent().unwrap_or(&work_dir).to_path_buf();
+                    }
+                    Some(fp.as_str())
+                }
+            } else {
+                None
+            };
+            let owned_syms: Vec<String> = raw_syms
+                .iter()
+                .map(|&s| qualify_with_scope_and_file(s, scope_opt.as_deref(), file_filter))
+                .collect();
+            if file_opt.is_none()
+                && let Some(d) =
+                    owned_syms.first().and_then(|s| dir_from_abs_file_spec(&work_dir, s))
+            {
+                target_dir = d;
+            }
+            let syms_refs: Vec<&str> = owned_syms.iter().map(String::as_str).collect();
+            let syms = syms_refs.as_slice();
             let qualified = syms.iter().any(|sym| {
                 sym.contains("::") || sym.contains(':') || sym.contains('.') || sym.contains('/')
             });
             let est_raw = 16_384usize.saturating_mul(syms.len()).min(98_304);
-            let res = execute_with_recovery(&target_dir, force_rebuild, |_ws, idx| {
+            let res = execute_with_recovery(&target_dir, force_rebuild, |ws, idx| {
                 if syms.len() == 1 {
-                    return run_def_ext(idx, syms[0], no_tests, lang_mask, limit, json, tty);
+                    let norm_sym = crate::query::normalize_query_for_ws(
+                        &ws.root,
+                        idx,
+                        Some(&work_dir),
+                        syms[0],
+                    );
+                    return run_def_ext(idx, &norm_sym, no_tests, lang_mask, limit, json, tty);
                 }
                 let mut any_found = false;
                 if json {
                     let mut merged = String::from("{\"definitions\":[");
                     let mut first_elem = true;
                     for &sym in syms {
-                        let (s, ok) = run_def_ext(idx, sym, no_tests, lang_mask, limit, true, tty)?;
+                        let norm_sym = crate::query::normalize_query_for_ws(
+                            &ws.root,
+                            idx,
+                            Some(&work_dir),
+                            sym,
+                        );
+                        let (s, ok) =
+                            run_def_ext(idx, &norm_sym, no_tests, lang_mask, limit, true, tty)?;
                         any_found |= ok;
                         if let Some(inner) = s
                             .strip_prefix("{\"definitions\":[")
@@ -876,8 +1027,14 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                 } else {
                     let mut combined = String::new();
                     for &sym in syms {
+                        let norm_sym = crate::query::normalize_query_for_ws(
+                            &ws.root,
+                            idx,
+                            Some(&work_dir),
+                            sym,
+                        );
                         let (s, ok) =
-                            run_def_ext(idx, sym, no_tests, lang_mask, limit, false, tty)?;
+                            run_def_ext(idx, &norm_sym, no_tests, lang_mask, limit, false, tty)?;
                         any_found |= ok;
                         combined.push_str(&s);
                     }
@@ -886,10 +1043,12 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
             });
             finish_query(res, est_raw, false, t0, DirectCmd::Def { qualified })
         }
-        "refs" | "callers" | "usages" => {
+        "refs" | "callers" | "usages" | "references" | "uses" => {
             let mut pos_args: Vec<&str> = Vec::new();
             let (mut callers_only, mut impls_only, mut no_tests) = (false, false, false);
             let mut limit: Option<usize> = None;
+            let mut scope_opt: Option<String> = None;
+            let mut file_opt: Option<String> = None;
             let (mut lang_mask, mut has_lang) = (u64::MAX, false);
             let (mut ign_b, mut ign_a) = (0u32, 0u32);
             let mut end_opts = false;
@@ -912,6 +1071,28 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                     )
                     .or_else(|| {
                         try_parse_context_opt(sub_args, &mut k, "refs", &mut ign_b, &mut ign_a)
+                    })
+                    .or_else(|| {
+                        try_parse_str_flag(
+                            sub_args,
+                            &mut k,
+                            "refs",
+                            &["-s", "--scope"],
+                            &["--scope="],
+                            "scope name",
+                            &mut scope_opt,
+                        )
+                    })
+                    .or_else(|| {
+                        try_parse_str_flag(
+                            sub_args,
+                            &mut k,
+                            "refs",
+                            &["-f", "--file", "--path"],
+                            &["--file=", "--path="],
+                            "file or directory path",
+                            &mut file_opt,
+                        )
                     }) {
                         if let Err(c) = res {
                             return c;
@@ -951,7 +1132,7 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                 eprintln!("zmap refs: missing <symbol> argument");
                 return 2;
             }
-            let (syms, target_dir): (&[&str], PathBuf) = if pos_args.len() >= 2
+            let (raw_syms, mut target_dir): (&[&str], PathBuf) = if pos_args.len() >= 2
                 && let Some(&last) = pos_args.last()
                 && (work_dir.join(last).is_dir()
                     || (pos_args.len() == 2
@@ -962,16 +1143,47 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
             {
                 (&pos_args[..pos_args.len() - 1], work_dir.join(last))
             } else {
-                (&pos_args[..], work_dir)
+                (&pos_args[..], work_dir.clone())
             };
+            let file_filter = if let Some(ref fp) = file_opt {
+                let cand = work_dir.join(fp);
+                if cand.is_dir() {
+                    target_dir = cand;
+                    None
+                } else {
+                    if Path::new(fp).is_absolute() && Path::new(fp).is_file() {
+                        target_dir = Path::new(fp).parent().unwrap_or(&work_dir).to_path_buf();
+                    }
+                    Some(fp.as_str())
+                }
+            } else {
+                None
+            };
+            let owned_syms: Vec<String> = raw_syms
+                .iter()
+                .map(|&s| qualify_with_scope_and_file(s, scope_opt.as_deref(), file_filter))
+                .collect();
+            if file_opt.is_none()
+                && let Some(d) =
+                    owned_syms.first().and_then(|s| dir_from_abs_file_spec(&work_dir, s))
+            {
+                target_dir = d;
+            }
+            let syms_refs: Vec<&str> = owned_syms.iter().map(String::as_str).collect();
+            let syms = syms_refs.as_slice();
             let qualified = syms.iter().any(|sym| {
                 sym.contains("::") || sym.contains(':') || sym.contains('.') || sym.contains('/')
             });
             let est_raw = 32_768usize.saturating_mul(syms.len()).min(131_072);
-            let res = execute_with_recovery(&target_dir, force_rebuild, |_ws, idx| {
+            let res = execute_with_recovery(&target_dir, force_rebuild, |ws, idx| {
                 if syms.len() == 1 {
                     let opts = RefsOpts {
-                        symbol: syms[0].to_string(),
+                        symbol: crate::query::normalize_query_for_ws(
+                            &ws.root,
+                            idx,
+                            Some(&work_dir),
+                            syms[0],
+                        ),
                         callers_only,
                         impls_only,
                         no_tests,
@@ -987,7 +1199,12 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                             merged.push(',');
                         }
                         let opts = RefsOpts {
-                            symbol: sym.to_string(),
+                            symbol: crate::query::normalize_query_for_ws(
+                                &ws.root,
+                                idx,
+                                Some(&work_dir),
+                                sym,
+                            ),
                             callers_only,
                             impls_only,
                             no_tests,
@@ -1003,7 +1220,12 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                     let mut combined = String::new();
                     for &sym in syms {
                         let opts = RefsOpts {
-                            symbol: sym.to_string(),
+                            symbol: crate::query::normalize_query_for_ws(
+                                &ws.root,
+                                idx,
+                                Some(&work_dir),
+                                sym,
+                            ),
                             callers_only,
                             impls_only,
                             no_tests,
@@ -1026,11 +1248,16 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
             });
             finish_query(res, est_raw, false, t0, DirectCmd::Refs { qualified })
         }
-        "impact" => {
+        "impact" | "blast" | "deps" | "dependents" => {
             let mut target: Option<String> = None;
             let mut extra_path: Option<PathBuf> = None;
+            let mut file_opt: Option<String> = None;
+            let mut scope_opt: Option<String> = None;
             let mut git_diff = false;
             let mut max_depth = 4usize;
+            let mut ign_limit: Option<usize> = None;
+            let (mut ign_lang, mut ign_has_lang) = (u64::MAX, false);
+            let (mut ign_b, mut ign_a) = (0u32, 0u32);
             let mut end_opts = false;
             let mut k = 0usize;
             while k < sub_args.len() {
@@ -1041,9 +1268,52 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                     continue;
                 }
                 if !end_opts {
+                    if let Some(res) = try_parse_limit_or_lang(
+                        sub_args,
+                        &mut k,
+                        "impact",
+                        &mut ign_limit,
+                        &mut ign_lang,
+                        &mut ign_has_lang,
+                    )
+                    .or_else(|| {
+                        try_parse_context_opt(sub_args, &mut k, "impact", &mut ign_b, &mut ign_a)
+                    })
+                    .or_else(|| {
+                        try_parse_str_flag(
+                            sub_args,
+                            &mut k,
+                            "impact",
+                            &["-f", "--file", "--path"],
+                            &["--file=", "--path="],
+                            "file or directory path",
+                            &mut file_opt,
+                        )
+                    })
+                    .or_else(|| {
+                        try_parse_str_flag(
+                            sub_args,
+                            &mut k,
+                            "impact",
+                            &["-s", "--scope"],
+                            &["--scope="],
+                            "scope name",
+                            &mut scope_opt,
+                        )
+                    }) {
+                        if let Err(c) = res {
+                            return c;
+                        }
+                        k += 1;
+                        continue;
+                    }
                     match cur {
                         "--git-diff" => {
                             git_diff = true;
+                            k += 1;
+                            continue;
+                        }
+                        "--no-tests" => {
                             k += 1;
                             continue;
                         }
@@ -1082,6 +1352,22 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                 }
                 k += 1;
             }
+            if target.is_none()
+                && let Some(ref fp) = file_opt
+            {
+                if git_diff && work_dir.join(fp).is_dir() {
+                    extra_path = Some(work_dir.join(fp));
+                } else {
+                    target = Some(fp.clone());
+                }
+            }
+            let impact_file_filter = file_opt
+                .as_deref()
+                .filter(|fp| !work_dir.join(fp).is_dir() && target.as_deref() != Some(*fp));
+            if let Some(t) = target.take() {
+                target =
+                    Some(qualify_with_scope_and_file(&t, scope_opt.as_deref(), impact_file_filter));
+            }
             if target.is_none() && !git_diff {
                 maybe_record_cli_error();
                 eprintln!("zmap impact: provide <symbol_or_file> or --git-diff");
@@ -1094,6 +1380,10 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                 && Path::new(tgt).is_file()
             {
                 Path::new(tgt).parent().unwrap_or(&work_dir).to_path_buf()
+            } else if let Some(ref tgt) = target
+                && let Some(d) = dir_from_abs_file_spec(&work_dir, tgt)
+            {
+                d
             } else {
                 work_dir.clone()
             };
@@ -1103,9 +1393,14 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
             });
             finish_query(res, 49_152, false, t0, DirectCmd::Impact)
         }
-        "slice" | "show" | "view" => {
+        "slice" | "show" | "view" | "read" | "body" => {
             let mut pos_args: Vec<&str> = Vec::new();
             let (mut pad_before, mut pad_after) = (0u32, 0u32);
+            let mut scope_opt: Option<String> = None;
+            let mut file_opt: Option<String> = None;
+            let mut lines_opt: Option<String> = None;
+            let mut ign_limit: Option<usize> = None;
+            let (mut ign_lang, mut ign_has_lang) = (u64::MAX, false);
             let mut end_opts = false;
             let mut k = 0usize;
             while k < sub_args.len() {
@@ -1122,10 +1417,57 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                         "slice",
                         &mut pad_before,
                         &mut pad_after,
-                    ) {
+                    )
+                    .or_else(|| {
+                        try_parse_limit_or_lang(
+                            sub_args,
+                            &mut k,
+                            "slice",
+                            &mut ign_limit,
+                            &mut ign_lang,
+                            &mut ign_has_lang,
+                        )
+                    })
+                    .or_else(|| {
+                        try_parse_str_flag(
+                            sub_args,
+                            &mut k,
+                            "slice",
+                            &["-s", "--scope"],
+                            &["--scope="],
+                            "scope name",
+                            &mut scope_opt,
+                        )
+                    })
+                    .or_else(|| {
+                        try_parse_str_flag(
+                            sub_args,
+                            &mut k,
+                            "slice",
+                            &["-f", "--file", "--path"],
+                            &["--file=", "--path="],
+                            "file path",
+                            &mut file_opt,
+                        )
+                    })
+                    .or_else(|| {
+                        try_parse_str_flag(
+                            sub_args,
+                            &mut k,
+                            "slice",
+                            &["-L", "--lines", "--line"],
+                            &["--lines=", "--line="],
+                            "line or range",
+                            &mut lines_opt,
+                        )
+                    }) {
                         if let Err(c) = res {
                             return c;
                         }
+                        k += 1;
+                        continue;
+                    }
+                    if s == "--no-tests" {
                         k += 1;
                         continue;
                     }
@@ -1138,12 +1480,12 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                 pos_args.push(s);
                 k += 1;
             }
-            if pos_args.is_empty() {
+            if pos_args.is_empty() && file_opt.is_none() {
                 maybe_record_cli_error();
                 eprintln!("zmap slice: missing <symbol | file:symbol | file:start-end> argument");
                 return 2;
             }
-            let (specs, extra_path): (&[&str], Option<PathBuf>) = if pos_args.len() >= 2
+            let (raw_specs, mut extra_path): (&[&str], Option<PathBuf>) = if pos_args.len() >= 2
                 && let Some(&last) = pos_args.last()
                 && (work_dir.join(last).is_dir()
                     || (pos_args.len() == 2
@@ -1156,6 +1498,51 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
             } else {
                 (&pos_args[..], None)
             };
+            let file_filter = if let Some(ref fp) = file_opt {
+                let cand = work_dir.join(fp);
+                if cand.is_dir() && !raw_specs.is_empty() {
+                    extra_path = Some(cand);
+                    None
+                } else {
+                    Some(fp.as_str())
+                }
+            } else {
+                None
+            };
+            let owned_specs: Vec<String> = if raw_specs.is_empty() {
+                let fp = file_opt.as_deref().unwrap_or("");
+                if let Some(ref rng) = lines_opt {
+                    vec![format!("{fp}:{rng}")]
+                } else {
+                    vec![fp.to_string()]
+                }
+            } else {
+                raw_specs
+                    .iter()
+                    .map(|&sp| {
+                        let base = if let Some(ref rng) = lines_opt
+                            && !sp.contains(':')
+                            && !sp.contains('#')
+                        {
+                            format!("{sp}:{rng}")
+                        } else {
+                            qualify_with_scope_and_file(sp, scope_opt.as_deref(), file_filter)
+                        };
+                        if let Some(sc) = scope_opt.as_deref().filter(|s| !s.is_empty())
+                            && let Some((fpart, sympart)) = crate::query::parse_slice_spec(&base)
+                            && !sympart.contains('.')
+                            && !sympart.contains("::")
+                            && !sympart.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+                        {
+                            format!("{fpart}:{sc}.{sympart}")
+                        } else {
+                            base
+                        }
+                    })
+                    .collect()
+            };
+            let specs_refs: Vec<&str> = owned_specs.iter().map(String::as_str).collect();
+            let specs = specs_refs.as_slice();
             let target_dir = if let Some(ep) = extra_path {
                 ep
             } else if let Some((fpart, _)) = crate::query::parse_slice_spec(specs[0])

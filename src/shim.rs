@@ -37,12 +37,64 @@ pub(crate) fn run_shim(kind: ShimKind, raw_args: &[String]) -> i32 {
         return exec_fallback(kind, raw_args).unwrap_or(127);
     }
     crate::self_update::maybe_spawn_background_autoupdate();
+    if let Some(rc) = maybe_handle_shim_version_or_help(kind, raw_args) {
+        return rc;
+    }
     match kind {
         ShimKind::Ctags => run_ctags_or_etags(false, raw_args),
         ShimKind::Etags => run_ctags_or_etags(true, raw_args),
         ShimKind::Readtags => run_readtags(raw_args),
         ShimKind::AstGrep => run_ast_grep(raw_args),
     }
+}
+
+fn maybe_handle_shim_version_or_help(kind: ShimKind, raw_args: &[String]) -> Option<i32> {
+    let mut ask_ver = false;
+    let mut ask_help = false;
+    for a in raw_args.iter().map(String::as_str) {
+        if a == "--" {
+            break;
+        }
+        match a {
+            "-V" | "--version" => ask_ver = true,
+            "-v" if matches!(kind, ShimKind::Readtags) => ask_ver = true,
+            "-h" | "--help" => ask_help = true,
+            _ => {}
+        }
+    }
+    if !ask_ver && !ask_help {
+        return None;
+    }
+    if find_real_tool(kind).is_some() {
+        return Some(fallback_or_err(kind, raw_args));
+    }
+    const VER: &str = env!("CARGO_PKG_VERSION");
+    if ask_ver {
+        match kind {
+            ShimKind::Ctags => println!(
+                "Universal Ctags 6.1.0 (ZenMap zmap {VER} shim, +json +output-format +xpath)"
+            ),
+            ShimKind::Etags => println!("etags (ZenMap zmap {VER} shim)"),
+            ShimKind::Readtags => println!("readtags (Universal Ctags / ZenMap zmap {VER} shim)"),
+            ShimKind::AstGrep => println!("ast-grep 0.35.0 (ZenMap zmap {VER} structural shim)"),
+        }
+    } else {
+        match kind {
+            ShimKind::Ctags | ShimKind::Etags => println!(
+                "Usage: {} [-R] [-e] [-x] [-n|-N] [-a] [-u] [-f <file>|-] [--output-format=json|u-ctags|etags|xref] [--languages=...] [path...]",
+                if matches!(kind, ShimKind::Etags) { "etags" } else { "ctags" }
+            ),
+            ShimKind::Readtags => {
+                println!("Usage: readtags [-t <tags>|-] [-e] [-n] [-p] [-i] (-l | [-] <name>...)")
+            }
+            ShimKind::AstGrep => {
+                println!(
+                    "Usage: ast-grep [run] -p <pattern> [-l <lang>] [--json[=compact|pretty|stream]] [path...]"
+                )
+            }
+        }
+    }
+    Some(0)
 }
 
 fn normalize_shim_path(raw: &str) -> String {

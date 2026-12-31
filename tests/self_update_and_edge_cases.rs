@@ -550,4 +550,66 @@ fn round_two_telemetry_security_scanner_and_slice_regressions() {
         assert_eq!(sg_miss.status.code(), Some(1));
         assert_eq!(String::from_utf8_lossy(&sg_miss.stdout), "[]\n");
     }
+
+    // 8. `--scope <Type>`, `--file <path>`, `--lines <start-end>`, `-C<dir>`, and aliases (`search`, `read`)!
+    {
+        let sc_def = Command::new(zmap_bin())
+            .env("ZMAP_CACHE_DIR", &cache)
+            .args([
+                &format!("-C{}", repo.display()),
+                "search",
+                "onSave",
+                "--scope",
+                "Panel",
+                "--file",
+                "src/View.tsx",
+                "--no-tests",
+                "-n",
+                "5",
+            ])
+            .output()
+            .unwrap();
+        assert!(sc_def.status.success(), "stderr={}", String::from_utf8_lossy(&sc_def.stderr));
+        assert!(String::from_utf8_lossy(&sc_def.stdout).contains("onSave"));
+
+        let sc_slice = Command::new(zmap_bin())
+            .env("ZMAP_CACHE_DIR", &cache)
+            .args(["-C", repo.to_str().unwrap(), "read", "-f", "src/View.tsx", "-L", "3-5"])
+            .output()
+            .unwrap();
+        assert!(sc_slice.status.success());
+        assert!(String::from_utf8_lossy(&sc_slice.stdout).contains("export class Panel"));
+
+        // `Type::method --file <abs_path>` & positional `<abs_path>:Type::method` from OUTSIDE the repo!
+        let abs_view = repo.join("src/View.tsx");
+        let abs_def = Command::new(zmap_bin())
+            .current_dir(scratch.path())
+            .env("ZMAP_CACHE_DIR", &cache)
+            .args(["def", &format!("{}:Panel::onSave", abs_view.display())])
+            .output()
+            .unwrap();
+        assert!(abs_def.status.success());
+        assert!(String::from_utf8_lossy(&abs_def.stdout).contains("onSave"));
+
+        let abs_flag_def = Command::new(zmap_bin())
+            .current_dir(scratch.path())
+            .env("ZMAP_CACHE_DIR", &cache)
+            .args(["def", "Panel::onSave", "--file", abs_view.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(abs_flag_def.status.success());
+        assert!(String::from_utf8_lossy(&abs_flag_def.stdout).contains("onSave"));
+
+        // Standalone `--version` & `--help` on shims when NO upstream binary exists in PATH!
+        let iso_bin = scratch.path().join("iso-shims");
+        fs::create_dir_all(&iso_bin).unwrap();
+        for name in ["ctags", "ast-grep"] {
+            let dst = iso_bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+            fs::copy(zmap_bin(), &dst).unwrap();
+            let ver = Command::new(&dst).env("PATH", &iso_bin).arg("--version").output().unwrap();
+            assert!(ver.status.success(), "{name} --version failed without upstream binary");
+            let hlp = Command::new(&dst).env("PATH", &iso_bin).arg("--help").output().unwrap();
+            assert!(hlp.status.success(), "{name} --help failed without upstream binary");
+        }
+    }
 }

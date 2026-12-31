@@ -1156,6 +1156,29 @@ fn wd_prefix_slash(ws_root: &Path, work_dir: Option<&Path>) -> Option<String> {
     (!trimmed.is_empty()).then(|| format!("{trimmed}/"))
 }
 
+pub(crate) fn normalize_query_for_ws(
+    ws_root: &Path,
+    idx: &MappedIndex,
+    work_dir: Option<&Path>,
+    q: &str,
+) -> String {
+    if let Some((fpart, rhs)) = parse_slice_spec(q)
+        && looks_like_file_path(fpart)
+    {
+        let (norm, wd_cand) = normalize_user_rel_path(ws_root, work_dir, fpart);
+        if let Some(ref wdc) = wd_cand
+            && !wdc.is_empty()
+            && idx.find_exact_file_id(wdc).ok().flatten().is_some()
+        {
+            return format!("{wdc}:{rhs}");
+        }
+        if !norm.is_empty() {
+            return format!("{norm}:{rhs}");
+        }
+    }
+    q.to_string()
+}
+
 fn looks_like_file_path(s: &str) -> bool {
     s.contains('/') || s.contains('\\') || crate::model::Lang::from_path(Path::new(s)).is_some()
 }
@@ -1237,7 +1260,9 @@ pub fn run_impact_in_dir(
         }
     }
 
-    if let Some(tgt) = &opts.target {
+    if let Some(raw_tgt) = &opts.target {
+        let norm_tgt = normalize_query_for_ws(&ws.root, idx, work_dir, raw_tgt);
+        let tgt = norm_tgt.as_str();
         let matched_fids = resolve_query_file_ids(&ws.root, idx, work_dir, tgt)?;
         if !matched_fids.is_empty() {
             for fid in matched_fids {
