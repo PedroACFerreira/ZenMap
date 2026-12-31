@@ -682,3 +682,250 @@ fn v015_non_git_multipath_subdir_filters_and_dir_impact() {
         "expected exactly 1 cold build across all subpath queries on non-git workspace: {stats_json}"
     );
 }
+
+#[test]
+fn v016_telemetry_driven_budgets_enums_refs_slices_and_ast_grep_scan() {
+    let dir = TestScratchDir::new("v016_telemetry");
+    let ws = dir.path().join("proj");
+    let cache = dir.path().join("cache");
+    fs::create_dir_all(ws.join("src")).unwrap();
+
+    fs::write(
+        ws.join("src/types.rs"),
+        "pub const MAX_CACHE_LIMIT: usize = 4096;\n\
+         pub enum TelemetryKind {\n\
+             Outline,\n\
+             Slice { found: bool },\n\
+         }\n\
+         pub enum OtherEnum {\n\
+             Outline,\n\
+         }\n\
+         pub struct StatsLedger {\n\
+             pub total_queries: u64,\n\
+             // fake_comment_field should never match\n\
+             pub warm_hits: u64,\n\
+         }\n\
+         impl StatsLedger {\n\
+             pub fn open_ledger() -> Self {\n\
+                 Self { total_queries: 0, warm_hits: 0 }\n\
+             }\n\
+             pub fn lookup_entry(&self, text: &str) -> usize {\n\
+                 text.len() + MAX_CACHE_LIMIT\n\
+             }\n\
+         }\n\
+         macro_rules! emit_json {\n\
+             ($x:expr) => { $x };\n\
+         }\n",
+    )
+    .unwrap();
+
+    fs::write(
+        ws.join("src/caller.rs"),
+        "use crate::types::{MAX_CACHE_LIMIT, OtherEnum, StatsLedger, TelemetryKind};\n\
+         pub fn run_pipeline(buf: &[u8]) -> usize {\n\
+             let _k = TelemetryKind::Slice { found: true };\n\
+             let _o = OtherEnum::Outline;\n\
+             let _slice_noise = buf.iter().count();\n\
+             let s = StatsLedger::open_ledger();\n\
+             emit_json!(s.lookup_entry(\"hi\")) + MAX_CACHE_LIMIT\n\
+         }\n\
+         pub fn helper_slice(v: &[u8]) -> &[u8] {\n\
+             &v[..]\n\
+         }\n\
+         pub fn call_lower_slice(x: &Helper) {\n\
+             x.slice();\n\
+         }\n\
+         pub struct Helper;\n\
+         impl Helper { pub fn slice(&self) {} }\n",
+    )
+    .unwrap();
+
+    fs::write(
+        ws.join("src/poly.py"),
+        "from enum import Enum\nclass Color(Enum):\n    Red = 1\n    Blue = 2\ndef paint() -> Color:\n    return Color.Red\n",
+    )
+    .unwrap();
+
+    fs::write(
+        ws.join("src/mode.ts"),
+        "export enum RunMode { Fast = 'fast', Safe = 'safe' }\n\
+         export function pickMode(): RunMode { return RunMode.Fast; }\n",
+    )
+    .unwrap();
+
+    Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .args(["--telemetry", "on"])
+        .output()
+        .unwrap();
+
+    // 1. Pre-subcommand flags (`zmap --budget 1500 outline src`) + default outline hides enum variants
+    let pre_out = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .current_dir(&ws)
+        .args(["--budget", "1500", "outline", "src"])
+        .output()
+        .unwrap();
+    assert!(pre_out.status.success(), "stderr: {}", String::from_utf8_lossy(&pre_out.stderr));
+    let out_txt = String::from_utf8_lossy(&pre_out.stdout);
+    assert!(
+        out_txt.contains("TelemetryKind") && !out_txt.contains("Outline,"),
+        "default outline should stay compact without enum variant spam:\n{out_txt}"
+    );
+
+    // 2. Enum variants across Rust, Python, TypeScript + non-call refs without lowercase `.slice()` false positives!
+    for q in [
+        "TelemetryKind::Slice",
+        "Color.Red",
+        "RunMode.Fast",
+        "crate::caller::run_pipeline",
+        "crate::run_pipeline",
+        "self.lookup_entry",
+        "Self::open_ledger",
+        "StatsLedger::lookup_entry()",
+        "emit_json!",
+        "StatsLedger::total_queries",
+        "StatsLedger.warm_hits",
+    ] {
+        let r = Command::new(zmap_bin())
+            .env("ZMAP_CACHE_DIR", &cache)
+            .current_dir(&ws)
+            .args(["def", q])
+            .output()
+            .unwrap();
+        assert!(
+            r.status.success(),
+            "def {q} failed (rc={:?}): {}{}",
+            r.status.code(),
+            String::from_utf8_lossy(&r.stdout),
+            String::from_utf8_lossy(&r.stderr)
+        );
+    }
+    // Comment words or nonexistent fields on real structs MUST still fail with exit 1!
+    for bad in ["StatsLedger::fake_comment_field", "StatsLedger.nonexistent_xyz"] {
+        let r = Command::new(zmap_bin())
+            .env("ZMAP_CACHE_DIR", &cache)
+            .current_dir(&ws)
+            .args(["def", bad])
+            .output()
+            .unwrap();
+        assert_eq!(r.status.code(), Some(1), "def {bad} must fail!");
+    }
+
+    // Qualified enum variant callers: finds `TelemetryKind::Slice`, NEVER `x.slice()`!
+    let cal_var = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .current_dir(&ws)
+        .args(["callers", "TelemetryKind::Slice"])
+        .output()
+        .unwrap();
+    assert!(cal_var.status.success());
+    let cal_var_txt = String::from_utf8_lossy(&cal_var.stdout);
+    assert!(
+        cal_var_txt.contains("run_pipeline") && !cal_var_txt.contains("call_lower_slice"),
+        "qualified enum variant leaked lowercase .slice() call:\n{cal_var_txt}"
+    );
+
+    // Sibling enum disambiguation: `TelemetryKind::Outline` has 0 callers even though `OtherEnum::Outline` is used!
+    let cal_other = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .current_dir(&ws)
+        .args(["callers", "TelemetryKind::Outline"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        cal_other.status.code(),
+        Some(1),
+        "TelemetryKind::Outline must not match OtherEnum::Outline: {}",
+        String::from_utf8_lossy(&cal_other.stdout)
+    );
+
+    // Constant & Python/TS enum member callers!
+    for q in ["MAX_CACHE_LIMIT", "Color.Red", "RunMode.Fast"] {
+        let cr = Command::new(zmap_bin())
+            .env("ZMAP_CACHE_DIR", &cache)
+            .current_dir(&ws)
+            .args(["callers", q])
+            .output()
+            .unwrap();
+        assert!(cr.status.success(), "callers {q} failed!");
+    }
+
+    // 3. Cross-file imported symbol slice (`src/caller.rs:open_ledger`), field slice (`StatsLedger::total_queries`),
+    // and `<citing_code>` `1:4:src/types.rs`!
+    for sp in ["src/caller.rs:open_ledger", "StatsLedger::total_queries", "1:4:src/types.rs"] {
+        let sr = Command::new(zmap_bin())
+            .env("ZMAP_CACHE_DIR", &cache)
+            .current_dir(&ws)
+            .args(["slice", sp])
+            .output()
+            .unwrap();
+        assert!(sr.status.success(), "slice {sp} failed!");
+    }
+    let bad_sl = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .current_dir(&ws)
+        .args(["slice", "src/poly.py:open_ledger"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        bad_sl.status.code(),
+        Some(1),
+        "unreferenced symbol in another file must still return exit 1"
+    );
+
+    // 4. Universal `--budget` across `def`, `refs`, `impact`, `slice`, and `files` (valid JSON!)
+    for args in [
+        &["def", "--budget", "40", "--json", "Outline"][..],
+        &["refs", "--budget", "30", "--json", "MAX_CACHE_LIMIT"][..],
+        &["impact", "--budget", "30", "--json", "MAX_CACHE_LIMIT"][..],
+        &["slice", "--budget", "15", "--json", "run_pipeline"][..],
+        &["files", "--budget", "15", "--json"][..],
+    ] {
+        let br = Command::new(zmap_bin())
+            .env("ZMAP_CACHE_DIR", &cache)
+            .current_dir(&ws)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(br.status.success(), "budget {:?} failed: {:?}", args, br);
+        let j = String::from_utf8_lossy(&br.stdout);
+        assert!(j.starts_with('{') && j.ends_with("}\n"), "invalid JSON for {:?}: {j}", args);
+    }
+
+    // 5. `ast-grep` wrapper: warm `.zmi` Tier-1 lookup + `ast-grep scan --inline-rules` zero-match exit 0!
+    let shim_dir = dir.path().join("shims");
+    fs::create_dir_all(&shim_dir).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(zmap_bin(), shim_dir.join("ast-grep")).unwrap();
+    #[cfg(unix)]
+    {
+        let ag_decl = Command::new(shim_dir.join("ast-grep"))
+            .env("ZMAP_CACHE_DIR", &cache)
+            .env("ZMAP_NO_GREP_FOR_TEST", "1")
+            .current_dir(&ws)
+            .args(["run", "-p", "fn nonexistent_decl_xyz($$$)", "-l", "rust", "--json=compact"])
+            .output()
+            .unwrap();
+        assert_eq!(ag_decl.status.code(), Some(1));
+        assert_eq!(String::from_utf8_lossy(&ag_decl.stdout), "[]\n");
+
+        let ag_scan_empty = Command::new(shim_dir.join("ast-grep"))
+            .env("ZMAP_CACHE_DIR", &cache)
+            .env("ZMAP_NO_GREP_FOR_TEST", "1")
+            .current_dir(&ws)
+            .args([
+                "scan",
+                "--inline-rules",
+                "id: t\nlanguage: rust\nrule:\n  pattern: nonexistent_scan_token_xyz($$$)\n",
+                "--json=compact",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(ag_scan_empty.status.code(), Some(0), "ast-grep scan must exit 0 on 0 matches!");
+        assert_eq!(String::from_utf8_lossy(&ag_scan_empty.stdout), "[]\n");
+    }
+
+    let st = fs::read_to_string(cache.join("stats.json")).unwrap();
+    assert!(st.contains("\"cli_errors\":0,"), "unexpected cli_errors in ledger: {st}");
+}

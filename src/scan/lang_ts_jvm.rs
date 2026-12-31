@@ -9,7 +9,7 @@ use crate::{
         PendingMeta,
         lang_brace::{
             ExtractCtx, LocalSet, ScopeFrame, ScopeStack, collect_param_locals,
-            is_non_call_keyword, scan_body_calls, scan_stmt_calls,
+            emit_brace_enum_variants, is_non_call_keyword, scan_body_calls, scan_stmt_calls,
         },
         lex::{LexScratch, TKind, TOK_FLAG_FAT_ARROW, Tok},
         push_http_route, scan_params_to_body, skip_angles, skip_to_semi,
@@ -868,6 +868,17 @@ pub(in crate::scan) fn extract_ts_js(ctx: &mut ExtractCtx<'_>) {
                                 });
                                 i = q + 1;
                             } else {
+                                if kind == SymKind::Enum {
+                                    emit_brace_enum_variants(
+                                        ctx,
+                                        sp,
+                                        q,
+                                        cb,
+                                        false,
+                                        SYM_FLAG_EXPORTED,
+                                        false,
+                                    );
+                                }
                                 i = cb + 1;
                             }
                         } else {
@@ -1900,6 +1911,15 @@ pub(in crate::scan) fn extract_java(ctx: &mut ExtractCtx<'_>) {
                         });
                         if kind == SymKind::Enum {
                             let ce = skip_to_semi(ctx.lex, q + 1, cb);
+                            emit_brace_enum_variants(
+                                ctx,
+                                sp,
+                                q,
+                                cb,
+                                true,
+                                SYM_FLAG_EXPORTED,
+                                is_test,
+                            );
                             locals.clear();
                             scan_body_calls(ctx, u32::MAX, q, ce, is_test, &mut locals);
                             i = if ce < cb && toks[ce].kind == TKind::Semi { ce + 1 } else { cb };
@@ -2168,6 +2188,9 @@ pub(in crate::scan) fn extract_solidity(ctx: &mut ExtractCtx<'_>) {
                         }
                         let sig_end =
                             toks[(q - 1).max(i + 1)].off + toks[(q - 1).max(i + 1)].len as u32;
+                        let sol_enum_cb =
+                            (kind == SymKind::Enum && q < n && toks[q].kind == TKind::LBrace)
+                                .then(|| ctx.lex.close_of(q).unwrap_or(q));
                         i = ctx
                             .emit_callable(
                                 fname,
@@ -2187,6 +2210,18 @@ pub(in crate::scan) fn extract_solidity(ctx: &mut ExtractCtx<'_>) {
                             )
                             .max(i + 2)
                             .min(n);
+                        if let Some(ecb) = sol_enum_cb {
+                            let esp = ctx.out.push_bytes(fname);
+                            emit_brace_enum_variants(
+                                ctx,
+                                esp,
+                                q,
+                                ecb,
+                                false,
+                                SYM_FLAG_EXPORTED,
+                                false,
+                            );
+                        }
                     }
                     b"type"
                         if i + 3 < n

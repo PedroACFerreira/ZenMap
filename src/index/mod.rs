@@ -132,6 +132,13 @@ fn is_scratch_like_path(p: &Path) -> bool {
         || lc.contains("\\.worktrees\\")
         || lc.contains("/worktrees/")
         || lc.contains("\\worktrees\\")
+        || lc.contains("/.cursor/")
+        || lc.contains("\\.cursor\\")
+        || lc.contains("/.claude/")
+        || lc.contains("\\.claude\\")
+        || lc.contains("/.codex/")
+        || lc.contains("\\.codex\\")
+        || lc.contains("/agent-tools/")
 }
 
 const DIRS_MAGIC: &[u8; 8] = b"ZMAPDIR9";

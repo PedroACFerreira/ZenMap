@@ -13,8 +13,9 @@ use crate::{
     },
     query::{
         ImpactOpts, OutlineExtra, OutlineOpts, RefsOpts, parse_kind_mask, parse_lang_mask,
-        resolve_outline_scopes, run_def_filtered, run_files, run_impact_in_dir,
-        run_outline_with_extra, run_refs_with_site_filter, run_slice_in_dir_padded,
+        resolve_outline_scopes, run_def_filtered_budget, run_files, run_impact_in_dir_budget,
+        run_outline_with_extra, run_refs_with_site_filter_budget, run_slice_in_dir_budget,
+        try_find_enclosing_field_def,
     },
     self_update::{maybe_spawn_background_autoupdate, run_autoupdate_cli, run_update_cli},
     shim::run_shim,
@@ -32,11 +33,11 @@ zmap — Sub-5ms structural codebase map, call-graph refs, blast-radius impact &
 
 USAGE:
   zmap outline [path...] [--depth N] [--exported] [--budget <tokens>] [-k <kind>] [-l <lang>] [-n N] [--json]
-  zmap def <symbol>... [--scope <Type>] [-f <file>] [-k <kind>] [-l <lang>] [-i] [-n N] [--no-tests] [--json]
-  zmap refs <symbol>... [--scope <Type>] [--callers] [--impls] [--no-tests] [-l <lang>] [-n N] [--json]
-  zmap impact [<symbol_or_file>] [--git-diff] [--depth N] [--json]
-  zmap slice <file:symbol_or_line>... [-C N] [--scope <Type>] [-f <file>] [-L <start-end>] [--json]
-  zmap files [path...] [-l <lang>] [--no-tests] [-i] [-n N] [--json]
+  zmap def <symbol>... [--scope <Type>] [-f <file>] [-k <kind>] [-l <lang>] [-i] [-n N] [--budget <tokens>] [--no-tests] [--json]
+  zmap refs <symbol>... [--scope <Type>] [--callers] [--impls] [--no-tests] [-l <lang>] [-n N] [--budget <tokens>] [--json]
+  zmap impact [<symbol_or_file>] [--git-diff] [--depth N] [--budget <tokens>] [--json]
+  zmap slice <file:symbol_or_line>... [-C N] [--scope <Type>] [-f <file>] [-L <start-end>] [--budget <tokens>] [--json]
+  zmap files [path...] [-l <lang>] [--no-tests] [-i] [-n N] [--budget <tokens>] [--json]
 
 MANAGEMENT & DIAGNOSTICS:
   zmap --update [--check] [--force]      Self-update from GitHub Releases (SHA-256 verified)
@@ -985,55 +986,114 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
         return write_stdout(HELP_TEXT);
     }
 
+    let is_known_sub_tok = |s: &str| {
+        matches!(
+            s,
+            "outline"
+                | "map"
+                | "symbols"
+                | "tree"
+                | "overview"
+                | "structure"
+                | "def"
+                | "defs"
+                | "find"
+                | "search"
+                | "lookup"
+                | "symbol"
+                | "sym"
+                | "locate"
+                | "refs"
+                | "callers"
+                | "who-calls"
+                | "incoming"
+                | "impls"
+                | "implementations"
+                | "subtypes"
+                | "usages"
+                | "references"
+                | "uses"
+                | "impact"
+                | "blast"
+                | "deps"
+                | "dependents"
+                | "slice"
+                | "show"
+                | "view"
+                | "read"
+                | "body"
+                | "snippet"
+                | "extract"
+                | "inspect"
+                | "files"
+                | "ls"
+                | "list-files"
+                | "index"
+                | "build"
+                | "warm"
+                | "sig"
+                | "sigs"
+                | "signatures"
+        )
+    };
+    if rem[0].starts_with('-') {
+        let mut fi = 0usize;
+        while fi < rem.len() && rem[fi].starts_with('-') {
+            let tok = rem[fi].as_str();
+            if tok == "--" {
+                break;
+            }
+            let takes_val = matches!(
+                tok,
+                "-d" | "--depth"
+                    | "--max-depth"
+                    | "--maxdepth"
+                    | "-b"
+                    | "--budget"
+                    | "--tokens"
+                    | "--max-tokens"
+                    | "--token-budget"
+                    | "-l"
+                    | "--lang"
+                    | "--language"
+                    | "-k"
+                    | "--kind"
+                    | "-t"
+                    | "--type"
+                    | "-n"
+                    | "--limit"
+                    | "--max-count"
+                    | "--max"
+                    | "--top"
+                    | "--head"
+                    | "-f"
+                    | "--file"
+                    | "--path"
+                    | "-s"
+                    | "--scope"
+                    | "-L"
+                    | "--lines"
+                    | "--line"
+                    | "--range"
+                    | "-C"
+                    | "-A"
+                    | "-B"
+                    | "--context"
+            );
+            fi += if takes_val { 2 } else { 1 };
+        }
+        if fi > 0
+            && fi < rem.len()
+            && is_known_sub_tok(rem[fi].as_str())
+            && !work_dir.join(&rem[fi]).exists()
+        {
+            let promoted = rem.remove(fi);
+            rem.insert(0, promoted);
+        }
+    }
+
     let raw_sub = rem[0].as_str();
-    let is_known_sub = matches!(
-        raw_sub,
-        "outline"
-            | "map"
-            | "symbols"
-            | "tree"
-            | "overview"
-            | "structure"
-            | "def"
-            | "defs"
-            | "find"
-            | "search"
-            | "lookup"
-            | "symbol"
-            | "sym"
-            | "locate"
-            | "refs"
-            | "callers"
-            | "who-calls"
-            | "incoming"
-            | "impls"
-            | "implementations"
-            | "subtypes"
-            | "usages"
-            | "references"
-            | "uses"
-            | "impact"
-            | "blast"
-            | "deps"
-            | "dependents"
-            | "slice"
-            | "show"
-            | "view"
-            | "read"
-            | "body"
-            | "snippet"
-            | "extract"
-            | "inspect"
-            | "files"
-            | "ls"
-            | "list-files"
-            | "index"
-            | "build"
-            | "warm"
-            | "sig"
-            | "sigs"
-            | "signatures"
-    );
+    let is_known_sub = is_known_sub_tok(raw_sub);
     let (sub, sub_args): (&str, &[String]) = if is_known_sub {
         if matches!(raw_sub, "sig" | "sigs" | "signatures") {
             let resolved = if let Some(first_arg) = rem[1..].iter().find(|a| !a.starts_with('-'))
@@ -1219,6 +1279,7 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
             let mut exported_only = false;
             let mut ignore_case = false;
             let mut limit: Option<usize> = None;
+            let mut token_budget: Option<usize> = None;
             let mut scope_opt: Option<String> = None;
             let mut file_opt: Option<String> = None;
             let (mut lang_mask, mut has_lang) = (u64::MAX, false);
@@ -1253,6 +1314,7 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                             &mut has_lang,
                         )
                     })
+                    .or_else(|| try_parse_budget_opt(sub_args, &mut k, "def", &mut token_budget))
                     .or_else(|| {
                         try_parse_context_opt(sub_args, &mut k, "def", &mut ign_b, &mut ign_a)
                     })
@@ -1363,14 +1425,12 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
             });
             let est_raw = 16_384usize.saturating_mul(syms.len()).min(98_304);
             let res = execute_with_recovery(&target_dir, force_rebuild, |ws, idx| {
-                if syms.len() == 1 {
-                    let norm_sym = crate::query::normalize_query_for_ws(
-                        &ws.root,
-                        idx,
-                        Some(&work_dir),
-                        syms[0],
-                    );
-                    return run_def_filtered(
+                let eval_one = |sym: &str,
+                                as_json: bool|
+                 -> Result<(String, bool), IndexCorruptError> {
+                    let norm_sym =
+                        crate::query::normalize_query_for_ws(&ws.root, idx, Some(&work_dir), sym);
+                    let (s, ok) = run_def_filtered_budget(
                         idx,
                         &norm_sym,
                         no_tests,
@@ -1379,33 +1439,37 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                         kind_mask,
                         ignore_case,
                         limit,
-                        json,
+                        token_budget,
+                        as_json,
                         tty,
-                    );
+                    )?;
+                    if !ok
+                        && kind_mask == u32::MAX
+                        && token_budget != Some(0)
+                        && let Some(fld_res) = try_find_enclosing_field_def(
+                            ws,
+                            idx,
+                            &norm_sym,
+                            no_tests,
+                            lang_mask,
+                            ignore_case,
+                            as_json,
+                            tty,
+                        )?
+                    {
+                        return Ok(fld_res);
+                    }
+                    Ok((s, ok))
+                };
+                if syms.len() == 1 {
+                    return eval_one(syms[0], json);
                 }
                 let mut any_found = false;
                 if json {
                     let mut merged = String::from("{\"definitions\":[");
                     let mut first_elem = true;
                     for &sym in syms {
-                        let norm_sym = crate::query::normalize_query_for_ws(
-                            &ws.root,
-                            idx,
-                            Some(&work_dir),
-                            sym,
-                        );
-                        let (s, ok) = run_def_filtered(
-                            idx,
-                            &norm_sym,
-                            no_tests,
-                            exported_only,
-                            lang_mask,
-                            kind_mask,
-                            ignore_case,
-                            limit,
-                            true,
-                            tty,
-                        )?;
+                        let (s, ok) = eval_one(sym, true)?;
                         any_found |= ok;
                         if let Some(inner) = s
                             .strip_prefix("{\"definitions\":[")
@@ -1424,24 +1488,7 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                 } else {
                     let mut combined = String::new();
                     for &sym in syms {
-                        let norm_sym = crate::query::normalize_query_for_ws(
-                            &ws.root,
-                            idx,
-                            Some(&work_dir),
-                            sym,
-                        );
-                        let (s, ok) = run_def_filtered(
-                            idx,
-                            &norm_sym,
-                            no_tests,
-                            exported_only,
-                            lang_mask,
-                            kind_mask,
-                            ignore_case,
-                            limit,
-                            false,
-                            tty,
-                        )?;
+                        let (s, ok) = eval_one(sym, false)?;
                         any_found |= ok;
                         combined.push_str(&s);
                     }
@@ -1458,6 +1505,7 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
             let mut no_tests = false;
             let mut ignore_case = false;
             let mut limit: Option<usize> = None;
+            let mut token_budget: Option<usize> = None;
             let mut scope_opt: Option<String> = None;
             let mut file_opt: Option<String> = None;
             let (mut lang_mask, mut has_lang) = (u64::MAX, false);
@@ -1492,6 +1540,7 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                             &mut has_lang,
                         )
                     })
+                    .or_else(|| try_parse_budget_opt(sub_args, &mut k, "refs", &mut token_budget))
                     .or_else(|| {
                         try_parse_context_opt(sub_args, &mut k, "refs", &mut ign_b, &mut ign_a)
                     })
@@ -1614,13 +1663,14 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                         no_tests,
                         json,
                     };
-                    return run_refs_with_site_filter(
+                    return run_refs_with_site_filter_budget(
                         idx,
                         &opts,
                         site_filter.as_deref(),
                         lang_mask,
                         ignore_case,
                         limit,
+                        token_budget,
                         tty,
                     );
                 }
@@ -1643,13 +1693,14 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                             no_tests,
                             json: true,
                         };
-                        let (s, ok) = run_refs_with_site_filter(
+                        let (s, ok) = run_refs_with_site_filter_budget(
                             idx,
                             &opts,
                             site_filter.as_deref(),
                             lang_mask,
                             ignore_case,
                             limit,
+                            token_budget,
                             tty,
                         )?;
                         any_found |= ok;
@@ -1672,13 +1723,14 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                             no_tests,
                             json: false,
                         };
-                        let (s, ok) = run_refs_with_site_filter(
+                        let (s, ok) = run_refs_with_site_filter_budget(
                             idx,
                             &opts,
                             site_filter.as_deref(),
                             lang_mask,
                             ignore_case,
                             limit,
+                            token_budget,
                             tty,
                         )?;
                         if ok && !s.is_empty() {
@@ -1704,6 +1756,7 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
             let mut scope_opt: Option<String> = None;
             let mut git_diff = false;
             let mut max_depth_opt: Option<usize> = None;
+            let mut token_budget: Option<usize> = None;
             let mut ign_limit: Option<usize> = None;
             let (mut ign_lang, mut ign_has_lang) = (u64::MAX, false);
             let (mut ign_b, mut ign_a) = (0u32, 0u32);
@@ -1726,6 +1779,7 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                         &mut ign_has_lang,
                     )
                     .or_else(|| try_parse_depth_opt(sub_args, &mut k, "impact", &mut max_depth_opt))
+                    .or_else(|| try_parse_budget_opt(sub_args, &mut k, "impact", &mut token_budget))
                     .or_else(|| {
                         try_parse_context_opt(sub_args, &mut k, "impact", &mut ign_b, &mut ign_a)
                     })
@@ -1840,7 +1894,7 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
             }
             let opts = ImpactOpts { target, git_diff, max_depth, json };
             let res = execute_with_recovery(&target_dir, force_rebuild, |ws, idx| {
-                run_impact_in_dir(ws, idx, &opts, Some(&work_dir), tty)
+                run_impact_in_dir_budget(ws, idx, &opts, Some(&work_dir), token_budget, tty)
             });
             finish_query(res, 49_152, false, t0, DirectCmd::Impact)
         }
@@ -1851,7 +1905,7 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
             let mut file_opt: Option<String> = None;
             let mut lines_opt: Option<String> = None;
             let mut ign_limit: Option<usize> = None;
-            let mut ign_budget: Option<usize> = None;
+            let mut token_budget: Option<usize> = None;
             let (mut ign_lang, mut ign_has_lang) = (u64::MAX, false);
             let mut end_opts = false;
             let mut k = 0usize;
@@ -1880,7 +1934,7 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                             &mut ign_has_lang,
                         )
                     })
-                    .or_else(|| try_parse_budget_opt(sub_args, &mut k, "slice", &mut ign_budget))
+                    .or_else(|| try_parse_budget_opt(sub_args, &mut k, "slice", &mut token_budget))
                     .or_else(|| {
                         try_parse_str_flag(
                             sub_args,
@@ -2044,13 +2098,14 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
             let est_raw = 24_576usize.saturating_mul(specs.len()).min(131_072);
             let res = execute_with_recovery(&target_dir, force_rebuild, |ws, idx| {
                 if specs.len() == 1 {
-                    return run_slice_in_dir_padded(
+                    return run_slice_in_dir_budget(
                         ws,
                         idx,
                         specs[0],
                         Some(&work_dir),
                         pad_before,
                         pad_after,
+                        token_budget,
                         json,
                         tty,
                     );
@@ -2062,13 +2117,14 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                         if i > 0 {
                             merged.push(',');
                         }
-                        let (s, ok) = run_slice_in_dir_padded(
+                        let (s, ok) = run_slice_in_dir_budget(
                             ws,
                             idx,
                             sp,
                             Some(&work_dir),
                             pad_before,
                             pad_after,
+                            token_budget,
                             true,
                             tty,
                         )?;
@@ -2080,13 +2136,14 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                 } else {
                     let mut combined = String::new();
                     for &sp in specs {
-                        let (s, ok) = run_slice_in_dir_padded(
+                        let (s, ok) = run_slice_in_dir_budget(
                             ws,
                             idx,
                             sp,
                             Some(&work_dir),
                             pad_before,
                             pad_after,
+                            token_budget,
                             false,
                             tty,
                         )?;
@@ -2108,6 +2165,7 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
             let mut no_tests = false;
             let mut ignore_case = false;
             let mut limit: Option<usize> = None;
+            let mut token_budget: Option<usize> = None;
             let (mut lang_mask, mut has_lang) = (u64::MAX, false);
             let (mut ign_kind, mut ign_has_kind) = (u32::MAX, false);
             let mut end_opts = false;
@@ -2138,7 +2196,9 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                             &mut lang_mask,
                             &mut has_lang,
                         )
-                    }) {
+                    })
+                    .or_else(|| try_parse_budget_opt(sub_args, &mut k, "files", &mut token_budget))
+                    {
                         if let Err(c) = res {
                             return c;
                         }
@@ -2179,6 +2239,7 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                     lang_mask,
                     ignore_case,
                     limit,
+                    token_budget,
                     json,
                     tty,
                 )?;

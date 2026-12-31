@@ -1,4 +1,4 @@
-# ZenMap Architecture (`zmap` v0.1.5)
+# ZenMap Architecture (`zmap` v0.1.6)
 
 `ZenMap` (`zmap`) is a single-binary, zero-daemon structural code indexer and symbol graph query engine. It answers architectural and call-graph queries (`outline`, `def`, `refs`, `impact`, `slice`) in single-digit milliseconds while remaining safe under 100+ concurrent agent processes, 32+ linked git worktrees, untrusted repositories, and older Linux kernels.
 

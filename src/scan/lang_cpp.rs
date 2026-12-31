@@ -8,7 +8,8 @@ use crate::{
     scan::{
         PendingMeta,
         lang_brace::{
-            ExtractCtx, LocalSet, ScopeFrame, ScopeStack, is_non_call_keyword, scan_body_calls,
+            ExtractCtx, LocalSet, ScopeFrame, ScopeStack, emit_brace_enum_variants,
+            is_non_call_keyword, scan_body_calls,
         },
         lex::TKind,
         skip_angles, skip_to_semi,
@@ -257,6 +258,17 @@ pub(in crate::scan) fn extract_c_cpp(ctx: &mut ExtractCtx<'_>) {
                                     false,
                                 );
                             }
+                            if td_kind == SymKind::Enum {
+                                emit_brace_enum_variants(
+                                    ctx,
+                                    name_sp,
+                                    lb,
+                                    cb,
+                                    false,
+                                    SYM_FLAG_EXPORTED,
+                                    false,
+                                );
+                            }
                             handled_td = true;
                         }
                     }
@@ -491,6 +503,17 @@ pub(in crate::scan) fn extract_c_cpp(ctx: &mut ExtractCtx<'_>) {
                                 });
                                 i = q + 1;
                             } else {
+                                if kind == SymKind::Enum {
+                                    emit_brace_enum_variants(
+                                        ctx,
+                                        sp,
+                                        q,
+                                        cb,
+                                        false,
+                                        SYM_FLAG_EXPORTED,
+                                        false,
+                                    );
+                                }
                                 i = cb + 1;
                             }
                             meta.clear();

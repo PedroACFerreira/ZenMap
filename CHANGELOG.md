@@ -4,6 +4,15 @@ All notable changes to `ZenMap` (`zmap`) are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.6] - 2026-12-31
+
+### Changed
+
+- **Universal `--budget <tokens>` & pre-subcommand flag promotion:** Added `--budget` / `-b` token capping across `def`, `refs`, `impact`, `slice`, and `files` (alongside `outline`) in both human and `--json` output, and promoted subcommand tokens after leading flags (`zmap --budget 1500 outline src/`, `zmap --no-tests refs sym`).
+- **Polyglot enum variants, constant/member/struct-literal references, and false-positive elimination:** Indexed enum variants (`SYM_FLAG_ENUM_VARIANT`, Universal Ctags `enumerator` `'e'`) across Rust, TypeScript, Python (`Enum`/`IntEnum`/`StrEnum`/`Flag`/`IntFlag`), C/C++, Java, and Solidity while keeping default `outline` compact; indexed non-call `Type::Variant`, `UpperClass.MEMBER`, struct-literal `Type { ... }`, and `SCREAMING_SNAKE_CASE` constant references; and eliminated false-positive case-insensitive `.method()` fallbacks on qualified `Enum::Variant` queries.
+- **Copy-paste query normalization, enclosing-type field lookup, and cross-file `slice` resolution:** Normalized `crate::`, `self.`, `Self::`, `this.`, `cls.`, `super::`, `ptr->`, macro `!`, call `(...)`, generic `::<T>`, `@decorator`, and `<citing_code>` `start:end:filepath` selectors; resolved `Type.field` / `Type::field` in `def` and `slice` by verifying whole-identifier presence inside the enclosing type's body; and resolved `slice existing_file:imported_sym` when `existing_file` references `imported_sym`.
+- **Warm-index Tier-1 & `ast-grep scan` rule acceleration + agent-scratch TTL:** Enabled sub-millisecond in-process `.zmi` declaration lookup in the `ast-grep` wrapper whenever a warm workspace index exists (even alongside `zrg`), accelerated read-only `ast-grep scan --inline-rules <YAML>` and `ast-grep scan -r <rule.yml>` single-rule invocations (preserving `ast-grep scan` exit code `0` on zero matches), and classified `/.cursor/`, `/.claude/`, `/.codex/`, and `/agent-tools/` scratch workspaces under the 2-hour `ws_tmp_` TTL.
+
 ## [0.1.5] - 2026-12-31
 
 ### Fixed

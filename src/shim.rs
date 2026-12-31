@@ -13,7 +13,7 @@ use std::{
 
 use crate::{
     index::{open_or_build_index, rebuild_after_corruption},
-    model::{Lang, ParsedUnit, SymKind},
+    model::{Lang, ParsedUnit, SYM_FLAG_ENUM_VARIANT, SymKind},
     scan::{ScannerScratch, scan_source},
     simd::{active_tier, build_line_offsets},
     stats::{TelemetryKind, maybe_record_shim_query},
@@ -89,7 +89,7 @@ fn maybe_handle_shim_version_or_help(kind: ShimKind, raw_args: &[String]) -> Opt
             }
             ShimKind::AstGrep => {
                 println!(
-                    "Usage: ast-grep [run] -p <pattern> [-l <lang>] [--json[=compact|pretty|stream]] [path...]"
+                    "Usage: ast-grep [run -p <pattern> [-l <lang>] | scan --inline-rules <yaml> | scan -r <rule.yml>] [--json[=compact|pretty|stream]] [path...]"
                 )
             }
         }
@@ -367,13 +367,18 @@ fn push_tag_row(
     path: &str,
     line: u32,
     kind: SymKind,
+    flags: u8,
     lang: Lang,
     scope: &str,
     scope_kinds: &HashMap<&str, &'static str>,
     sig_line: String,
     byte_off: usize,
 ) {
-    let (kind_word, kind_ch) = kind.ctags_kind(lang);
+    let (kind_word, kind_ch) = if (flags & SYM_FLAG_ENUM_VARIANT) != 0 {
+        ("enumerator", 'e')
+    } else {
+        kind.ctags_kind(lang)
+    };
     let scope_kind =
         if scope.is_empty() { "" } else { scope_kinds.get(scope).copied().unwrap_or("class") };
     rows.push(TagRow {
@@ -416,6 +421,7 @@ fn collect_rows_from_file(
             disp_path,
             s.decl_line,
             s.kind,
+            s.flags,
             lang,
             unit.str_at(s.scope),
             &scope_kinds,
@@ -480,6 +486,7 @@ fn collect_rows_from_index(
                 rel,
                 s.decl_line,
                 s.sym_kind(),
+                s.flags,
                 lang,
                 idx.str_span(s.scope)?,
                 &scope_kinds,
@@ -1594,6 +1601,104 @@ fn decl_ident_from_pattern<'a>(lang_raw: &str, pat: &'a str) -> Option<(&'static
     None
 }
 
+fn unquote_yaml_scalar(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() || matches!(t, "|" | ">" | "|-" | ">-" | "|+" | ">+") {
+        return None;
+    }
+    if let Some(inner) = t.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        return Some(inner.replace("''", "'"));
+    }
+    if let Some(inner) = t.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next()? {
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    '\\' => out.push('\\'),
+                    '"' => out.push('"'),
+                    other => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        return Some(out);
+    }
+    let clean = match t.find(" #") {
+        Some(p) => t[..p].trim_end(),
+        None => t,
+    };
+    (!clean.is_empty()).then(|| clean.to_string())
+}
+
+fn extract_single_scan_rule_pattern(yaml: &str) -> Option<(String, String)> {
+    let mut body = yaml.trim_start();
+    if let Some(rest) = body.strip_prefix("---")
+        && (rest.starts_with('\n') || rest.starts_with("\r\n"))
+    {
+        body = rest.trim_start_matches(['\r', '\n']);
+    }
+    for ln in body.lines() {
+        let t = ln.trim();
+        if t == "---" || t == "..." {
+            return None;
+        }
+    }
+    let mut lang_out: Option<String> = None;
+    let mut pat_out: Option<String> = None;
+    let mut in_pattern_obj = false;
+    let mut pattern_obj_indent = 0usize;
+    for ln in body.lines() {
+        let trimmed = ln.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = ln.len() - ln.trim_start().len();
+        if in_pattern_obj && indent <= pattern_obj_indent {
+            in_pattern_obj = false;
+        }
+        let Some((k_raw, v_raw)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let key = k_raw.trim_start_matches("- ").trim();
+        if matches!(
+            key,
+            "fix" | "rewriters" | "any" | "not" | "matches" | "files" | "ignores" | "transform"
+        ) {
+            return None;
+        }
+        if key == "language" {
+            if lang_out.is_some() {
+                return None;
+            }
+            lang_out = Some(unquote_yaml_scalar(v_raw)?);
+        } else if key == "pattern" {
+            if pat_out.is_some() {
+                return None;
+            }
+            if v_raw.trim().is_empty() {
+                in_pattern_obj = true;
+                pattern_obj_indent = indent;
+            } else {
+                pat_out = Some(unquote_yaml_scalar(v_raw)?);
+            }
+        } else if in_pattern_obj && key == "context" {
+            if pat_out.is_some() {
+                return None;
+            }
+            pat_out = Some(unquote_yaml_scalar(v_raw)?);
+        }
+    }
+    lang_out.zip(pat_out)
+}
+
 fn run_ast_grep(raw_args: &[String]) -> i32 {
     let t0 = Instant::now();
     if raw_args.is_empty() {
@@ -1601,15 +1706,220 @@ fn run_ast_grep(raw_args: &[String]) -> i32 {
     }
 
     let mut idx = 0usize;
+    let mut is_scan_mode = false;
     let mut forwarded: Vec<String> = Vec::with_capacity(raw_args.len() + 4);
+    let mut pattern: Option<String> = None;
+    let mut lang: Option<String> = None;
+    let mut json_style: Option<String> = None;
+    let mut target_paths: Vec<String> = Vec::new();
+
     if raw_args[0] == "run" {
         forwarded.push("run".to_string());
         idx = 1;
+    } else if raw_args[0] == "scan" {
+        is_scan_mode = true;
+        forwarded.push("scan".to_string());
+        enum ScanRuleSrc {
+            Inline(String),
+            File(String),
+        }
+        let mut rule_src: Option<ScanRuleSrc> = None;
+        let mut end_scan_opts = false;
+        let mut si = 1usize;
+        while si < raw_args.len() {
+            let a = raw_args[si].as_str();
+            if end_scan_opts {
+                target_paths.push(raw_args[si].clone());
+                si += 1;
+                continue;
+            }
+            match a {
+                "--" => end_scan_opts = true,
+                "-h" | "--help" | "-V" | "--version" => {
+                    return fallback_or_err(ShimKind::AstGrep, raw_args);
+                }
+                "-U" | "--update-all" | "-i" | "--interactive" | "--stdin" | "-c" | "--config"
+                | "--filter" | "--follow" | "--no-ignore" | "--globs" | "--inspect" => {
+                    let rc = fallback_or_err(ShimKind::AstGrep, raw_args);
+                    maybe_record_shim_query(
+                        false,
+                        0,
+                        512,
+                        512,
+                        t0.elapsed().as_micros() as u64,
+                        TelemetryKind::ShimAstGrepFbRewriteCfg,
+                    );
+                    return rc;
+                }
+                _ if a.starts_with("--config=")
+                    || a.starts_with("--filter=")
+                    || a.starts_with("--no-ignore=")
+                    || a.starts_with("--globs=")
+                    || a.starts_with("--inspect=") =>
+                {
+                    let rc = fallback_or_err(ShimKind::AstGrep, raw_args);
+                    maybe_record_shim_query(
+                        false,
+                        0,
+                        512,
+                        512,
+                        t0.elapsed().as_micros() as u64,
+                        TelemetryKind::ShimAstGrepFbRewriteCfg,
+                    );
+                    return rc;
+                }
+                "--inline-rules" => {
+                    si += 1;
+                    let Some(v) = raw_args.get(si) else {
+                        return fallback_or_err(ShimKind::AstGrep, raw_args);
+                    };
+                    if rule_src.is_some() {
+                        let rc = fallback_or_err(ShimKind::AstGrep, raw_args);
+                        maybe_record_shim_query(
+                            false,
+                            0,
+                            512,
+                            512,
+                            t0.elapsed().as_micros() as u64,
+                            TelemetryKind::ShimAstGrepFbSubcmd,
+                        );
+                        return rc;
+                    }
+                    rule_src = Some(ScanRuleSrc::Inline(v.clone()));
+                    forwarded.push(a.to_string());
+                    forwarded.push(v.clone());
+                }
+                _ if a.starts_with("--inline-rules=") => {
+                    if rule_src.is_some() {
+                        let rc = fallback_or_err(ShimKind::AstGrep, raw_args);
+                        maybe_record_shim_query(
+                            false,
+                            0,
+                            512,
+                            512,
+                            t0.elapsed().as_micros() as u64,
+                            TelemetryKind::ShimAstGrepFbSubcmd,
+                        );
+                        return rc;
+                    }
+                    rule_src = Some(ScanRuleSrc::Inline(a["--inline-rules=".len()..].to_string()));
+                    forwarded.push(a.to_string());
+                }
+                "-r" | "--rule" => {
+                    si += 1;
+                    let Some(v) = raw_args.get(si) else {
+                        return fallback_or_err(ShimKind::AstGrep, raw_args);
+                    };
+                    if rule_src.is_some() {
+                        let rc = fallback_or_err(ShimKind::AstGrep, raw_args);
+                        maybe_record_shim_query(
+                            false,
+                            0,
+                            512,
+                            512,
+                            t0.elapsed().as_micros() as u64,
+                            TelemetryKind::ShimAstGrepFbSubcmd,
+                        );
+                        return rc;
+                    }
+                    rule_src = Some(ScanRuleSrc::File(v.clone()));
+                    forwarded.push(a.to_string());
+                    forwarded.push(v.clone());
+                }
+                _ if a.starts_with("--rule=") => {
+                    if rule_src.is_some() {
+                        let rc = fallback_or_err(ShimKind::AstGrep, raw_args);
+                        maybe_record_shim_query(
+                            false,
+                            0,
+                            512,
+                            512,
+                            t0.elapsed().as_micros() as u64,
+                            TelemetryKind::ShimAstGrepFbSubcmd,
+                        );
+                        return rc;
+                    }
+                    rule_src = Some(ScanRuleSrc::File(a["--rule=".len()..].to_string()));
+                    forwarded.push(a.to_string());
+                }
+                "--json" => {
+                    if let Some(next) = raw_args.get(si + 1).map(String::as_str)
+                        && matches!(next, "pretty" | "stream" | "compact")
+                    {
+                        si += 1;
+                        json_style = Some(next.to_string());
+                        forwarded.push(a.to_string());
+                        forwarded.push(next.to_string());
+                    } else {
+                        json_style = Some("pretty".to_string());
+                        forwarded.push(a.to_string());
+                    }
+                }
+                _ if a.starts_with("--json=") => {
+                    json_style = Some(a["--json=".len()..].to_string());
+                    forwarded.push(a.to_string());
+                }
+                "--include-metadata" => forwarded.push(a.to_string()),
+                "--format" | "--report-style" | "--color" | "-j" | "--threads" => {
+                    si += 1;
+                    let Some(v) = raw_args.get(si) else {
+                        return fallback_or_err(ShimKind::AstGrep, raw_args);
+                    };
+                    forwarded.push(a.to_string());
+                    forwarded.push(v.clone());
+                }
+                _ if a.starts_with("--format=")
+                    || a.starts_with("--report-style=")
+                    || a.starts_with("--color=")
+                    || a.starts_with("--threads=") =>
+                {
+                    forwarded.push(a.to_string());
+                }
+                _ if a.starts_with('-') => {
+                    let rc = fallback_or_err(ShimKind::AstGrep, raw_args);
+                    maybe_record_shim_query(
+                        false,
+                        0,
+                        512,
+                        512,
+                        t0.elapsed().as_micros() as u64,
+                        TelemetryKind::ShimAstGrepFbFlag,
+                    );
+                    return rc;
+                }
+                _ => target_paths.push(raw_args[si].clone()),
+            }
+            si += 1;
+        }
+        let yaml_opt = match rule_src {
+            Some(ScanRuleSrc::Inline(y)) => Some(y),
+            Some(ScanRuleSrc::File(p)) => read_source_bounded(Path::new(&p), 65_536)
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok()),
+            None => None,
+        };
+        let Some((rule_lang, rule_pat)) =
+            yaml_opt.as_deref().and_then(extract_single_scan_rule_pattern)
+        else {
+            let rc = fallback_or_err(ShimKind::AstGrep, raw_args);
+            maybe_record_shim_query(
+                false,
+                0,
+                512,
+                512,
+                t0.elapsed().as_micros() as u64,
+                TelemetryKind::ShimAstGrepFbSubcmd,
+            );
+            return rc;
+        };
+        lang = Some(rule_lang);
+        pattern = Some(rule_pat);
+        idx = raw_args.len();
     } else if matches!(
         raw_args[0].as_str(),
-        "scan" | "test" | "new" | "lsp" | "outline" | "completions" | "help"
+        "test" | "new" | "lsp" | "outline" | "completions" | "help"
     ) {
-        let track = matches!(raw_args[0].as_str(), "scan" | "outline");
+        let track = raw_args[0] == "outline";
         let rc = fallback_or_err(ShimKind::AstGrep, raw_args);
         if track {
             maybe_record_shim_query(
@@ -1624,10 +1934,6 @@ fn run_ast_grep(raw_args: &[String]) -> i32 {
         return rc;
     }
 
-    let mut pattern: Option<String> = None;
-    let mut lang: Option<String> = None;
-    let mut json_style: Option<String> = None;
-    let mut target_paths: Vec<String> = Vec::new();
     let mut end_opts = false;
 
     while idx < raw_args.len() {
@@ -1890,8 +2196,14 @@ fn run_ast_grep(raw_args: &[String]) -> i32 {
         )
     });
 
-    // Tier 1: Standalone ZMAPIDX1 declaration lookup (~1-4 ms) when `zrg` is not installed.
-    if zrg_bin.is_none()
+    // Tier 1: Sub-0.2ms in-process ZMAPIDX1 declaration lookup when a warm `.zmi` already exists,
+    // OR standalone build+lookup (~1-4 ms) when `zrg` is not installed.
+    let allow_idx_tier = zrg_bin.is_none()
+        || crate::git::discover_workspace(&index_base)
+            .ok()
+            .and_then(|ws| crate::index::cache_paths_for_in(&ws, None).ok())
+            .is_some_and(|cp| cp.index_path.is_file());
+    if allow_idx_tier
         && let Some(ref l) = lang
         && let Some((langs, decl_id)) = decl_ident_from_pattern(l, &pat)
         && let Ok(cwd_canon) = fs::canonicalize(&cwd)
@@ -2172,7 +2484,7 @@ fn run_ast_grep(raw_args: &[String]) -> i32 {
                 t0.elapsed().as_micros() as u64,
                 TelemetryKind::ShimAstGrepEmpty,
             );
-            1
+            if is_scan_mode { 0 } else { 1 }
         }
         Some(files) => {
             let mut exec_args = forwarded;

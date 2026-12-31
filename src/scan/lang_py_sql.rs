@@ -4,12 +4,14 @@
 use crate::{
     auth::fnv1a_64,
     model::{
-        ExtractedImport, Lang, ParsedUnit, RefKind, SYM_FLAG_ASYNC, SYM_FLAG_EXPORTED,
-        SYM_FLAG_TEST, Span32, SymKind,
+        ExtractedImport, Lang, ParsedUnit, REF_FLAG_STATIC_PATH, RefKind, SYM_FLAG_ASYNC,
+        SYM_FLAG_ENUM_VARIANT, SYM_FLAG_EXPORTED, SYM_FLAG_TEST, Span32, SymKind,
     },
     scan::{
         PendingMeta, ScannerScratch, eq_any_icase,
-        lang_brace::{ExtractCtx, LocalSet, ScopeFrame, ScopeStack, collect_param_locals},
+        lang_brace::{
+            ExtractCtx, LocalSet, ScopeFrame, ScopeStack, collect_param_locals, is_screaming_const,
+        },
         lex::{LexScratch, TKind, Tok, tokenize},
         push_http_route, skip_to_semi,
     },
@@ -229,6 +231,48 @@ fn scan_py_body_calls(
                     let ln = ctx.line(toks[i].off);
                     ctx.emit_ref(ident, qual, enclosing_sym, ln, RefKind::Call, in_test);
                 }
+            } else if i >= 2
+                && toks[i - 1].kind == TKind::Dot
+                && toks[i - 2].kind == TKind::Ident
+                && !(i + 1 < end && toks[i + 1].kind == TKind::Dot)
+            {
+                let q = toks[i - 2].slice(ctx.src);
+                if q[0].is_ascii_uppercase()
+                    && !matches!(
+                        q,
+                        b"Optional"
+                            | b"Union"
+                            | b"Callable"
+                            | b"Any"
+                            | b"Dict"
+                            | b"List"
+                            | b"Tuple"
+                            | b"Set"
+                            | b"Type"
+                    )
+                {
+                    let q_ln = ctx.line(toks[i - 2].off);
+                    ctx.emit_ref(q, b"", enclosing_sym, q_ln, RefKind::TypeRef, in_test);
+                    if !ident.starts_with(b"_") {
+                        let ln = ctx.line(toks[i].off);
+                        ctx.emit_ref_ex(
+                            ident,
+                            q,
+                            enclosing_sym,
+                            ln,
+                            RefKind::TypeRef,
+                            in_test,
+                            REF_FLAG_STATIC_PATH,
+                        );
+                    }
+                }
+            } else if is_screaming_const(ident)
+                && !(i > 0 && toks[i - 1].kind == TKind::Dot)
+                && !(i + 1 < end && matches!(toks[i + 1].kind, TKind::Eq | TKind::Colon))
+                && !locals.contains(&fnv1a_64(ident))
+            {
+                let ln = ctx.line(toks[i].off);
+                ctx.emit_ref(ident, b"", enclosing_sym, ln, RefKind::TypeRef, in_test);
             }
         }
         i += 1;
@@ -712,7 +756,7 @@ pub(in crate::scan) fn extract_python(
                                 && (is_type_alias_ann || is_type_ctor_rhs)
                             {
                                 Some(SymKind::TypeAlias)
-                            } else if (in_enum_class && is_all_caps)
+                            } else if (in_enum_class && is_eq && !kw.starts_with(b"_"))
                                 || (!in_class_body && (is_colon || is_all_caps || kw == b"__all__"))
                             {
                                 Some(SymKind::Constant)
@@ -728,6 +772,8 @@ pub(in crate::scan) fn extract_python(
                                 let sig_end = toks[sig_last].off + toks[sig_last].len as u32;
                                 let is_priv = kw.starts_with(b"_")
                                     && !(kw.starts_with(b"__") && kw.ends_with(b"__"));
+                                let var_flag =
+                                    if in_enum_class { SYM_FLAG_ENUM_VARIANT } else { 0 };
                                 ctx.emit_sym(
                                     kw,
                                     if in_class_body { cur_class } else { Span32::default() },
@@ -736,7 +782,7 @@ pub(in crate::scan) fn extract_python(
                                     meta.doc,
                                     Span32::default(),
                                     sym_kind,
-                                    if !is_priv { SYM_FLAG_EXPORTED } else { 0 },
+                                    (if !is_priv { SYM_FLAG_EXPORTED } else { 0 }) | var_flag,
                                     attr_ln,
                                     decl_ln,
                                     end_ln,

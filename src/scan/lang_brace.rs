@@ -5,9 +5,9 @@ use crate::{
     auth::fnv1a_64,
     model::{
         ExtractedImport, ExtractedRef, ExtractedSym, Lang, ParsedUnit, REF_FLAG_QUALIFIED,
-        REF_FLAG_STATIC_PATH, REF_FLAG_TEST, RefKind, SYM_FLAG_ASYNC, SYM_FLAG_EXPORTED,
-        SYM_FLAG_MOCK, SYM_FLAG_PROTOTYPE, SYM_FLAG_REEXPORT, SYM_FLAG_TEST, Span32, SymKind,
-        is_mock_name_or_path, truncate_utf8_bytes,
+        REF_FLAG_STATIC_PATH, REF_FLAG_TEST, RefKind, SYM_FLAG_ASYNC, SYM_FLAG_ENUM_VARIANT,
+        SYM_FLAG_EXPORTED, SYM_FLAG_MOCK, SYM_FLAG_PROTOTYPE, SYM_FLAG_REEXPORT, SYM_FLAG_TEST,
+        Span32, SymKind, is_mock_name_or_path, truncate_utf8_bytes,
     },
     scan::{
         PendingMeta, ScannerScratch, clean_doc_summary, lang_cpp, lang_ts_jvm,
@@ -503,6 +503,140 @@ pub(in crate::scan) fn collect_param_locals(
 }
 
 #[inline]
+pub(in crate::scan) fn is_screaming_const(ident: &[u8]) -> bool {
+    ident.len() >= 4
+        && ident[0].is_ascii_uppercase()
+        && ident.contains(&b'_')
+        && ident.iter().all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        && !matches!(
+            ident,
+            b"TRUE"
+                | b"FALSE"
+                | b"NULL"
+                | b"NONE"
+                | b"TODO"
+                | b"FIXME"
+                | b"SELF"
+                | b"FILE"
+                | b"LINE"
+        )
+}
+
+#[inline]
+fn is_std_noise_type(q: &[u8]) -> bool {
+    matches!(
+        q,
+        b"Option"
+            | b"Result"
+            | b"Ordering"
+            | b"Cow"
+            | b"Vec"
+            | b"String"
+            | b"Box"
+            | b"Arc"
+            | b"Rc"
+            | b"Object"
+            | b"Array"
+            | b"Math"
+            | b"JSON"
+            | b"Promise"
+            | b"Number"
+            | b"Boolean"
+            | b"System"
+            | b"Console"
+    )
+}
+
+pub(in crate::scan) fn emit_brace_enum_variants(
+    ctx: &mut ExtractCtx<'_>,
+    enum_scope: Span32,
+    open_brace: usize,
+    close_brace: usize,
+    stop_at_semi: bool,
+    base_flags: u8,
+    in_test: bool,
+) {
+    let toks = &ctx.lex.toks;
+    let end = close_brace.min(toks.len());
+    let mut k = open_brace + 1;
+    while k < end {
+        if stop_at_semi && toks[k].kind == TKind::Semi {
+            break;
+        }
+        while k < end {
+            if toks[k].kind == TKind::Hash
+                && k + 1 < end
+                && toks[k + 1].kind == TKind::LBrack
+                && let Some(cb) = ctx.lex.close_of(k + 1)
+            {
+                k = cb + 1;
+            } else if toks[k].kind == TKind::At && k + 1 < end && toks[k + 1].kind == TKind::Ident {
+                k += 2;
+                if k < end
+                    && toks[k].kind == TKind::LParen
+                    && let Some(cp) = ctx.lex.close_of(k)
+                {
+                    k = cp + 1;
+                }
+            } else {
+                break;
+            }
+        }
+        if k >= end || (stop_at_semi && toks[k].kind == TKind::Semi) {
+            break;
+        }
+        if toks[k].kind == TKind::Comma {
+            k += 1;
+            continue;
+        }
+        let v_idx = k;
+        let mut q = k;
+        let mut eq_idx: Option<usize> = None;
+        while q < end
+            && toks[q].kind != TKind::Comma
+            && !(stop_at_semi && toks[q].kind == TKind::Semi)
+        {
+            if toks[q].kind == TKind::Eq && eq_idx.is_none() {
+                eq_idx = Some(q);
+            }
+            if matches!(toks[q].kind, TKind::LParen | TKind::LBrace | TKind::LBrack)
+                && let Some(cb) = ctx.lex.close_of(q)
+                && cb < end
+            {
+                q = cb + 1;
+                continue;
+            }
+            q += 1;
+        }
+        if toks[v_idx].kind == TKind::Ident {
+            let vname = toks[v_idx].slice(ctx.src);
+            if !vname.is_empty() && vname != b"_" {
+                let v_decl = ctx.line(toks[v_idx].off);
+                let last_tok = q.saturating_sub(1).max(v_idx);
+                let v_end = ctx.line(toks[last_tok].off).max(v_decl);
+                let sig_last = eq_idx.map_or(last_tok, |e| e.saturating_sub(1).max(v_idx));
+                let sig_end = toks[sig_last].off + toks[sig_last].len as u32;
+                ctx.emit_sym(
+                    vname,
+                    enum_scope,
+                    toks[v_idx].off,
+                    sig_end,
+                    Span32::default(),
+                    Span32::default(),
+                    SymKind::Constant,
+                    base_flags | SYM_FLAG_ENUM_VARIANT,
+                    v_decl,
+                    v_decl,
+                    v_end,
+                    in_test,
+                );
+            }
+        }
+        k = if q < end && toks[q].kind == TKind::Comma { q + 1 } else { q };
+    }
+}
+
+#[inline]
 pub(in crate::scan) fn scan_body_calls(
     ctx: &mut ExtractCtx<'_>,
     enclosing_sym: u32,
@@ -723,6 +857,105 @@ pub(in crate::scan) fn scan_stmt_calls(
                         extra_ref_flags,
                     );
                 }
+            } else if i >= 2
+                && toks[i - 1].kind == TKind::Colon2
+                && toks[i - 2].kind == TKind::Ident
+                && !(i + 1 < end
+                    && toks[i + 1].kind == TKind::Colon2
+                    && toks.get(i + 2).map(|tk| tk.kind) != Some(TKind::LAngle))
+            {
+                // Static / enum-variant / associated-constant path `Type::Variant` or `Self::Variant`
+                let q = toks[i - 2].slice(ctx.src);
+                let is_rust_self = ctx.lang == Lang::Rust && q == b"Self";
+                let mut self_buf = [0u8; 256];
+                let clean_q: &[u8] = if is_rust_self {
+                    let sb = ctx.out.bytes_at(ctx.self_type);
+                    let slen = sb.len().min(self_buf.len());
+                    self_buf[..slen].copy_from_slice(&sb[..slen]);
+                    &self_buf[..slen]
+                } else if q[0].is_ascii_uppercase() && !is_std_noise_type(q) {
+                    q
+                } else {
+                    b""
+                };
+                if !clean_q.is_empty() {
+                    if !is_rust_self {
+                        let q_ln = ctx.line(toks[i - 2].off);
+                        ctx.emit_ref(clean_q, b"", enclosing_sym, q_ln, RefKind::TypeRef, in_test);
+                    }
+                    let ln = ctx.line(t.off);
+                    ctx.emit_ref_ex(
+                        ident,
+                        clean_q,
+                        enclosing_sym,
+                        ln,
+                        RefKind::TypeRef,
+                        in_test,
+                        REF_FLAG_STATIC_PATH,
+                    );
+                }
+            } else if i >= 2
+                && matches!(
+                    ctx.lang,
+                    Lang::TypeScript
+                        | Lang::Tsx
+                        | Lang::JavaScript
+                        | Lang::Java
+                        | Lang::Solidity
+                        | Lang::Go
+                )
+                && toks[i - 1].kind == TKind::Dot
+                && toks[i - 2].kind == TKind::Ident
+                && !(i + 1 < end && toks[i + 1].kind == TKind::Dot)
+            {
+                let q = toks[i - 2].slice(ctx.src);
+                if q[0].is_ascii_uppercase() && !is_std_noise_type(q) {
+                    let q_ln = ctx.line(toks[i - 2].off);
+                    ctx.emit_ref(q, b"", enclosing_sym, q_ln, RefKind::TypeRef, in_test);
+                    if ident[0].is_ascii_uppercase() {
+                        let ln = ctx.line(t.off);
+                        ctx.emit_ref_ex(
+                            ident,
+                            q,
+                            enclosing_sym,
+                            ln,
+                            RefKind::TypeRef,
+                            in_test,
+                            REF_FLAG_STATIC_PATH,
+                        );
+                    }
+                }
+            } else if (matches!(ctx.lang, Lang::Rust | Lang::Go | Lang::Cpp)
+                && ident[0].is_ascii_uppercase()
+                && !is_std_noise_type(ident)
+                && after < end
+                && toks[after].kind == TKind::LBrace
+                && !(i > start_tok
+                    && toks[i - 1].kind == TKind::Ident
+                    && matches!(
+                        toks[i - 1].slice(ctx.src),
+                        b"struct"
+                            | b"enum"
+                            | b"union"
+                            | b"trait"
+                            | b"impl"
+                            | b"type"
+                            | b"class"
+                            | b"interface"
+                            | b"mod"
+                            | b"if"
+                            | b"while"
+                            | b"match"
+                            | b"for"
+                            | b"in"
+                    )))
+                || (is_screaming_const(ident)
+                    && !(i > start_tok && matches!(toks[i - 1].kind, TKind::Dot | TKind::Colon2))
+                    && !(i + 1 < end && toks[i + 1].kind == TKind::Eq && toks[i + 1].len == 1)
+                    && !locals.contains(&fnv1a_64(ident)))
+            {
+                let ln = ctx.line(t.off);
+                ctx.emit_ref(ident, b"", enclosing_sym, ln, RefKind::TypeRef, in_test);
             }
         }
         i += 1;
@@ -1201,6 +1434,7 @@ fn extract_rust(ctx: &mut ExtractCtx<'_>) {
                         }
                         let mut end_ln = decl_line;
                         let mut next_i = p + 1;
+                        let mut enum_body: Option<(usize, usize)> = None;
                         if p < n && toks[p].kind == TKind::LBrace {
                             let cb = ctx.lex.close_of(p).unwrap_or(p);
                             end_ln = ctx.line(toks[cb].off);
@@ -1215,9 +1449,13 @@ fn extract_rust(ctx: &mut ExtractCtx<'_>) {
                                 });
                                 next_i = p + 1;
                             } else {
+                                if kind == SymKind::Enum {
+                                    enum_body = Some((p, cb));
+                                }
                                 next_i = cb + 1;
                             }
                         }
+                        let in_test_ty = in_test_scope || meta.cfg_test;
                         ctx.emit_sym(
                             tname,
                             cur_scope,
@@ -1230,8 +1468,20 @@ fn extract_rust(ctx: &mut ExtractCtx<'_>) {
                             attr_line,
                             decl_line,
                             end_ln,
-                            in_test_scope || meta.cfg_test,
+                            in_test_ty,
                         );
+                        if let Some((ob, cb)) = enum_body {
+                            let esp = ctx.out.push_bytes(tname);
+                            emit_brace_enum_variants(
+                                ctx,
+                                esp,
+                                ob,
+                                cb,
+                                false,
+                                SYM_FLAG_EXPORTED | (base_flags & SYM_FLAG_TEST),
+                                in_test_ty,
+                            );
+                        }
                         meta.clear();
                         i = next_i.min(n);
                     }

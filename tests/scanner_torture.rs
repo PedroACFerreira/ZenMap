@@ -707,9 +707,15 @@ fn bounded_recursion_on_worker_stack_and_300_sql_dollar_functions() {
     );
     let jv_r6_names: Vec<&str> = jv_r6.syms.iter().map(|s| jv_r6.str_at(s.name)).collect();
     assert!(
-        jv_r6_names.contains(&"realMethod") && !jv_r6_names.contains(&"FAST"),
-        "Java enum constants hijacked subsequent method: {jv_r6_names:?}"
+        jv_r6_names.contains(&"realMethod")
+            && jv_r6_names.contains(&"FAST")
+            && jv_r6_names.contains(&"SAFE"),
+        "Java enum constants or subsequent method missing: {jv_r6_names:?}"
     );
+    let fast_sym = jv_r6.syms.iter().find(|s| jv_r6.str_at(s.name) == "FAST").unwrap();
+    assert_eq!(fast_sym.kind, SymKind::Constant);
+    assert_ne!(fast_sym.flags & zenmap::model::SYM_FLAG_ENUM_VARIANT, 0);
+    assert_eq!(jv_r6.str_at(fast_sym.scope), "Mode");
     let sec_load = jv_r6.syms.iter().find(|s| jv_r6.str_at(s.name) == "secretLoad").unwrap();
     assert_eq!(
         sec_load.flags & zenmap::model::SYM_FLAG_EXPORTED,

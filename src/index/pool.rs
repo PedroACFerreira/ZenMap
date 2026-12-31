@@ -20,8 +20,8 @@ use crate::{
 };
 
 pub const POOL_MAGIC: &[u8; 8] = b"ZMAPWTP9";
-pub const POOL_DOMAIN_TAG: u64 = 0x5754_504F_4F4C_3039;
-pub const POOL_DIR_DOMAIN_TAG: u64 = 0x5754_5044_4952_3039;
+pub const POOL_DOMAIN_TAG: u64 = 0x5754_504F_4F4C_303A;
+pub const POOL_DIR_DOMAIN_TAG: u64 = 0x5754_5044_4952_303A;
 pub const KEY_GIT_OID: u8 = 1;
 pub const KEY_CONTENT_FP: u8 = 2;
 const DIR_ENTRY_BYTES: usize = 43;

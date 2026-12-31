@@ -236,6 +236,7 @@ pub const SYM_FLAG_PROTOTYPE: u8 = 1 << 2;
 pub const SYM_FLAG_TEST: u8 = 1 << 3;
 pub const SYM_FLAG_MOCK: u8 = 1 << 4;
 pub const SYM_FLAG_ASYNC: u8 = 1 << 5;
+pub const SYM_FLAG_ENUM_VARIANT: u8 = 1 << 6;
 
 repr_u8_enum! {
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
