@@ -19,7 +19,7 @@ use crate::{
     sys,
 };
 
-pub const POOL_MAGIC: &[u8; 8] = b"ZMAPWTPA";
+pub const POOL_MAGIC: &[u8; 8] = b"ZMAPWTPB";
 pub const POOL_DOMAIN_TAG: u64 = 0x5754_504F_4F4C_303B;
 pub const POOL_DIR_DOMAIN_TAG: u64 = 0x5754_5044_4952_303B;
 

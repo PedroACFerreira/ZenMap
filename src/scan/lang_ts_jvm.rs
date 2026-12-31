@@ -1768,12 +1768,17 @@ pub(in crate::scan) fn extract_java(ctx: &mut ExtractCtx<'_>) {
     let mut meta = PendingMeta::default();
     let mut locals = LocalSet::new();
     let mut i = 0usize;
+    let mut type_syms: Vec<(usize, u32)> = Vec::new();
 
     while i < n {
         while scopes.last().is_some_and(|s| i >= s.close_tok) {
             scopes.pop();
         }
+        while type_syms.last().is_some_and(|&(ct, _)| i >= ct) {
+            type_syms.pop();
+        }
         let cur_class = scopes.last().map(|s| s.name).unwrap_or_default();
+        let cur_type_sym = type_syms.last().map_or(u32::MAX, |&(_, sid)| sid);
         let t = toks[i];
 
         match t.kind {
@@ -1925,10 +1930,13 @@ pub(in crate::scan) fn extract_java(ctx: &mut ExtractCtx<'_>) {
                         let end_ln = ctx.line(toks[cb].off);
                         let sp = ctx.out.push_bytes(cname);
                         let is_test = meta.test_fn;
-                        ctx.emit_sym(
+                        let cls_sym_id = ctx.emit_sym(
                             cname, cur_class, sig_start, sig_end, meta.doc, meta.route, kind,
                             flags, attr_ln, decl_ln, end_ln, is_test,
                         );
+                        if kw == b"record" {
+                            ctx.emit_pascal_type_refs(p + 2, q, cls_sym_id, cname, false, is_test);
+                        }
                         scopes.push(ScopeFrame {
                             close_tok: cb,
                             name: sp,
@@ -1936,6 +1944,7 @@ pub(in crate::scan) fn extract_java(ctx: &mut ExtractCtx<'_>) {
                             is_type_body: true,
                             members_exported: false,
                         });
+                        type_syms.push((cb, cls_sym_id));
                         if kind == SymKind::Enum {
                             let ce = skip_to_semi(ctx.lex, q + 1, cb);
                             emit_brace_enum_variants(
@@ -2024,10 +2033,7 @@ pub(in crate::scan) fn extract_java(ctx: &mut ExtractCtx<'_>) {
                                 continue;
                             }
                         }
-                    } else if q < n
-                        && (toks[q].kind == TKind::Eq
-                            || (saw_static && saw_final && toks[q].kind == TKind::Semi))
-                    {
+                    } else if q < n && matches!(toks[q].kind, TKind::Eq | TKind::Semi) {
                         let fe = if toks[q].kind == TKind::Semi {
                             q
                         } else {
@@ -2054,9 +2060,26 @@ pub(in crate::scan) fn extract_java(ctx: &mut ExtractCtx<'_>) {
                                 meta.test_fn,
                             );
                         }
+                        let enc_sym =
+                            if const_sym_id != u32::MAX { const_sym_id } else { cur_type_sym };
+                        let mut cls_tmp = [0u8; 128];
+                        let cls_sl = {
+                            let cb = ctx.out.bytes_at(cur_class);
+                            let l = cb.len().min(cls_tmp.len());
+                            cls_tmp[..l].copy_from_slice(&cb[..l]);
+                            l
+                        };
+                        ctx.emit_pascal_type_refs(
+                            p,
+                            q,
+                            enc_sym,
+                            &cls_tmp[..cls_sl],
+                            false,
+                            meta.test_fn,
+                        );
                         if toks[q].kind == TKind::Eq {
                             locals.clear();
-                            scan_body_calls(ctx, const_sym_id, q, fe, meta.test_fn, &mut locals);
+                            scan_body_calls(ctx, enc_sym, q, fe, meta.test_fn, &mut locals);
                         }
                         meta.clear();
                         i = (fe + 1).min(n);
@@ -2084,12 +2107,17 @@ pub(in crate::scan) fn extract_solidity(ctx: &mut ExtractCtx<'_>) {
     let mut meta = PendingMeta::default();
     let mut locals = LocalSet::new();
     let mut i = 0usize;
+    let mut sol_type_syms: Vec<(usize, u32)> = Vec::new();
 
     while i < n {
         while scopes.last().is_some_and(|s| i >= s.close_tok) {
             scopes.pop();
         }
+        while sol_type_syms.last().is_some_and(|&(ct, _)| i >= ct) {
+            sol_type_syms.pop();
+        }
         let cur_contract = scopes.last().map(|s| s.name).unwrap_or_default();
+        let cur_contract_sym = sol_type_syms.last().map_or(u32::MAX, |&(_, sid)| sid);
         let t = toks[i];
         match t.kind {
             TKind::Doc => {
@@ -2129,7 +2157,7 @@ pub(in crate::scan) fn extract_solidity(ctx: &mut ExtractCtx<'_>) {
                                 let end_ln = ctx.line(toks[cb].off);
                                 let sig_end = toks[q - 1].off + toks[q - 1].len as u32;
                                 let sp = ctx.out.push_bytes(cname);
-                                ctx.emit_sym(
+                                let c_sym_id = ctx.emit_sym(
                                     cname,
                                     cur_contract,
                                     t.off,
@@ -2150,6 +2178,7 @@ pub(in crate::scan) fn extract_solidity(ctx: &mut ExtractCtx<'_>) {
                                     is_type_body: true,
                                     members_exported: false,
                                 });
+                                sol_type_syms.push((cb, c_sym_id));
                             }
                             i = (q + 1).min(n);
                         } else {
@@ -2262,7 +2291,7 @@ pub(in crate::scan) fn extract_solidity(ctx: &mut ExtractCtx<'_>) {
                         let sig_end = toks[sig_last].off + toks[sig_last].len as u32;
                         let end_ln =
                             if semi < n { ctx.line(toks[semi].off).max(decl_ln) } else { decl_ln };
-                        ctx.emit_sym(
+                        let ta_id = ctx.emit_sym(
                             tname,
                             cur_contract,
                             t.off,
@@ -2276,11 +2305,12 @@ pub(in crate::scan) fn extract_solidity(ctx: &mut ExtractCtx<'_>) {
                             end_ln,
                             false,
                         );
+                        ctx.emit_pascal_type_refs(i + 3, semi, ta_id, tname, false, false);
                         meta.clear();
                         i = (semi + 1).min(n);
                     }
                     _ => {
-                        if !matches!(kw, b"pragma" | b"using" | b"return") {
+                        if !matches!(kw, b"pragma" | b"using" | b"return" | b"emit" | b"revert") {
                             let mut h = i;
                             let h_lim = (i + 32).min(n);
                             let mut saw_const_or_immut = false;
@@ -2312,34 +2342,36 @@ pub(in crate::scan) fn extract_solidity(ctx: &mut ExtractCtx<'_>) {
                                 h += 1;
                             }
                             if !has_paren
-                                && saw_const_or_immut
                                 && h > i + 1
                                 && h < n
                                 && matches!(toks[h].kind, TKind::Eq | TKind::Semi)
                                 && toks[h - 1].kind == TKind::Ident
                             {
+                                let semi = if toks[h].kind == TKind::Semi {
+                                    h
+                                } else {
+                                    skip_to_semi(ctx.lex, h + 1, n)
+                                };
                                 let vname = toks[h - 1].slice(ctx.src);
-                                if !matches!(
-                                    vname,
-                                    b"constant"
-                                        | b"immutable"
-                                        | b"public"
-                                        | b"private"
-                                        | b"internal"
-                                        | b"override"
-                                ) {
-                                    let semi = if toks[h].kind == TKind::Semi {
-                                        h
-                                    } else {
-                                        skip_to_semi(ctx.lex, h + 1, n)
-                                    };
+                                let mut enc_sym = cur_contract_sym;
+                                if saw_const_or_immut
+                                    && !matches!(
+                                        vname,
+                                        b"constant"
+                                            | b"immutable"
+                                            | b"public"
+                                            | b"private"
+                                            | b"internal"
+                                            | b"override"
+                                    )
+                                {
                                     let end_ln = if semi < n {
                                         ctx.line(toks[semi].off).max(decl_ln)
                                     } else {
                                         decl_ln
                                     };
                                     let sig_end = toks[h - 1].off + toks[h - 1].len as u32;
-                                    let sym_id = ctx.emit_sym(
+                                    enc_sym = ctx.emit_sym(
                                         vname,
                                         cur_contract,
                                         t.off,
@@ -2353,14 +2385,31 @@ pub(in crate::scan) fn extract_solidity(ctx: &mut ExtractCtx<'_>) {
                                         end_ln,
                                         false,
                                     );
-                                    if toks[h].kind == TKind::Eq && semi > h {
-                                        locals.clear();
-                                        scan_body_calls(ctx, sym_id, h, semi, false, &mut locals);
-                                    }
-                                    meta.clear();
-                                    i = (semi + 1).min(n);
-                                    continue;
                                 }
+                                if cur_contract.len > 0 {
+                                    let mut cc_tmp = [0u8; 128];
+                                    let cc_sl = {
+                                        let cb = ctx.out.bytes_at(cur_contract);
+                                        let l = cb.len().min(cc_tmp.len());
+                                        cc_tmp[..l].copy_from_slice(&cb[..l]);
+                                        l
+                                    };
+                                    ctx.emit_pascal_type_refs(
+                                        i,
+                                        h,
+                                        enc_sym,
+                                        &cc_tmp[..cc_sl],
+                                        false,
+                                        false,
+                                    );
+                                }
+                                if toks[h].kind == TKind::Eq && semi > h {
+                                    locals.clear();
+                                    scan_body_calls(ctx, enc_sym, h, semi, false, &mut locals);
+                                }
+                                meta.clear();
+                                i = (semi + 1).min(n);
+                                continue;
                             }
                         }
                         meta.clear();

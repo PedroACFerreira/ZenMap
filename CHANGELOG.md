@@ -4,6 +4,12 @@ All notable changes to `ZenMap` (`zmap`) are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.9] - 2026-12-31
+
+### Fixed
+
+- **Strict in-workspace symlink containment & complete Java/Solidity/C/C++ field & return `TypeRef` indexing (`INDEX_VERSION = 7`, `ZMAPWTPB`):** Confined relative in-workspace symlink arguments inside `resolve_target_and_subpath` so a symlink pointing outside a repository never pivots indexing to an external directory; indexed return types before `(` across Java, C, and C++ callables (`public Receipt capture(...)`, `QueryPlan build_plan()`); and indexed field, record-component, state-variable, `struct`, `typedef`, and `using` type references across Java, Solidity, and C/C++.
+
 ## [0.1.8] - 2026-12-31
 
 ### Changed

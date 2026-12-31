@@ -395,6 +395,23 @@ fn qualify_with_scope_and_file(raw_sym: &str, scope: Option<&str>, file: Option<
     }
 }
 
+fn lexical_path_stays_in_root(work_dir: &Path, ws_root: &Path, raw_path: &Path) -> bool {
+    use std::path::Component;
+    let joined =
+        if raw_path.is_absolute() { raw_path.to_path_buf() } else { work_dir.join(raw_path) };
+    let mut norm = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                norm.pop();
+            }
+            other => norm.push(other.as_os_str()),
+        }
+    }
+    norm.starts_with(ws_root)
+}
+
 fn resolve_target_and_subpath(work_dir: &Path, raw_path: &str) -> (PathBuf, Option<String>) {
     let p_in = Path::new(raw_path);
     let cand = if p_in.is_absolute() { p_in.to_path_buf() } else { work_dir.join(p_in) };
@@ -412,6 +429,14 @@ fn resolve_target_and_subpath(work_dir: &Path, raw_path: &str) -> (PathBuf, Opti
     let wd_canon = std::fs::canonicalize(work_dir).unwrap_or_else(|_| work_dir.to_path_buf());
     let wd_umbrella = sys::is_umbrella_dir(&wd_canon);
     let wd_ws = (!wd_umbrella).then(|| crate::git::discover_workspace(&wd_canon).ok()).flatten();
+    if let Some(ref w) = wd_ws
+        && lexical_path_stays_in_root(&wd_canon, &w.root, p_in)
+        && !canon_cand.starts_with(&w.root)
+    {
+        // Never follow an in-workspace symlink out of `w.root` into an external directory!
+        let sub = raw_path.replace('\\', "/");
+        return (work_dir.to_path_buf(), (!sub.is_empty()).then_some(sub));
+    }
     let cand_ws = crate::git::discover_workspace(&cand_dir).ok();
 
     let use_work_dir = match (&wd_ws, &cand_ws) {

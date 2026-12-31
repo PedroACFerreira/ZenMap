@@ -1302,3 +1302,79 @@ fn v018_outline_globs_symbols_gitignored_and_multi_workspace() {
     assert!(st.contains("\"last_cli_err_hint\":\"empty-scope\""), "{st}");
     assert!(!st.contains("nonexistent_secret_dir"), "{st}");
 }
+
+#[test]
+fn v019_symlink_containment_and_java_cpp_solidity_field_return_typerefs() {
+    let scratch = TestScratchDir::new("v019_containment_typerefs");
+    let cache = scratch.path().join("cache");
+    let repo = scratch.path().join("repo");
+    let outside = scratch.path().join("outside_secret");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("secret.py"), "def ultra_private_fn() -> int:\n    return 99\n")
+        .unwrap();
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(outside.join("secret.py"), repo.join("escape_link.py")).unwrap();
+        let esc = Command::new(zmap_bin())
+            .env("ZMAP_CACHE_DIR", &cache)
+            .current_dir(&repo)
+            .args(["outline", "escape_link.py"])
+            .output()
+            .unwrap();
+        assert_eq!(esc.status.code(), Some(2));
+        let esc_all = format!(
+            "{}{}",
+            String::from_utf8_lossy(&esc.stdout),
+            String::from_utf8_lossy(&esc.stderr)
+        );
+        assert!(
+            !esc_all.contains("ultra_private_fn") && !esc_all.contains("outside_secret"),
+            "in-repo symlink escaped workspace boundary: {esc_all}"
+        );
+    }
+
+    fs::write(
+        repo.join("src/Billing.java"),
+        "package demo;\npublic record ChargeRow(TaxBucket bucket) {}\npublic class BillingFacade {\n    private PaymentGateway gateway;\n    public ChargeReceipt capture(InvoiceSpec spec) { return null; }\n}\nclass TaxBucket {}\nclass PaymentGateway {}\nclass InvoiceSpec {}\nclass ChargeReceipt {}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/Vault.sol"),
+        "pragma solidity ^0.8.20;\ntype ShareAmount is VaultUnit;\nstruct VaultUnit { uint256 raw; }\nstruct StakeOrder { RewardToken asset; }\ncontract StakingVault {\n    RewardToken public rewardAsset;\n    function deposit(StakeOrder calldata order) external returns (bool) { return true; }\n}\ncontract RewardToken {}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/engine.hpp"),
+        "struct ConnPool {};\nstruct QueryPlan {};\nusing PlanAlias = QueryPlan;\ntypedef ConnPool PoolHandle;\nclass ExecutionNode {\n    ConnPool* pool;\npublic:\n    QueryPlan build_plan();\n};\n",
+    )
+    .unwrap();
+
+    for (sym, expected_substr) in [
+        ("TaxBucket", "ChargeRow"),
+        ("PaymentGateway", "BillingFacade"),
+        ("ChargeReceipt", "BillingFacade::capture"),
+        ("InvoiceSpec", "BillingFacade::capture"),
+        ("VaultUnit", "ShareAmount"),
+        ("RewardToken", "StakeOrder"),
+        ("ConnPool", "ExecutionNode"),
+        ("QueryPlan", "ExecutionNode::build_plan"),
+    ] {
+        let out = Command::new(zmap_bin())
+            .env("ZMAP_CACHE_DIR", &cache)
+            .current_dir(&repo)
+            .args(["refs", sym, "--callers"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "refs {sym} --callers failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let txt = String::from_utf8_lossy(&out.stdout);
+        assert!(txt.contains(expected_substr), "expected {expected_substr} for {sym}, got: {txt}");
+    }
+}

@@ -23,12 +23,17 @@ pub(in crate::scan) fn extract_c_cpp(ctx: &mut ExtractCtx<'_>) {
     let mut meta = PendingMeta::default();
     let mut locals = LocalSet::new();
     let mut i = 0usize;
+    let mut cpp_type_syms: Vec<(usize, u32)> = Vec::new();
 
     while i < n {
         while scopes.last().is_some_and(|s| i >= s.close_tok) {
             scopes.pop();
         }
+        while cpp_type_syms.last().is_some_and(|&(ct, _)| i >= ct) {
+            cpp_type_syms.pop();
+        }
         let cur_scope = scopes.last().map(|s| s.name).unwrap_or_default();
+        let cur_type_sym = cpp_type_syms.last().map_or(u32::MAX, |&(_, sid)| sid);
         let t = toks[i];
 
         match t.kind {
@@ -228,6 +233,7 @@ pub(in crate::scan) fn extract_c_cpp(ctx: &mut ExtractCtx<'_>) {
                             } else {
                                 Span32::default()
                             };
+                            let td_sym_id = ctx.out.syms.len() as u32;
                             ctx.out.syms.push(ExtractedSym {
                                 name: name_sp,
                                 scope: cur_scope,
@@ -240,6 +246,16 @@ pub(in crate::scan) fn extract_c_cpp(ctx: &mut ExtractCtx<'_>) {
                                 decl_line,
                                 end_line: end_ln.max(decl_line),
                             });
+                            if td_kind != SymKind::Enum {
+                                ctx.emit_pascal_type_refs(
+                                    lb + 1,
+                                    cb,
+                                    td_sym_id,
+                                    aname,
+                                    false,
+                                    false,
+                                );
+                            }
                             if let Some(tg) = tag_opt
                                 && tg != aname
                             {
@@ -321,7 +337,7 @@ pub(in crate::scan) fn extract_c_cpp(ctx: &mut ExtractCtx<'_>) {
                         }
                         if np > i + 1 && toks[np].kind == TKind::Ident {
                             let tname = toks[np].slice(ctx.src);
-                            ctx.emit_sym(
+                            let ta_id = ctx.emit_sym(
                                 tname,
                                 cur_scope,
                                 t.off,
@@ -335,6 +351,7 @@ pub(in crate::scan) fn extract_c_cpp(ctx: &mut ExtractCtx<'_>) {
                                 end_ln,
                                 false,
                             );
+                            ctx.emit_pascal_type_refs(i + 1, np, ta_id, tname, false, false);
                         }
                     }
                     meta.clear();
@@ -364,7 +381,7 @@ pub(in crate::scan) fn extract_c_cpp(ctx: &mut ExtractCtx<'_>) {
                             } else {
                                 decl_line
                             };
-                            ctx.emit_sym(
+                            let ta_id = ctx.emit_sym(
                                 tname,
                                 cur_scope,
                                 t.off,
@@ -378,6 +395,7 @@ pub(in crate::scan) fn extract_c_cpp(ctx: &mut ExtractCtx<'_>) {
                                 end_ln,
                                 false,
                             );
+                            ctx.emit_pascal_type_refs(eq_p + 1, semi, ta_id, tname, false, false);
                         }
                     }
                     meta.clear();
@@ -479,7 +497,7 @@ pub(in crate::scan) fn extract_c_cpp(ctx: &mut ExtractCtx<'_>) {
                                 );
                             }
                             let sp = ctx.out.push_bytes(cname);
-                            ctx.emit_sym(
+                            let cls_sym_id = ctx.emit_sym(
                                 cname,
                                 cur_scope,
                                 t.off,
@@ -493,7 +511,7 @@ pub(in crate::scan) fn extract_c_cpp(ctx: &mut ExtractCtx<'_>) {
                                 end_ln,
                                 false,
                             );
-                            if matches!(kind, SymKind::Class | SymKind::Struct) {
+                            if matches!(kind, SymKind::Class | SymKind::Struct | SymKind::Union) {
                                 scopes.push(ScopeFrame {
                                     close_tok: cb,
                                     name: sp,
@@ -501,6 +519,7 @@ pub(in crate::scan) fn extract_c_cpp(ctx: &mut ExtractCtx<'_>) {
                                     is_type_body: true,
                                     members_exported: false,
                                 });
+                                cpp_type_syms.push((cb, cls_sym_id));
                                 i = q + 1;
                             } else {
                                 if kind == SymKind::Enum {
@@ -570,17 +589,42 @@ pub(in crate::scan) fn extract_c_cpp(ctx: &mut ExtractCtx<'_>) {
                             _ => p += 1,
                         }
                     }
-                    if paren_idx.is_none() && p < n && toks[p].kind == TKind::Eq {
+                    if paren_idx.is_none()
+                        && p < n
+                        && matches!(toks[p].kind, TKind::Eq | TKind::Semi)
+                    {
                         let bound = scopes.last().map_or(n, |sc| sc.close_tok);
-                        let fe = skip_to_semi(ctx.lex, p + 1, bound);
-                        locals.clear();
-                        scan_body_calls(ctx, u32::MAX, p, fe, false, &mut locals);
-                        meta.clear();
-                        i = if fe < n && toks[fe].kind == TKind::Semi {
-                            fe + 1
+                        if cur_type_sym != u32::MAX && p > i {
+                            let mut sc_tmp = [0u8; 128];
+                            let sc_sl = {
+                                let cb = ctx.out.bytes_at(cur_scope);
+                                let l = cb.len().min(sc_tmp.len());
+                                sc_tmp[..l].copy_from_slice(&cb[..l]);
+                                l
+                            };
+                            ctx.emit_pascal_type_refs(
+                                i,
+                                p,
+                                cur_type_sym,
+                                &sc_tmp[..sc_sl],
+                                false,
+                                false,
+                            );
+                        }
+                        if toks[p].kind == TKind::Eq {
+                            let fe = skip_to_semi(ctx.lex, p + 1, bound);
+                            locals.clear();
+                            scan_body_calls(ctx, cur_type_sym, p, fe, false, &mut locals);
+                            meta.clear();
+                            i = if fe < n && toks[fe].kind == TKind::Semi {
+                                fe + 1
+                            } else {
+                                fe.max(i + 1)
+                            };
                         } else {
-                            fe.max(i + 1)
-                        };
+                            meta.clear();
+                            i = p + 1;
+                        }
                         continue;
                     }
                     if let Some(op) = paren_idx

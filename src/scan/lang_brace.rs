@@ -210,7 +210,39 @@ impl<'a> ExtractCtx<'a> {
             in_test,
         );
         if let Some((op, _)) = params {
-            self.emit_pascal_type_refs(op, body_tok.min(n), sym_id, name_b, false, in_test);
+            let mut sig_tok_start = op;
+            if matches!(self.lang, Lang::Java | Lang::C | Lang::Cpp | Lang::Solidity) {
+                let mut back = 0usize;
+                while sig_tok_start > 0 && back < 16 && toks[sig_tok_start - 1].off >= sig_start_off
+                {
+                    sig_tok_start -= 1;
+                    back += 1;
+                }
+            }
+            let scope_self_b = if scope.len > 0 {
+                // Copy scope bytes aside on stack if short so `self` can borrow mutably.
+                let sb = self.out.bytes_at(scope);
+                let mut tmp = [0u8; 128];
+                let sl = sb.len().min(tmp.len());
+                tmp[..sl].copy_from_slice(&sb[..sl]);
+                Some((tmp, sl))
+            } else {
+                None
+            };
+            self.emit_pascal_type_refs_ex(
+                sig_tok_start,
+                body_tok.min(n),
+                sym_id,
+                name_b,
+                scope_self_b.as_ref().map_or(b"" as &[u8], |(b, l)| &b[..*l]),
+                false,
+                in_test,
+            );
+        } else if self.lang == Lang::Solidity
+            && kind == SymKind::Struct
+            && let Some(cb) = cb_opt
+        {
+            self.emit_pascal_type_refs(body_tok + 1, cb, sym_id, name_b, false, in_test);
         }
         meta.clear();
         if let Some(cb) = cb_opt {
@@ -319,6 +351,28 @@ impl<'a> ExtractCtx<'a> {
         enum_payload_only: bool,
         in_test: bool,
     ) {
+        self.emit_pascal_type_refs_ex(
+            start_tok,
+            end_tok,
+            enclosing_sym,
+            self_name,
+            b"",
+            enum_payload_only,
+            in_test,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_pascal_type_refs_ex(
+        &mut self,
+        start_tok: usize,
+        end_tok: usize,
+        enclosing_sym: u32,
+        self_name: &[u8],
+        extra_skip_name: &[u8],
+        enum_payload_only: bool,
+        in_test: bool,
+    ) {
         let toks = &self.lex.toks;
         let n = toks.len();
         let end = end_tok.min(n);
@@ -345,6 +399,7 @@ impl<'a> ExtractCtx<'a> {
                 || !id[0].is_ascii_uppercase()
                 || !id.iter().any(u8::is_ascii_lowercase)
                 || id == self_name
+                || (!extra_skip_name.is_empty() && id == extra_skip_name)
                 || is_std_wrapper_type(id)
             {
                 continue;
@@ -375,10 +430,10 @@ impl<'a> ExtractCtx<'a> {
                     toks[k + 1].kind,
                     TKind::Comma | TKind::RParen | TKind::Semi | TKind::Eq
                 )
-                && (matches!(
-                    toks[k - 1].kind,
-                    TKind::Ident | TKind::Star | TKind::RAngle | TKind::RBrack
-                ) || toks[k - 1].slice(self.src) == b"&")
+                && ((toks[k - 1].kind == TKind::Ident
+                    && !is_decl_modifier_or_kw(toks[k - 1].slice(self.src)))
+                    || matches!(toks[k - 1].kind, TKind::Star | TKind::RAngle | TKind::RBrack)
+                    || toks[k - 1].slice(self.src) == b"&")
             {
                 continue;
             }
@@ -402,6 +457,65 @@ impl<'a> ExtractCtx<'a> {
             }
         }
     }
+}
+
+fn is_decl_modifier_or_kw(w: &[u8]) -> bool {
+    matches!(
+        w,
+        b"public"
+            | b"private"
+            | b"protected"
+            | b"static"
+            | b"final"
+            | b"abstract"
+            | b"synchronized"
+            | b"native"
+            | b"transient"
+            | b"volatile"
+            | b"strictfp"
+            | b"default"
+            | b"sealed"
+            | b"throws"
+            | b"extends"
+            | b"implements"
+            | b"permits"
+            | b"is"
+            | b"returns"
+            | b"return"
+            | b"const"
+            | b"constexpr"
+            | b"consteval"
+            | b"constinit"
+            | b"inline"
+            | b"virtual"
+            | b"explicit"
+            | b"friend"
+            | b"mutable"
+            | b"typename"
+            | b"struct"
+            | b"class"
+            | b"union"
+            | b"enum"
+            | b"typedef"
+            | b"using"
+            | b"extern"
+            | b"register"
+            | b"thread_local"
+            | b"auto"
+            | b"calldata"
+            | b"memory"
+            | b"storage"
+            | b"payable"
+            | b"view"
+            | b"pure"
+            | b"external"
+            | b"internal"
+            | b"indexed"
+            | b"anonymous"
+            | b"immutable"
+            | b"constant"
+            | b"override"
+    )
 }
 
 fn is_std_wrapper_type(name: &[u8]) -> bool {
