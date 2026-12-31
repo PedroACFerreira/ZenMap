@@ -681,7 +681,7 @@ pub(in crate::scan) fn extract_ts_js(ctx: &mut ExtractCtx<'_>) {
                     i += 1;
                 }
             }
-            TKind::Ident => {
+            TKind::Ident | TKind::Hash if cur_class.len > 0 || t.kind == TKind::Ident => {
                 let sig_start = t.off;
                 let mut p = i;
                 let mut is_exported = false;
@@ -744,7 +744,13 @@ pub(in crate::scan) fn extract_ts_js(ctx: &mut ExtractCtx<'_>) {
                     continue;
                 }
 
-                if p >= n || toks[p].kind != TKind::Ident {
+                let is_hash_priv = cur_class.len > 0
+                    && p + 1 < n
+                    && toks[p].kind == TKind::Hash
+                    && toks[p + 1].kind == TKind::Ident
+                    && toks[p].off + 1 == toks[p + 1].off;
+
+                if p >= n || (toks[p].kind != TKind::Ident && !is_hash_priv) {
                     meta.clear();
                     i = p.max(i + 1);
                     continue;
@@ -753,8 +759,11 @@ pub(in crate::scan) fn extract_ts_js(ctx: &mut ExtractCtx<'_>) {
                 let kw = toks[p].slice(ctx.src);
                 let decl_ln = ctx.line(toks[p].off);
                 let attr_ln = meta.attr_or(decl_ln);
-                let mut flags =
-                    if is_exported || cur_class.len > 0 { SYM_FLAG_EXPORTED } else { 0 };
+                let mut flags = if is_exported || (cur_class.len > 0 && !is_hash_priv) {
+                    SYM_FLAG_EXPORTED
+                } else {
+                    0
+                };
                 if is_async {
                     flags |= SYM_FLAG_ASYNC;
                 }
@@ -1074,6 +1083,20 @@ pub(in crate::scan) fn extract_ts_js(ctx: &mut ExtractCtx<'_>) {
                                         u32::MAX
                                     };
                                 if has_eq && init_end > q {
+                                    if cur_class.len == 0
+                                        && q + 3 < init_end
+                                        && toks[q + 1].kind == TKind::Ident
+                                        && toks[q + 1].slice(ctx.src) == b"require"
+                                        && toks[q + 2].kind == TKind::LParen
+                                        && toks[q + 3].kind == TKind::Str
+                                    {
+                                        let ms = ctx
+                                            .out
+                                            .push_bytes(strip_quotes(toks[q + 3].slice(ctx.src)));
+                                        ctx.out
+                                            .imports
+                                            .push(ExtractedImport::new(ms, Span32::default()));
+                                    }
                                     locals.clear();
                                     scan_body_calls(
                                         ctx,
@@ -1175,6 +1198,28 @@ pub(in crate::scan) fn extract_ts_js(ctx: &mut ExtractCtx<'_>) {
                                 locals.clear();
                                 scan_body_calls(ctx, first_sym_id, d, pat_cb, false, &mut locals);
                                 if has_eq && init_end > q {
+                                    if cur_class.len == 0
+                                        && q + 3 < init_end
+                                        && toks[q + 1].kind == TKind::Ident
+                                        && toks[q + 1].slice(ctx.src) == b"require"
+                                        && toks[q + 2].kind == TKind::LParen
+                                        && toks[q + 3].kind == TKind::Str
+                                    {
+                                        let ms = ctx
+                                            .out
+                                            .push_bytes(strip_quotes(toks[q + 3].slice(ctx.src)));
+                                        if destruct_names.is_empty() {
+                                            ctx.out
+                                                .imports
+                                                .push(ExtractedImport::new(ms, Span32::default()));
+                                        } else {
+                                            for &bi in &destruct_names {
+                                                let im =
+                                                    ctx.out.push_bytes(toks[bi].slice(ctx.src));
+                                                ctx.out.imports.push(ExtractedImport::new(ms, im));
+                                            }
+                                        }
+                                    }
                                     scan_body_calls(
                                         ctx,
                                         first_sym_id,
@@ -1209,15 +1254,29 @@ pub(in crate::scan) fn extract_ts_js(ctx: &mut ExtractCtx<'_>) {
                             }
                         }
                     }
-                    _ if cur_class.len > 0 && !is_non_call_keyword(ctx.lang, kw) => {
-                        let mut m_idx = p;
-                        if matches!(kw, b"get" | b"set")
-                            && m_idx + 1 < n
-                            && toks[m_idx + 1].kind == TKind::Ident
-                        {
-                            m_idx += 1;
-                        }
-                        let mname = toks[m_idx].slice(ctx.src);
+                    _ if cur_class.len > 0
+                        && (is_hash_priv || !is_non_call_keyword(ctx.lang, kw)) =>
+                    {
+                        let (m_idx, mname): (usize, &[u8]) = if is_hash_priv {
+                            let id_end = toks[p + 1].off as usize + toks[p + 1].len as usize;
+                            (p + 1, &ctx.src[toks[p].off as usize..id_end])
+                        } else if matches!(kw, b"get" | b"set") && p + 1 < n {
+                            if toks[p + 1].kind == TKind::Ident {
+                                (p + 1, toks[p + 1].slice(ctx.src))
+                            } else if p + 2 < n
+                                && toks[p + 1].kind == TKind::Hash
+                                && toks[p + 2].kind == TKind::Ident
+                                && toks[p + 1].off + 1 == toks[p + 2].off
+                            {
+                                flags &= !SYM_FLAG_EXPORTED;
+                                let id_end = toks[p + 2].off as usize + toks[p + 2].len as usize;
+                                (p + 2, &ctx.src[toks[p + 1].off as usize..id_end])
+                            } else {
+                                (p, toks[p].slice(ctx.src))
+                            }
+                        } else {
+                            (p, toks[p].slice(ctx.src))
+                        };
                         let mut q = m_idx + 1;
                         while q < n
                             && (toks[q].kind == TKind::Bang

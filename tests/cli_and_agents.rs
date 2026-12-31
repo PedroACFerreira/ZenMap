@@ -406,3 +406,160 @@ fn doctor_verify_bench_cache_and_redacted_telemetry_ledger() {
         );
     }
 }
+
+#[test]
+fn v014_non_watched_dir_edits_stay_warm_and_cli_ergonomics() {
+    let scratch = TestScratchDir::new("v014_warm_and_cli");
+    let cache = scratch.path().join("cache");
+    let repo = scratch.path().join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("src/alpha.rs"),
+        "pub struct EngineConfig;\npub fn boot_engine() -> EngineConfig { EngineConfig }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/beta.rs"),
+        "use crate::alpha::boot_engine;\npub fn start_system() { let _ = boot_engine(); }\n",
+    )
+    .unwrap();
+    fs::write(repo.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+
+    // Enable telemetry in isolated cache and build initial index
+    let st_on = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .args(["--telemetry", "on"])
+        .status()
+        .unwrap();
+    assert!(st_on.success());
+
+    let q1 = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .args(["--repo", repo.to_str().unwrap(), "-d", "2"])
+        .output()
+        .unwrap();
+    assert!(q1.status.success(), "implicit `zmap -d 2` failed: {:?}", q1);
+    let q1_out = String::from_utf8_lossy(&q1.stdout);
+    assert!(q1_out.contains("boot_engine") && q1_out.contains("start_system"));
+
+    #[cfg(unix)]
+    let stats_ino_before = {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(cache.join("stats.json")).unwrap().ino()
+    };
+
+    // Touch non-watched files in BOTH repo root and `src/` (`Cargo.toml`, `README.md`, `.swap.swp`)!
+    fs::write(repo.join("README.md"), "# Updated docs\n").unwrap();
+    fs::write(repo.join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.2.0\"\n")
+        .unwrap();
+    fs::write(repo.join("src/.alpha.rs.swp"), "vim swap").unwrap();
+
+    // Multi-path + basename outline + `--format=json` + `-k struct`: MUST hit warm cache (0 rebuilds)!
+    let q2 = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .current_dir(&repo)
+        .args(["outline", "alpha.rs", "beta.rs", "-k", "fn", "--format=json"])
+        .output()
+        .unwrap();
+    assert!(q2.status.success());
+    let q2_out = String::from_utf8_lossy(&q2.stdout);
+    assert!(
+        q2_out.contains("boot_engine")
+            && q2_out.contains("start_system")
+            && !q2_out.contains("\"name\":\"EngineConfig\""),
+        "multi-path + `-k fn` outline unexpected: {q2_out}"
+    );
+
+    // Space-separated `slice <file> <symbol>` and `slice <file> <start> <end>` + case-insensitive `def`/`callers`
+    let sl_space = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .current_dir(&repo)
+        .args(["slice", "alpha.rs", "boot_engine"])
+        .output()
+        .unwrap();
+    assert!(sl_space.status.success());
+    assert!(String::from_utf8_lossy(&sl_space.stdout).contains("pub fn boot_engine()"));
+
+    let sl_lines = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .current_dir(&repo)
+        .args(["slice", "Cargo.toml", "1", "2"])
+        .output()
+        .unwrap();
+    assert!(sl_lines.status.success());
+    assert!(String::from_utf8_lossy(&sl_lines.stdout).contains("[package]"));
+
+    let ci_def = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .current_dir(&repo)
+        .args(["def", "engineconfig", "-t", "rust"])
+        .output()
+        .unwrap();
+    assert!(ci_def.status.success());
+    assert!(String::from_utf8_lossy(&ci_def.stdout).contains("EngineConfig"));
+
+    let callers_cmd = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .current_dir(&repo)
+        .args(["callers", "boot_engine"])
+        .output()
+        .unwrap();
+    assert!(callers_cmd.status.success());
+    let callers_s = String::from_utf8_lossy(&callers_cmd.stdout);
+    assert!(
+        callers_s.contains("start_system") && !callers_s.contains("Definitions"),
+        "`zmap callers` should set callers_only: {callers_s}"
+    );
+
+    let files_cmd = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .current_dir(&repo)
+        .args(["files", "-l", "rust"])
+        .output()
+        .unwrap();
+    assert!(files_cmd.status.success());
+    let files_s = String::from_utf8_lossy(&files_cmd.stdout);
+    assert!(files_s.contains("src/alpha.rs") && files_s.contains("src/beta.rs"));
+
+    // Verify cold_builds stayed at 1 despite non-watched edits in root and `src/`!
+    let stats_json = fs::read_to_string(cache.join("stats.json")).unwrap();
+    assert!(
+        stats_json.contains("\"cold_builds\":1,") && stats_json.contains("\"warm_hits\":6,"),
+        "non-watched directory edits triggered false cold rebuild: {stats_json}"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let stats_ino_after = fs::metadata(cache.join("stats.json")).unwrap().ino();
+        assert_eq!(
+            stats_ino_before, stats_ino_after,
+            "stats.json should update in place via pwrite without churning inodes"
+        );
+    }
+
+    // Verify PII redaction on CLI errors
+    let _ = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .current_dir(&repo)
+        .args(["def", "--bogus-secret=UltraSecretToken123", "boot_engine"])
+        .output()
+        .unwrap();
+    let stats_after_err = fs::read_to_string(cache.join("stats.json")).unwrap();
+    assert!(
+        stats_after_err.contains("\"cli_err_flag\":1")
+            && stats_after_err.contains("\"last_cli_err_hint\":\"--bogus-secret\"")
+            && !stats_after_err.contains("UltraSecretToken123"),
+        "CLI error hint failed redaction: {stats_after_err}"
+    );
+
+    // Now add an actual watched `.rs` file in `src/` -> MUST rebuild and discover new symbol!
+    fs::write(repo.join("src/gamma.rs"), "pub fn brand_new_watched_fn() {}\n").unwrap();
+    let q_new = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .current_dir(&repo)
+        .args(["def", "brand_new_watched_fn"])
+        .output()
+        .unwrap();
+    assert!(q_new.status.success());
+}

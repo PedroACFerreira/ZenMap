@@ -957,6 +957,7 @@ fn dir_entry_mix64_bytes(bytes: &[u8], kind_b: u8) -> u64 {
     x ^ (x >> 31)
 }
 
+#[cfg(not(unix))]
 #[inline]
 fn dir_entry_mix64(fname: &std::ffi::OsStr, ft: &fs::FileType) -> u64 {
     let kind_b: u8 = if ft.is_dir() {
@@ -966,11 +967,6 @@ fn dir_entry_mix64(fname: &std::ffi::OsStr, ft: &fs::FileType) -> u64 {
     } else {
         0
     };
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        dir_entry_mix64_bytes(fname.as_bytes(), kind_b)
-    }
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -984,9 +980,54 @@ fn dir_entry_mix64(fname: &std::ffi::OsStr, ft: &fs::FileType) -> u64 {
         x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
         x ^ (x >> 31)
     }
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(not(windows))]
     {
         dir_entry_mix64_bytes(fname.to_string_lossy().as_bytes(), kind_b)
+    }
+}
+
+#[inline]
+pub(crate) fn is_watched_dir_entry(is_root: bool, name_b: &[u8], kind_b: u8) -> bool {
+    match kind_b {
+        1 => {
+            !is_always_skipped_dir(name_b)
+                && !(name_b.first() == Some(&b'.') && name_b != b".github")
+        }
+        2 => {
+            name_b == b".gitignore"
+                || name_b == b".ignore"
+                || (is_root && name_b == b".gitattributes")
+                || (!name_b.ends_with(b".min.js")
+                    && !name_b.ends_with(b".bundle.js")
+                    && Lang::from_path_bytes(name_b).is_some())
+        }
+        _ => false,
+    }
+}
+
+#[inline]
+fn watched_entry_mix64(is_root: bool, fname: &std::ffi::OsStr, ft: &fs::FileType) -> Option<u64> {
+    let kind_b = if ft.is_dir() {
+        1u8
+    } else if ft.is_file() {
+        2u8
+    } else {
+        return None;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let name_b = fname.as_bytes();
+        is_watched_dir_entry(is_root, name_b, kind_b).then(|| dir_entry_mix64_bytes(name_b, kind_b))
+    }
+    #[cfg(not(unix))]
+    {
+        if let Some(s) = fname.to_str()
+            && !is_watched_dir_entry(is_root, s.as_bytes(), kind_b)
+        {
+            return None;
+        }
+        Some(dir_entry_mix64(fname, ft))
     }
 }
 
@@ -1000,8 +1041,8 @@ fn fold_dir_acc_to_tag(acc: u64) -> u32 {
     if t >= RACY_TAG_STAT_ONLY { t & 0xFFFF_FFF0 } else { t }
 }
 
-/// Computes an order-independent 32-bit digest of all non-symlink entries in `rel` under `root_h`,
-/// verifying `(dev, ino)` via nofollow `RootDirHandle` before and after `read_dir` (TOCTOU-proof).
+/// Computes an order-independent 32-bit digest of all watched non-symlink entries in `rel` under
+/// `root_h`, verifying `(dev, ino)` via nofollow `RootDirHandle` before and after `read_dir`.
 pub fn compute_dir_listing_tag(
     root_h: &sys::RootDirHandle,
     ws_root: &Path,
@@ -1020,6 +1061,7 @@ pub fn compute_dir_listing_tag(
         Err(e) if is_skippable_walk_err(&e) => return Ok(RACY_TAG_UNREADABLE),
         Err(e) => return Err(e),
     };
+    let is_root = rel.is_empty();
     let mut acc = 0u64;
     for entry_res in rd {
         let entry = match entry_res {
@@ -1028,8 +1070,10 @@ pub fn compute_dir_listing_tag(
             Err(e) => return Err(e),
         };
         let Ok(ft) = entry.file_type() else { continue };
-        if !ft.is_symlink() {
-            acc = acc.wrapping_add(dir_entry_mix64(&entry.file_name(), &ft));
+        if !ft.is_symlink()
+            && let Some(mix) = watched_entry_mix64(is_root, &entry.file_name(), &ft)
+        {
+            acc = acc.wrapping_add(mix);
         }
     }
     let post = root_h.stat_rel_nofollow(rel)?;
@@ -1235,7 +1279,7 @@ fn scan_single_dir(
                         _ => (0u8, None),
                     };
 
-                    if track_stamps {
+                    if track_stamps && is_watched_dir_entry(self_rel.is_empty(), name_b, kind_b) {
                         dir_acc = dir_acc.wrapping_add(dir_entry_mix64_bytes(name_b, kind_b));
                     }
 
@@ -1422,8 +1466,8 @@ fn scan_single_dir(
             continue;
         }
         let fname = entry.file_name();
-        if track_stamps {
-            dir_acc = dir_acc.wrapping_add(dir_entry_mix64(&fname, &ft));
+        if track_stamps && let Some(mix) = watched_entry_mix64(self_rel.is_empty(), &fname, &ft) {
+            dir_acc = dir_acc.wrapping_add(mix);
         }
         if !self_rel.is_empty() && ft.is_file() {
             if fname == ".gitignore" {

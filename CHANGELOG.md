@@ -4,6 +4,14 @@ All notable changes to `ZenMap` (`zmap`) are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.4] - 2026-12-31
+
+### Changed
+
+- **Eliminated false cold rebuilds on non-source directory edits (`ZMAPDIR9`) and temp-file/journal stalls in `stats.json`:** Filtered directory listing digests to watched source/ignore/subdirectory entries so editing `README.md`, `Cargo.toml`, `Cargo.lock`, or editor swap files no longer invalidates the index, self-healed aged directory stamps under lock, and switched `stats.json` updates on the sub-millisecond query path to fixed-width in-place `pwrite` with redacted CLI-error category counters.
+- **Frictionless CLI flags, multi-path `outline`, `files` subcommand, space-separated `slice`, and case-insensitive miss fallback:** Added implicit `outline` dispatch for short/long flags (`zmap -d 2`, `zmap -b 1500`, `zmap cli.rs`), multi-path & basename `outline`, `zmap files` / `ls`, `zmap callers` (`callers_only = true`) and `zmap impls`, `-k`/`--kind`/`--type` & `-t` language/kind filtering, `--repo`/`--root`/`--format`/`--tokens` aliases, space-separated `zmap slice <file> <sym_or_lines>`, `,`/`+` line selectors, and zero-cost-on-hit case-insensitive fallback across `def`, `refs`, `impact`, and `slice`.
+- **10-language scanner, import-resolver, and standalone `ast-grep` wrapper precision:** Fixed C++11 `{...}` member-initializer constructor body slicing, C `typedef struct` / function-pointer / array `typedef` extraction, C++17 `inline namespace` & C++20 `concept`, Rust `const`/`static` initializer call edges, Go `Fuzz*`/`Example*` test flags, Python `@pytest.fixture` test flags and class `Enum`/constant & field-call extraction, CommonJS `require(...)` import graph edges and ES2022 `#private` class members, Next.js/monorepo `@/`/`~/` and C/C++ `include/` path resolution, and standalone `ast-grep` C++/JavaScript support.
+
 ## [0.1.3] - 2026-12-31
 
 ### Changed

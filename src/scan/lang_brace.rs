@@ -533,6 +533,27 @@ pub(in crate::scan) fn scan_stmt_calls(
             i += 1;
             continue;
         }
+        if t.kind == TKind::Hash
+            && matches!(ctx.lang, Lang::TypeScript | Lang::Tsx | Lang::JavaScript)
+            && i > 0
+            && toks[i - 1].kind == TKind::Dot
+            && i + 2 < end
+            && toks[i + 1].kind == TKind::Ident
+            && t.off + 1 == toks[i + 1].off
+            && toks[i + 2].kind == TKind::LParen
+        {
+            let qual: &[u8] = if i >= 2 && toks[i - 2].kind == TKind::Ident {
+                toks[i - 2].slice(ctx.src)
+            } else {
+                b""
+            };
+            let id_end = toks[i + 1].off as usize + toks[i + 1].len as usize;
+            let hname = &ctx.src[t.off as usize..id_end];
+            let ln = ctx.line(t.off);
+            ctx.emit_ref(hname, qual, enclosing_sym, ln, RefKind::Call, in_test);
+            i += 2;
+            continue;
+        }
         if t.kind == TKind::Ident {
             let ident = t.slice(ctx.src);
             if matches!(ident, b"let" | b"var")
@@ -1368,7 +1389,8 @@ fn extract_rust(ctx: &mut ExtractCtx<'_>) {
                         }
                         let semi = skip_to_semi(ctx.lex, p, n);
                         let end_ln = if semi < n { ctx.line(toks[semi].off) } else { decl_line };
-                        if cname != b"_" {
+                        let in_test_const = in_test_scope || meta.cfg_test;
+                        let const_sym_id = if cname != b"_" {
                             ctx.emit_sym(
                                 cname,
                                 cur_scope,
@@ -1381,8 +1403,14 @@ fn extract_rust(ctx: &mut ExtractCtx<'_>) {
                                 attr_line,
                                 decl_line,
                                 end_ln,
-                                in_test_scope || meta.cfg_test,
-                            );
+                                in_test_const,
+                            )
+                        } else {
+                            u32::MAX
+                        };
+                        if p < semi {
+                            locals.clear();
+                            scan_body_calls(ctx, const_sym_id, p, semi, in_test_const, &mut locals);
                         }
                         meta.clear();
                         i = (semi + 1).min(n);
@@ -1657,8 +1685,10 @@ fn extract_go(ctx: &mut ExtractCtx<'_>) {
                             }
                             let last_sig = (q - 1).max(p);
                             let sig_end = toks[last_sig].off + toks[last_sig].len as u32;
-                            let is_test =
-                                fname.starts_with(b"Test") || fname.starts_with(b"Benchmark");
+                            let is_test = fname.starts_with(b"Test")
+                                || fname.starts_with(b"Benchmark")
+                                || fname.starts_with(b"Fuzz")
+                                || fname.starts_with(b"Example");
                             let flags = (if is_go_exported(fname) { SYM_FLAG_EXPORTED } else { 0 })
                                 | (if is_test { SYM_FLAG_TEST } else { 0 });
                             i = ctx.emit_callable(

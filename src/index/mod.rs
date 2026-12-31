@@ -134,9 +134,9 @@ fn is_scratch_like_path(p: &Path) -> bool {
         || lc.contains("\\worktrees\\")
 }
 
-const DIRS_MAGIC: &[u8; 8] = b"ZMAPDIR8";
-// Domain tag bumped to `0A` for 40-byte `(parent_dir_id, deduplicated leaf_cstr)` `.dirs` layout.
-const DIRS_BODY_DOMAIN: u64 = 0x5A4D_4449_5253_303A;
+const DIRS_MAGIC: &[u8; 8] = b"ZMAPDIR9";
+// Domain tag bumped to `0B` for watched-entry-filtered `ZMAPDIR9` directory stamps.
+const DIRS_BODY_DOMAIN: u64 = 0x5A4D_4449_5253_303B;
 const DIRS_HDR_BYTES: usize = 88;
 const STAMP_REC_BYTES: usize = 40;
 
@@ -514,6 +514,10 @@ pub fn is_index_fresh(
     let recs = &mmap[DIRS_HDR_BYTES..table_end];
     let str_arena = &mmap[table_end..];
     let root_h = sys::RootDirHandle::open(&ws.root);
+    let now_sec_snap = sys::unix_now_secs() as i64;
+    let dir_drift_budget = AtomicUsize::new(0);
+    let healed_dirs: std::sync::Mutex<Vec<(usize, i64, u32, u32)>> =
+        std::sync::Mutex::new(Vec::new());
 
     let check_item = |i: usize,
                       dir_cache: &mut sys::ParentDirFdCache,
@@ -577,6 +581,24 @@ pub fn is_index_fresh(
                 && m.ctime_hash() == exp_ch
         };
         if !meta_ok {
+            if i < dir_cnt
+                && m.is_dir
+                && ino_ok
+                && racy_tag < crate::git::RACY_TAG_STAT_ONLY
+                && dir_drift_budget.fetch_add(1, Ordering::Relaxed) < 32
+                && let Ok(rel_dir) = std::str::from_utf8(&str_arena[off..end_str])
+                && crate::git::compute_dir_listing_tag(&root_h, &ws.root, rel_dir, &m).ok()
+                    == Some(racy_tag)
+            {
+                *max_sec = (*max_sec).max(m.mtime_sec);
+                if m.mtime_sec < now_sec_snap.saturating_sub(2)
+                    && let Ok(mut hd) = healed_dirs.lock()
+                    && hd.len() < 32
+                {
+                    hd.push((i, m.mtime_sec, m.mtime_nsec, m.ctime_hash()));
+                }
+                return true;
+            }
             return false;
         }
         *max_sec = (*max_sec).max(exp_sec);
@@ -726,10 +748,13 @@ pub fn is_index_fresh(
         )
     };
 
-    if fresh && had_racy {
+    let healed = healed_dirs.into_inner().unwrap_or_default();
+    if fresh && (had_racy || !healed.is_empty()) {
         let now_sec = sys::unix_now_secs() as i64;
         let hi_win = finish_sec.max(start_sec);
-        if now_sec > hi_win.saturating_add(2) && max_sec < now_sec.saturating_sub(2) {
+        let can_age_racy =
+            had_racy && now_sec > hi_win.saturating_add(2) && max_sec < now_sec.saturating_sub(2);
+        if can_age_racy || !healed.is_empty() {
             let lock_path = dirs_path.with_extension("lock");
             if let Ok(lf) = open_existing_lock_nofollow(&lock_path)
                 && verify_locked_identity(&lf, &lock_path)
@@ -737,9 +762,25 @@ pub fn is_index_fresh(
             {
                 let mut updated = mmap.to_vec();
                 drop(mmap);
-                updated[32..40].copy_from_slice(&now_sec.to_le_bytes());
-                updated[40..48].fill(0);
-                updated[48..56].copy_from_slice(&now_sec.to_le_bytes());
+                if !healed.is_empty() {
+                    for &(dir_idx, m_sec, m_ns, m_ch) in &healed {
+                        let rec_off = DIRS_HDR_BYTES + dir_idx * STAMP_REC_BYTES;
+                        updated[rec_off..rec_off + 8].copy_from_slice(&m_sec.to_le_bytes());
+                        updated[rec_off + 8..rec_off + 12].copy_from_slice(&m_ns.to_le_bytes());
+                        updated[rec_off + 20..rec_off + 24].copy_from_slice(&m_ch.to_le_bytes());
+                    }
+                    let body_mac = keyed_fast_hash64(
+                        auth_key,
+                        DIRS_BODY_DOMAIN ^ stamp_tag,
+                        &updated[DIRS_HDR_BYTES..],
+                    );
+                    updated[72..80].copy_from_slice(&body_mac.to_le_bytes());
+                }
+                if can_age_racy {
+                    updated[32..40].copy_from_slice(&now_sec.to_le_bytes());
+                    updated[40..48].fill(0);
+                    updated[48..56].copy_from_slice(&now_sec.to_le_bytes());
+                }
                 let hdr_mac = siphash24_keyed(auth_key, &updated[0..80]);
                 updated[80..88].copy_from_slice(&hdr_mac.to_le_bytes());
                 let _ = sys::atomic_write_private(dirs_path, "dirs_age", &updated, false);

@@ -7,7 +7,7 @@
 - `src/main.rs`, `src/lib.rs`, `src/cli.rs`: CLI entry point, exit codes (`0` match/ok, `1` no match, `2` usage/permission error), `ctags`/`etags`/`readtags` `argv[0]` shims, and subcommand dispatch.
 - `src/simd.rs`: Runtime-dispatched `AVX-512BW`, `AVX2`, `NEON`, and scalar SWAR byte-class scanners and UTF-8/NUL validators.
 - `src/scan/`: Zero-per-file-allocation lexical/structural extractors across Rust, TypeScript/TSX, JavaScript/JSX, Python, Go, C, C++, Java, Solidity, and SQL (`MAX_NESTING = 512`, stack-inline `ScopeStack` and `LocalSet`).
-- `src/index/`: `ZMAPIDX1 v4` aligned binary index format, 4 KiB per-page `SipHash-2-4` integrity verification, PageRank solver, `ZMAPDIR8` directory freshness stamps, and `ZMAPWTP9` two-level delta+base multi-worktree pool.
+- `src/index/`: `ZMAPIDX1 v4` aligned binary index format, 4 KiB per-page `SipHash-2-4` integrity verification, PageRank solver, `ZMAPDIR9` watched-entry directory freshness stamps, and `ZMAPWTP9` two-level delta+base multi-worktree pool.
 - `src/query.rs`: `outline` (file skeleton & budgeted PageRank repo map), `def`, `refs` (`--callers`, `--impls`, `--no-tests`), `impact` (`--git-diff`, `--depth`), and `slice` execution plus terminal-sanitized human and `--json` formatters.
 - `src/sys.rs`: Private `0700` cache containment, `openat2`/`statx` fast paths with automatic fallback for Linux kernels `< 5.6` and `< 4.11`, flock + stale-PID self-healing, and cgroup v1/v2 CPU-quota-aware worker sizing.
 - `src/self_update.rs`: SHA-256-verified self-updates and 24-hour background auto-updates from GitHub Releases.

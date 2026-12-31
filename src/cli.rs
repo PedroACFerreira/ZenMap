@@ -12,14 +12,15 @@ use crate::{
         rebuild_after_corruption,
     },
     query::{
-        ImpactOpts, OutlineOpts, RefsOpts, parse_lang_mask, run_def_ext, run_impact_in_dir,
-        run_outline_ext, run_refs_ext, run_slice_in_dir_padded,
+        ImpactOpts, OutlineExtra, OutlineOpts, RefsOpts, parse_kind_mask, parse_lang_mask,
+        resolve_outline_scopes, run_def_filtered, run_files, run_impact_in_dir,
+        run_outline_with_extra, run_refs_filtered, run_slice_in_dir_padded,
     },
     self_update::{maybe_spawn_background_autoupdate, run_autoupdate_cli, run_update_cli},
     shim::run_shim,
     stats::{
-        TelemetryKind, clear_stats, format_ledger_json, load_ledger, maybe_record_cli_error,
-        maybe_record_query, set_telemetry,
+        CliErrCategory, TelemetryKind, clear_stats, format_ledger_json, load_ledger,
+        maybe_record_cli_error_detail, maybe_record_query, set_telemetry,
     },
     sys,
     tools::{run_audit_agents, run_bench, run_doctor, run_unwire_agents, run_verify},
@@ -30,11 +31,12 @@ const HELP_TEXT: &str = "\
 zmap — Sub-5ms structural codebase map, call-graph refs, blast-radius impact & ctags shim
 
 USAGE:
-  zmap outline [path] [--depth N] [--exported] [--budget <tokens>] [-l <lang>] [-n N] [--json]
-  zmap def <symbol>... [--scope <Type>] [-f <file>] [-l <lang>] [-n N] [--no-tests] [--json]
+  zmap outline [path...] [--depth N] [--exported] [--budget <tokens>] [-k <kind>] [-l <lang>] [-n N] [--json]
+  zmap def <symbol>... [--scope <Type>] [-f <file>] [-k <kind>] [-l <lang>] [-i] [-n N] [--no-tests] [--json]
   zmap refs <symbol>... [--scope <Type>] [--callers] [--impls] [--no-tests] [-l <lang>] [-n N] [--json]
   zmap impact [<symbol_or_file>] [--git-diff] [--depth N] [--json]
   zmap slice <file:symbol_or_line>... [-C N] [--scope <Type>] [-f <file>] [-L <start-end>] [--json]
+  zmap files [path...] [-l <lang>] [--no-tests] [-i] [-n N] [--json]
 
 MANAGEMENT & DIAGNOSTICS:
   zmap --update [--check] [--force]      Self-update from GitHub Releases (SHA-256 verified)
@@ -162,22 +164,66 @@ fn parse_usize_opt(
     } else {
         *k += 1;
         let Some(v) = sub_args.get(*k) else {
-            maybe_record_cli_error();
+            maybe_record_cli_error_detail(CliErrCategory::Arg, "missing-arg");
             eprintln!("zmap {cmd}: {flag} requires an integer");
             return Err(2);
         };
         v.as_str()
     };
     val_s.parse::<usize>().map_err(|_| {
-        maybe_record_cli_error();
+        maybe_record_cli_error_detail(CliErrCategory::Arg, "bad-number");
         eprintln!("zmap {cmd}: {flag} requires a non-negative integer");
         2
     })
 }
 
-fn parse_depth_opt(sub_args: &[String], k: &mut usize, cmd: &str) -> Result<usize, i32> {
+fn try_parse_depth_opt(
+    sub_args: &[String],
+    k: &mut usize,
+    cmd: &str,
+    out: &mut Option<usize>,
+) -> Option<Result<(), i32>> {
     let cur = sub_args[*k].as_str();
-    parse_usize_opt(sub_args, k, cmd, "--depth", cur.strip_prefix("--depth=")).map(|n| n.max(1))
+    let inline = cur
+        .strip_prefix("--depth=")
+        .or_else(|| cur.strip_prefix("--max-depth="))
+        .or_else(|| cur.strip_prefix("--maxdepth="))
+        .or_else(|| {
+            cur.strip_prefix("-d")
+                .filter(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
+        });
+    if matches!(cur, "-d" | "--depth" | "--max-depth" | "--maxdepth") || inline.is_some() {
+        return Some(parse_usize_opt(sub_args, k, cmd, cur, inline).map(|n| {
+            *out = Some(n.max(1));
+        }));
+    }
+    None
+}
+
+fn try_parse_budget_opt(
+    sub_args: &[String],
+    k: &mut usize,
+    cmd: &str,
+    out: &mut Option<usize>,
+) -> Option<Result<(), i32>> {
+    let cur = sub_args[*k].as_str();
+    let inline = cur
+        .strip_prefix("--budget=")
+        .or_else(|| cur.strip_prefix("--tokens="))
+        .or_else(|| cur.strip_prefix("--max-tokens="))
+        .or_else(|| cur.strip_prefix("--token-budget="))
+        .or_else(|| {
+            cur.strip_prefix("-b")
+                .filter(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
+        });
+    if matches!(cur, "-b" | "--budget" | "--tokens" | "--max-tokens" | "--token-budget")
+        || inline.is_some()
+    {
+        return Some(parse_usize_opt(sub_args, k, cmd, cur, inline).map(|n| {
+            *out = Some(n);
+        }));
+    }
+    None
 }
 
 fn try_parse_limit_or_lang(
@@ -189,12 +235,19 @@ fn try_parse_limit_or_lang(
     has_lang: &mut bool,
 ) -> Option<Result<(), i32>> {
     let cur = sub_args[*k].as_str();
-    let limit_inline =
-        cur.strip_prefix("--limit=").or_else(|| cur.strip_prefix("--max-count=")).or_else(|| {
+    let limit_inline = cur
+        .strip_prefix("--limit=")
+        .or_else(|| cur.strip_prefix("--max-count="))
+        .or_else(|| cur.strip_prefix("--max="))
+        .or_else(|| cur.strip_prefix("--top="))
+        .or_else(|| cur.strip_prefix("--head="))
+        .or_else(|| {
             cur.strip_prefix("-n")
                 .filter(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
         });
-    if matches!(cur, "-n" | "--limit" | "--max-count") || limit_inline.is_some() {
+    if matches!(cur, "-n" | "--limit" | "--max-count" | "--max" | "--top" | "--head")
+        || limit_inline.is_some()
+    {
         return Some(parse_usize_opt(sub_args, k, cmd, cur, limit_inline).map(|n| {
             *limit = Some(n);
         }));
@@ -206,7 +259,7 @@ fn try_parse_limit_or_lang(
         } else {
             *k += 1;
             let Some(v) = sub_args.get(*k) else {
-                maybe_record_cli_error();
+                maybe_record_cli_error_detail(CliErrCategory::Arg, "missing-arg");
                 eprintln!("zmap {cmd}: {cur} requires a language name");
                 return Some(Err(2));
             };
@@ -224,6 +277,61 @@ fn try_parse_limit_or_lang(
     None
 }
 
+fn try_parse_kind_or_type(
+    sub_args: &[String],
+    k: &mut usize,
+    cmd: &str,
+    kind_mask: &mut u32,
+    has_kind: &mut bool,
+    lang_mask: &mut u64,
+    has_lang: &mut bool,
+) -> Option<Result<(), i32>> {
+    let cur = sub_args[*k].as_str();
+    let inline = cur.strip_prefix("--kind=").or_else(|| cur.strip_prefix("--type="));
+    let is_kind_only = matches!(cur, "-k" | "--kind") || cur.starts_with("--kind=");
+    let is_type_ambig = matches!(cur, "-t" | "--type") || cur.starts_with("--type=");
+    if !is_kind_only && !is_type_ambig {
+        return None;
+    }
+    let val_s = if let Some(v) = inline {
+        v
+    } else {
+        *k += 1;
+        let Some(v) = sub_args.get(*k) else {
+            maybe_record_cli_error_detail(CliErrCategory::Arg, "missing-arg");
+            eprintln!("zmap {cmd}: {cur} requires a symbol kind or language");
+            return Some(Err(2));
+        };
+        v.as_str()
+    };
+    if let Some(km) = parse_kind_mask(val_s) {
+        if !*has_kind {
+            *has_kind = true;
+            *kind_mask = km;
+        } else if *kind_mask != u32::MAX && km != u32::MAX {
+            *kind_mask |= km;
+        }
+        return Some(Ok(()));
+    }
+    if is_type_ambig {
+        let lm = parse_lang_mask(val_s);
+        if lm != u64::MAX {
+            if !*has_lang {
+                *has_lang = true;
+                *lang_mask = lm;
+            } else if *lang_mask != u64::MAX {
+                *lang_mask |= lm;
+            }
+            return Some(Ok(()));
+        }
+    }
+    maybe_record_cli_error_detail(CliErrCategory::Arg, "bad-kind");
+    eprintln!(
+        "zmap {cmd}: unknown symbol kind '{val_s}' (expected fn, method, struct, class, enum, trait, type, const, mod, table)"
+    );
+    Some(Err(2))
+}
+
 fn try_parse_str_flag(
     sub_args: &[String],
     k: &mut usize,
@@ -237,7 +345,7 @@ fn try_parse_str_flag(
     for &pfx in prefixes {
         if let Some(v) = cur.strip_prefix(pfx) {
             if v.is_empty() {
-                maybe_record_cli_error();
+                maybe_record_cli_error_detail(CliErrCategory::Arg, "missing-arg");
                 eprintln!("zmap {cmd}: {cur} requires a {value_label}");
                 return Some(Err(2));
             }
@@ -248,7 +356,7 @@ fn try_parse_str_flag(
     if shorts_and_longs.contains(&cur) {
         *k += 1;
         let Some(v) = sub_args.get(*k).filter(|v| !v.is_empty()) else {
-            maybe_record_cli_error();
+            maybe_record_cli_error_detail(CliErrCategory::Arg, "missing-arg");
             eprintln!("zmap {cmd}: {cur} requires a {value_label}");
             return Some(Err(2));
         };
@@ -397,12 +505,13 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
             "-h" | "--help" | "help" if rem.is_empty() && !update_cmd => {
                 return write_stdout(HELP_TEXT);
             }
-            "-V" | "--version" if rem.is_empty() && !update_cmd => {
+            "-V" | "--version" | "version" if rem.is_empty() && !update_cmd => {
                 return write_stdout(&format!("zmap {}\n", env!("CARGO_PKG_VERSION")));
             }
             "-C" => {
                 i += 1;
                 let Some(v) = raw.get(i) else {
+                    maybe_record_cli_error_detail(CliErrCategory::Arg, "missing-arg");
                     eprintln!("zmap: -C requires a directory or line count");
                     return 2;
                 };
@@ -421,18 +530,25 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                     rem.push(s.to_string());
                 }
             }
-            "--cwd" => {
+            "--cwd" | "--repo" | "--root" | "--dir" | "--workspace" => {
                 i += 1;
                 let Some(v) = raw.get(i) else {
-                    eprintln!("zmap: --cwd requires a directory");
+                    maybe_record_cli_error_detail(CliErrCategory::Arg, "missing-arg");
+                    eprintln!("zmap: {a} requires a directory");
                     return 2;
                 };
                 cwd = Some(PathBuf::from(v));
             }
-            s if s.starts_with("--cwd=") => {
-                let v = &s["--cwd=".len()..];
+            s if s.starts_with("--cwd=")
+                || s.starts_with("--repo=")
+                || s.starts_with("--root=")
+                || s.starts_with("--dir=")
+                || s.starts_with("--workspace=") =>
+            {
+                let v = s.split_once('=').map_or("", |(_, v)| v);
                 if v.is_empty() {
-                    eprintln!("zmap: --cwd requires a directory");
+                    maybe_record_cli_error_detail(CliErrCategory::Arg, "missing-arg");
+                    eprintln!("zmap: option requires a directory");
                     return 2;
                 }
                 cwd = Some(PathBuf::from(v));
@@ -440,6 +556,7 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
             "--home" => {
                 i += 1;
                 let Some(v) = raw.get(i) else {
+                    maybe_record_cli_error_detail(CliErrCategory::Arg, "missing-arg");
                     eprintln!("zmap: --home requires a directory");
                     return 2;
                 };
@@ -448,13 +565,45 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
             s if s.starts_with("--home=") => {
                 let v = &s["--home=".len()..];
                 if v.is_empty() {
+                    maybe_record_cli_error_detail(CliErrCategory::Arg, "missing-arg");
                     eprintln!("zmap: --home requires a directory");
                     return 2;
                 }
                 agent_home = Some(PathBuf::from(v));
             }
             "--json" => json = true,
-            "--rebuild" => force_rebuild = true,
+            "--format" | "--output" | "-o" => {
+                i += 1;
+                let Some(v) = raw.get(i) else {
+                    maybe_record_cli_error_detail(CliErrCategory::Arg, "missing-arg");
+                    eprintln!("zmap: {a} requires json or text");
+                    return 2;
+                };
+                match v.to_ascii_lowercase().as_str() {
+                    "json" | "jsonl" | "ndjson" => json = true,
+                    "text" | "plain" | "human" | "pretty" | "-" => json = false,
+                    _ => {
+                        maybe_record_cli_error_detail(CliErrCategory::Arg, "cli-error");
+                        eprintln!("zmap: {a} expects json or text");
+                        return 2;
+                    }
+                }
+            }
+            s if s.starts_with("--format=") || s.starts_with("--output=") => {
+                let v = s.split_once('=').map_or("", |(_, v)| v);
+                match v.to_ascii_lowercase().as_str() {
+                    "json" | "jsonl" | "ndjson" => json = true,
+                    "text" | "plain" | "human" | "pretty" | "-" => json = false,
+                    _ => {
+                        maybe_record_cli_error_detail(CliErrCategory::Arg, "cli-error");
+                        eprintln!("zmap: --format expects json or text");
+                        return 2;
+                    }
+                }
+            }
+            "--color" | "--no-color" | "-q" | "--quiet" => {}
+            s if s.starts_with("--color=") => {}
+            "--rebuild" | "--refresh" | "--reindex" => force_rebuild = true,
             "--fix" => fix = true,
             "--shims" => shims = true,
             "--no-shims" => shims = false,
@@ -638,6 +787,14 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
             + l.ag_fb_over_cap
             + l.ag_fb_no_anchor
             + l.ag_fb_flag;
+        let cli_err_disp = if l.cli_errors > 0 && !l.last_cli_err_hint.is_empty() {
+            format!(
+                "{} (subcmd={}, flag={}, arg={}, last={})",
+                l.cli_errors, l.cli_err_subcmd, l.cli_err_flag, l.cli_err_arg, l.last_cli_err_hint
+            )
+        } else {
+            l.cli_errors.to_string()
+        };
         return write_stdout(&format!(
             "ZenMap Local Stats (telemetry: {}):\n  Queries      : {} ({} direct, {} wrapper; {} warm, {} cold builds, {} worktree pool hits)\n  Direct mix   : outline={}, def={} (miss={}), refs={} (miss={}), impact={} (miss={}), slice={} (miss={}), cli_err={}, qual_miss={}\n  Wrapper mix  : ast-grep fast={} (idx={}, zrg={}, empty={}, <=2f={}), ast-grep passthrough={} (subcmd={}, rw/cfg={}, $={}, >cap={}, no_anc={}, flag={}), ctags={} (fb={}), readtags={}\n  Tokens saved : ~{} est. tokens ({} emitted)\n  Total time   : {:.2} ms (direct {:.2} ms, wrapper {:.2} ms, cold {:.2} ms, max {:.2} ms)\n",
             if l.telemetry_enabled { "on" } else { "off" },
@@ -656,7 +813,7 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
             l.miss_impact,
             l.cmd_slice,
             l.miss_slice,
-            l.cli_errors,
+            cli_err_disp,
             l.miss_qualified,
             ag_fast,
             l.ag_narrowed_idx,
@@ -749,8 +906,80 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
         return write_stdout(HELP_TEXT);
     }
 
-    let sub = rem[0].as_str();
-    let sub_args = &rem[1..];
+    let raw_sub = rem[0].as_str();
+    let is_known_sub = matches!(
+        raw_sub,
+        "outline"
+            | "map"
+            | "symbols"
+            | "tree"
+            | "overview"
+            | "structure"
+            | "def"
+            | "defs"
+            | "find"
+            | "search"
+            | "lookup"
+            | "symbol"
+            | "sym"
+            | "locate"
+            | "refs"
+            | "callers"
+            | "who-calls"
+            | "incoming"
+            | "impls"
+            | "implementations"
+            | "subtypes"
+            | "usages"
+            | "references"
+            | "uses"
+            | "impact"
+            | "blast"
+            | "deps"
+            | "dependents"
+            | "slice"
+            | "show"
+            | "view"
+            | "read"
+            | "body"
+            | "snippet"
+            | "extract"
+            | "inspect"
+            | "files"
+            | "ls"
+            | "list-files"
+            | "index"
+            | "build"
+            | "warm"
+            | "sig"
+            | "sigs"
+            | "signatures"
+    );
+    let (sub, sub_args): (&str, &[String]) = if is_known_sub {
+        if matches!(raw_sub, "sig" | "sigs" | "signatures") {
+            let resolved = if let Some(first_arg) = rem[1..].iter().find(|a| !a.starts_with('-'))
+                && !work_dir.join(first_arg).is_dir()
+                && !first_arg.ends_with('/')
+                && crate::model::Lang::from_path_bytes(first_arg.as_bytes()).is_none()
+            {
+                "def"
+            } else {
+                "outline"
+            };
+            (resolved, &rem[1..])
+        } else {
+            (raw_sub, &rem[1..])
+        }
+    } else if work_dir.join(raw_sub).exists()
+        || raw_sub == "."
+        || is_implicit_outline_flag(raw_sub)
+        || (!raw_sub.starts_with('-')
+            && crate::model::Lang::from_path_bytes(raw_sub.as_bytes()).is_some())
+    {
+        ("outline", &rem[..])
+    } else {
+        (raw_sub, &rem[1..])
+    };
     if sub_args.iter().take_while(|a| a.as_str() != "--").any(|a| a == "-h" || a == "--help") {
         return write_stdout(HELP_TEXT);
     }
@@ -759,13 +988,16 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
 
     match sub {
         "outline" | "map" | "symbols" | "tree" | "overview" | "structure" => {
-            let mut scope_arg: Option<String> = None;
+            let mut scope_args: Vec<String> = Vec::new();
+            let mut file_flag_arg: Option<String> = None;
             let mut max_depth: Option<usize> = None;
             let mut exported_only = false;
             let mut no_tests = false;
+            let mut no_sigs = false;
             let mut token_budget: Option<usize> = None;
             let mut limit: Option<usize> = None;
             let (mut lang_mask, mut has_lang) = (u64::MAX, false);
+            let (mut kind_mask, mut has_kind) = (u32::MAX, false);
             let (mut ign_b, mut ign_a) = (0u32, 0u32);
             let mut end_opts = false;
             let mut k = 0usize;
@@ -786,6 +1018,21 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                         &mut has_lang,
                     )
                     .or_else(|| {
+                        try_parse_kind_or_type(
+                            sub_args,
+                            &mut k,
+                            "outline",
+                            &mut kind_mask,
+                            &mut has_kind,
+                            &mut lang_mask,
+                            &mut has_lang,
+                        )
+                    })
+                    .or_else(|| try_parse_depth_opt(sub_args, &mut k, "outline", &mut max_depth))
+                    .or_else(|| {
+                        try_parse_budget_opt(sub_args, &mut k, "outline", &mut token_budget)
+                    })
+                    .or_else(|| {
                         try_parse_context_opt(sub_args, &mut k, "outline", &mut ign_b, &mut ign_a)
                     })
                     .or_else(|| {
@@ -796,84 +1043,108 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                             &["-f", "--file", "--path"],
                             &["--file=", "--path="],
                             "path",
-                            &mut scope_arg,
+                            &mut file_flag_arg,
                         )
                     }) {
                         if let Err(c) = res {
                             return c;
                         }
+                        if let Some(fp) = file_flag_arg.take() {
+                            scope_args.push(fp);
+                        }
                         k += 1;
                         continue;
                     }
                     match cur {
-                        "--exported" | "-e" => exported_only = true,
+                        "--exported" | "-e" | "--public" => exported_only = true,
+                        "--all" | "-a" => {
+                            exported_only = false;
+                            no_tests = false;
+                        }
                         "--no-tests" => no_tests = true,
-                        "--depth" | "-d" => match parse_depth_opt(sub_args, &mut k, "outline") {
-                            Ok(n) => max_depth = Some(n),
-                            Err(c) => return c,
-                        },
-                        s if s.starts_with("--depth=") => {
-                            match parse_depth_opt(sub_args, &mut k, "outline") {
-                                Ok(n) => max_depth = Some(n),
-                                Err(c) => return c,
-                            }
-                        }
-                        "--budget" | "-b" => {
-                            k += 1;
-                            let Some(Ok(n)) = sub_args.get(k).map(|v| v.parse::<usize>()) else {
-                                maybe_record_cli_error();
-                                eprintln!("zmap outline: --budget requires a token count");
-                                return 2;
-                            };
-                            token_budget = Some(n);
-                        }
-                        s if s.starts_with("--budget=") => {
-                            let Ok(n) = s["--budget=".len()..].parse::<usize>() else {
-                                maybe_record_cli_error();
-                                eprintln!("zmap outline: --budget requires a token count");
-                                return 2;
-                            };
-                            token_budget = Some(n);
-                        }
+                        "--tests" | "--include-tests" => no_tests = false,
+                        "--no-sigs" | "--names-only" => no_sigs = true,
+                        "-s" | "--signatures" | "-i" | "--ignore-case" => {}
                         other if other.starts_with('-') => {
-                            maybe_record_cli_error();
+                            maybe_record_cli_error_detail(CliErrCategory::Flag, other);
                             eprintln!("zmap outline: unknown option '{other}'");
                             return 2;
                         }
-                        path_s => scope_arg = Some(path_s.to_string()),
+                        path_s => scope_args.push(path_s.to_string()),
                     }
                 } else {
-                    scope_arg = Some(cur.to_string());
+                    scope_args.push(cur.to_string());
                 }
                 k += 1;
             }
 
-            let target = scope_arg.as_ref().map_or_else(|| work_dir.clone(), |p| work_dir.join(p));
+            let target = if let Some(first_sc) = scope_args.first()
+                && work_dir.join(first_sc).exists()
+            {
+                let p = work_dir.join(first_sc);
+                if p.is_file() { p.parent().unwrap_or(&work_dir).to_path_buf() } else { p }
+            } else {
+                work_dir.clone()
+            };
             let mut est_raw = 32_768usize;
+            let mut bad_scope: Option<String> = None;
             let res = execute_with_recovery(&target, force_rebuild, |ws, idx| {
-                let scope_rel = std::fs::canonicalize(&target)
-                    .ok()
-                    .and_then(|c| {
-                        c.strip_prefix(&ws.root)
-                            .ok()
-                            .map(|r| r.to_string_lossy().replace('\\', "/"))
-                    })
-                    .unwrap_or_default();
-                let opts = OutlineOpts { scope_rel, max_depth, exported_only, token_budget, json };
-                let (out, scoped_bytes) =
-                    run_outline_ext(ws, idx, &opts, no_tests, lang_mask, limit, tty)?;
+                let resolved_scopes = if scope_args.is_empty() {
+                    Vec::new()
+                } else {
+                    match resolve_outline_scopes(&ws.root, idx, Some(&work_dir), &scope_args)? {
+                        Ok(v) => v,
+                        Err(missing) => {
+                            bad_scope = Some(missing);
+                            return Ok((String::new(), false));
+                        }
+                    }
+                };
+                let (first_sc, rest_sc): (String, &[String]) =
+                    if let Some((head, tail)) = resolved_scopes.split_first() {
+                        (head.clone(), tail)
+                    } else {
+                        (String::new(), &[])
+                    };
+                let opts = OutlineOpts {
+                    scope_rel: first_sc,
+                    max_depth,
+                    exported_only,
+                    token_budget,
+                    json,
+                };
+                let extra = OutlineExtra {
+                    extra_scopes: rest_sc,
+                    no_tests,
+                    lang_mask,
+                    kind_mask,
+                    limit,
+                    no_sigs,
+                };
+                let (out, scoped_bytes) = run_outline_with_extra(ws, idx, &opts, &extra, tty)?;
                 est_raw = scoped_bytes.clamp(1024, 131_072);
                 Ok((out, true))
             });
+            if let Some(missing) = bad_scope {
+                maybe_record_cli_error_detail(CliErrCategory::Arg, "empty-scope");
+                eprintln!(
+                    "zmap outline: path '{}' not found in workspace",
+                    sys::sanitize_tty_str(&missing, io::stderr().is_terminal())
+                );
+                return 2;
+            }
             finish_query(res, est_raw, true, t0, DirectCmd::Outline)
         }
         "def" | "defs" | "find" | "search" | "lookup" | "symbol" | "sym" | "locate" => {
             let mut pos_args: Vec<&str> = Vec::new();
             let mut no_tests = false;
+            let mut exported_only = false;
+            let mut ignore_case = false;
             let mut limit: Option<usize> = None;
             let mut scope_opt: Option<String> = None;
             let mut file_opt: Option<String> = None;
             let (mut lang_mask, mut has_lang) = (u64::MAX, false);
+            let (mut kind_mask, mut has_kind) = (u32::MAX, false);
             let (mut ign_b, mut ign_a) = (0u32, 0u32);
             let mut end_opts = false;
             let mut k = 0usize;
@@ -893,6 +1164,17 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                         &mut lang_mask,
                         &mut has_lang,
                     )
+                    .or_else(|| {
+                        try_parse_kind_or_type(
+                            sub_args,
+                            &mut k,
+                            "def",
+                            &mut kind_mask,
+                            &mut has_kind,
+                            &mut lang_mask,
+                            &mut has_lang,
+                        )
+                    })
                     .or_else(|| {
                         try_parse_context_opt(sub_args, &mut k, "def", &mut ign_b, &mut ign_a)
                     })
@@ -924,22 +1206,48 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                         k += 1;
                         continue;
                     }
-                    if s == "--no-tests" {
-                        no_tests = true;
-                        k += 1;
-                        continue;
-                    }
-                    if s.starts_with('-') {
-                        maybe_record_cli_error();
-                        eprintln!("zmap def: unknown option '{s}'");
-                        return 2;
+                    match s {
+                        "--no-tests" => {
+                            no_tests = true;
+                            k += 1;
+                            continue;
+                        }
+                        "--tests" | "--include-tests" => {
+                            no_tests = false;
+                            k += 1;
+                            continue;
+                        }
+                        "-e" | "--exported" | "--public" => {
+                            exported_only = true;
+                            k += 1;
+                            continue;
+                        }
+                        "-a" | "--all" => {
+                            exported_only = false;
+                            no_tests = false;
+                            k += 1;
+                            continue;
+                        }
+                        "-i" | "--ignore-case" | "--exact" => {
+                            if s != "--exact" {
+                                ignore_case = true;
+                            }
+                            k += 1;
+                            continue;
+                        }
+                        other if other.starts_with('-') => {
+                            maybe_record_cli_error_detail(CliErrCategory::Flag, other);
+                            eprintln!("zmap def: unknown option '{other}'");
+                            return 2;
+                        }
+                        _ => {}
                     }
                 }
                 pos_args.push(s);
                 k += 1;
             }
             if pos_args.is_empty() {
-                maybe_record_cli_error();
+                maybe_record_cli_error_detail(CliErrCategory::Arg, "missing-arg");
                 eprintln!("zmap def: missing <symbol> argument");
                 return 2;
             }
@@ -994,7 +1302,18 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                         Some(&work_dir),
                         syms[0],
                     );
-                    return run_def_ext(idx, &norm_sym, no_tests, lang_mask, limit, json, tty);
+                    return run_def_filtered(
+                        idx,
+                        &norm_sym,
+                        no_tests,
+                        exported_only,
+                        lang_mask,
+                        kind_mask,
+                        ignore_case,
+                        limit,
+                        json,
+                        tty,
+                    );
                 }
                 let mut any_found = false;
                 if json {
@@ -1007,8 +1326,18 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                             Some(&work_dir),
                             sym,
                         );
-                        let (s, ok) =
-                            run_def_ext(idx, &norm_sym, no_tests, lang_mask, limit, true, tty)?;
+                        let (s, ok) = run_def_filtered(
+                            idx,
+                            &norm_sym,
+                            no_tests,
+                            exported_only,
+                            lang_mask,
+                            kind_mask,
+                            ignore_case,
+                            limit,
+                            true,
+                            tty,
+                        )?;
                         any_found |= ok;
                         if let Some(inner) = s
                             .strip_prefix("{\"definitions\":[")
@@ -1033,8 +1362,18 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                             Some(&work_dir),
                             sym,
                         );
-                        let (s, ok) =
-                            run_def_ext(idx, &norm_sym, no_tests, lang_mask, limit, false, tty)?;
+                        let (s, ok) = run_def_filtered(
+                            idx,
+                            &norm_sym,
+                            no_tests,
+                            exported_only,
+                            lang_mask,
+                            kind_mask,
+                            ignore_case,
+                            limit,
+                            false,
+                            tty,
+                        )?;
                         any_found |= ok;
                         combined.push_str(&s);
                     }
@@ -1043,13 +1382,18 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
             });
             finish_query(res, est_raw, false, t0, DirectCmd::Def { qualified })
         }
-        "refs" | "callers" | "usages" | "references" | "uses" => {
+        "refs" | "callers" | "who-calls" | "incoming" | "impls" | "implementations"
+        | "subtypes" | "usages" | "references" | "uses" => {
             let mut pos_args: Vec<&str> = Vec::new();
-            let (mut callers_only, mut impls_only, mut no_tests) = (false, false, false);
+            let mut callers_only = matches!(sub, "callers" | "who-calls" | "incoming");
+            let mut impls_only = matches!(sub, "impls" | "implementations" | "subtypes");
+            let mut no_tests = false;
+            let mut ignore_case = false;
             let mut limit: Option<usize> = None;
             let mut scope_opt: Option<String> = None;
             let mut file_opt: Option<String> = None;
             let (mut lang_mask, mut has_lang) = (u64::MAX, false);
+            let (mut ign_kind, mut ign_has_kind) = (u32::MAX, false);
             let (mut ign_b, mut ign_a) = (0u32, 0u32);
             let mut end_opts = false;
             let mut k = 0usize;
@@ -1069,6 +1413,17 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                         &mut lang_mask,
                         &mut has_lang,
                     )
+                    .or_else(|| {
+                        try_parse_kind_or_type(
+                            sub_args,
+                            &mut k,
+                            "refs",
+                            &mut ign_kind,
+                            &mut ign_has_kind,
+                            &mut lang_mask,
+                            &mut has_lang,
+                        )
+                    })
                     .or_else(|| {
                         try_parse_context_opt(sub_args, &mut k, "refs", &mut ign_b, &mut ign_a)
                     })
@@ -1111,13 +1466,23 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                             k += 1;
                             continue;
                         }
+                        "--ignore-case" => {
+                            ignore_case = true;
+                            k += 1;
+                            continue;
+                        }
                         "--no-tests" => {
                             no_tests = true;
                             k += 1;
                             continue;
                         }
+                        "--tests" | "--include-tests" | "-a" | "--all" => {
+                            no_tests = false;
+                            k += 1;
+                            continue;
+                        }
                         other if other.starts_with('-') => {
-                            maybe_record_cli_error();
+                            maybe_record_cli_error_detail(CliErrCategory::Flag, other);
                             eprintln!("zmap refs: unknown option '{other}'");
                             return 2;
                         }
@@ -1128,7 +1493,7 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                 k += 1;
             }
             if pos_args.is_empty() {
-                maybe_record_cli_error();
+                maybe_record_cli_error_detail(CliErrCategory::Arg, "missing-arg");
                 eprintln!("zmap refs: missing <symbol> argument");
                 return 2;
             }
@@ -1189,7 +1554,7 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                         no_tests,
                         json,
                     };
-                    return run_refs_ext(idx, &opts, lang_mask, limit, tty);
+                    return run_refs_filtered(idx, &opts, lang_mask, ignore_case, limit, tty);
                 }
                 let mut any_found = false;
                 if json {
@@ -1210,7 +1575,8 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                             no_tests,
                             json: true,
                         };
-                        let (s, ok) = run_refs_ext(idx, &opts, lang_mask, limit, tty)?;
+                        let (s, ok) =
+                            run_refs_filtered(idx, &opts, lang_mask, ignore_case, limit, tty)?;
                         any_found |= ok;
                         merged.push_str(s.trim_end());
                     }
@@ -1231,7 +1597,8 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                             no_tests,
                             json: false,
                         };
-                        let (s, ok) = run_refs_ext(idx, &opts, lang_mask, limit, tty)?;
+                        let (s, ok) =
+                            run_refs_filtered(idx, &opts, lang_mask, ignore_case, limit, tty)?;
                         if ok && !s.is_empty() {
                             if !combined.is_empty() {
                                 combined.push('\n');
@@ -1254,7 +1621,7 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
             let mut file_opt: Option<String> = None;
             let mut scope_opt: Option<String> = None;
             let mut git_diff = false;
-            let mut max_depth = 4usize;
+            let mut max_depth_opt: Option<usize> = None;
             let mut ign_limit: Option<usize> = None;
             let (mut ign_lang, mut ign_has_lang) = (u64::MAX, false);
             let (mut ign_b, mut ign_a) = (0u32, 0u32);
@@ -1276,6 +1643,7 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                         &mut ign_lang,
                         &mut ign_has_lang,
                     )
+                    .or_else(|| try_parse_depth_opt(sub_args, &mut k, "impact", &mut max_depth_opt))
                     .or_else(|| {
                         try_parse_context_opt(sub_args, &mut k, "impact", &mut ign_b, &mut ign_a)
                     })
@@ -1308,35 +1676,18 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                         continue;
                     }
                     match cur {
-                        "--git-diff" => {
+                        "--git-diff" | "--diff" | "--dirty" | "--uncommitted" => {
                             git_diff = true;
                             k += 1;
                             continue;
                         }
-                        "--no-tests" => {
+                        "--no-tests" | "--tests" | "--include-tests" | "-i" | "--ignore-case"
+                        | "-a" | "--all" => {
                             k += 1;
                             continue;
                         }
-                        "--depth" | "-d" => match parse_depth_opt(sub_args, &mut k, "impact") {
-                            Ok(n) => {
-                                max_depth = n;
-                                k += 1;
-                                continue;
-                            }
-                            Err(c) => return c,
-                        },
-                        s if s.starts_with("--depth=") => {
-                            match parse_depth_opt(sub_args, &mut k, "impact") {
-                                Ok(n) => {
-                                    max_depth = n;
-                                    k += 1;
-                                    continue;
-                                }
-                                Err(c) => return c,
-                            }
-                        }
                         other if other.starts_with('-') => {
-                            maybe_record_cli_error();
+                            maybe_record_cli_error_detail(CliErrCategory::Flag, other);
                             eprintln!("zmap impact: unknown option '{other}'");
                             return 2;
                         }
@@ -1352,6 +1703,7 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                 }
                 k += 1;
             }
+            let max_depth = max_depth_opt.unwrap_or(4);
             if target.is_none()
                 && let Some(ref fp) = file_opt
             {
@@ -1369,7 +1721,7 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                     Some(qualify_with_scope_and_file(&t, scope_opt.as_deref(), impact_file_filter));
             }
             if target.is_none() && !git_diff {
-                maybe_record_cli_error();
+                maybe_record_cli_error_detail(CliErrCategory::Arg, "missing-arg");
                 eprintln!("zmap impact: provide <symbol_or_file> or --git-diff");
                 return 2;
             }
@@ -1393,13 +1745,14 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
             });
             finish_query(res, 49_152, false, t0, DirectCmd::Impact)
         }
-        "slice" | "show" | "view" | "read" | "body" => {
+        "slice" | "show" | "view" | "read" | "body" | "snippet" | "extract" | "inspect" => {
             let mut pos_args: Vec<&str> = Vec::new();
             let (mut pad_before, mut pad_after) = (0u32, 0u32);
             let mut scope_opt: Option<String> = None;
             let mut file_opt: Option<String> = None;
             let mut lines_opt: Option<String> = None;
             let mut ign_limit: Option<usize> = None;
+            let mut ign_budget: Option<usize> = None;
             let (mut ign_lang, mut ign_has_lang) = (u64::MAX, false);
             let mut end_opts = false;
             let mut k = 0usize;
@@ -1428,6 +1781,7 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                             &mut ign_has_lang,
                         )
                     })
+                    .or_else(|| try_parse_budget_opt(sub_args, &mut k, "slice", &mut ign_budget))
                     .or_else(|| {
                         try_parse_str_flag(
                             sub_args,
@@ -1455,8 +1809,8 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                             sub_args,
                             &mut k,
                             "slice",
-                            &["-L", "--lines", "--line"],
-                            &["--lines=", "--line="],
+                            &["-L", "--lines", "--line", "--range"],
+                            &["--lines=", "--line=", "--range="],
                             "line or range",
                             &mut lines_opt,
                         )
@@ -1467,12 +1821,15 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                         k += 1;
                         continue;
                     }
-                    if s == "--no-tests" {
+                    if matches!(
+                        s,
+                        "--no-tests" | "--tests" | "-i" | "--ignore-case" | "-a" | "--all"
+                    ) {
                         k += 1;
                         continue;
                     }
                     if s.starts_with('-') {
-                        maybe_record_cli_error();
+                        maybe_record_cli_error_detail(CliErrCategory::Flag, s);
                         eprintln!("zmap slice: unknown option '{s}'");
                         return 2;
                     }
@@ -1481,11 +1838,47 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                 k += 1;
             }
             if pos_args.is_empty() && file_opt.is_none() {
-                maybe_record_cli_error();
+                maybe_record_cli_error_detail(CliErrCategory::Arg, "missing-arg");
                 eprintln!("zmap slice: missing <symbol | file:symbol | file:start-end> argument");
                 return 2;
             }
-            let (raw_specs, mut extra_path): (&[&str], Option<PathBuf>) = if pos_args.len() >= 2
+            // Support space-separated `zmap slice <file> <symbol_or_lines>` and
+            // `zmap slice <file> <start_line> <end_line>` without disturbing multi-symbol or
+            // multi-file invocations.
+            let combined_space_spec: Option<String> = if file_opt.is_none()
+                && lines_opt.is_none()
+                && !pos_args[0].contains(':')
+                && !pos_args[0].contains('#')
+                && (work_dir.join(pos_args[0]).is_file()
+                    || crate::model::Lang::from_path_bytes(pos_args[0].as_bytes()).is_some())
+            {
+                if pos_args.len() == 3
+                    && pos_args[1].trim_start_matches(['L', 'l']).parse::<u32>().is_ok()
+                    && pos_args[2].trim_start_matches(['L', 'l']).parse::<u32>().is_ok()
+                {
+                    Some(format!("{}:{}-{}", pos_args[0], pos_args[1], pos_args[2]))
+                } else if pos_args.len() == 2
+                    && !pos_args[1].contains(':')
+                    && !pos_args[1].contains('#')
+                    && !pos_args[1].contains('/')
+                    && !pos_args[1].contains('\\')
+                    && !work_dir.join(pos_args[1]).exists()
+                    && crate::model::Lang::from_path_bytes(pos_args[1].as_bytes()).is_none()
+                {
+                    Some(format!("{}:{}", pos_args[0], pos_args[1]))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let single_combined_arr: [&str; 1];
+            let (raw_specs, mut extra_path): (&[&str], Option<PathBuf>) = if let Some(ref cs) =
+                combined_space_spec
+            {
+                single_combined_arr = [cs.as_str()];
+                (&single_combined_arr[..], None)
+            } else if pos_args.len() >= 2
                 && let Some(&last) = pos_args.last()
                 && (work_dir.join(last).is_dir()
                     || (pos_args.len() == 2
@@ -1617,23 +2010,193 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
             });
             finish_query(res, est_raw, false, t0, DirectCmd::Slice)
         }
-        unknown => {
-            if work_dir.join(unknown).exists()
-                || unknown == "."
-                || unknown.starts_with("--budget")
-                || unknown.starts_with("--exported")
-                || unknown == "--no-tests"
-                || unknown.starts_with("--lang")
-                || unknown.starts_with("--limit")
-                || unknown.starts_with("--max-count")
-            {
-                let mut synthesized = vec![args[0].clone(), "outline".to_string()];
-                synthesized.extend_from_slice(&args[1..]);
-                return run_from_args(synthesized);
+        "files" | "ls" | "list-files" => {
+            let mut scope_args: Vec<String> = Vec::new();
+            let mut no_tests = false;
+            let mut ignore_case = false;
+            let mut limit: Option<usize> = None;
+            let (mut lang_mask, mut has_lang) = (u64::MAX, false);
+            let (mut ign_kind, mut ign_has_kind) = (u32::MAX, false);
+            let mut end_opts = false;
+            let mut k = 0usize;
+            while k < sub_args.len() {
+                let cur = sub_args[k].as_str();
+                if !end_opts && cur == "--" {
+                    end_opts = true;
+                    k += 1;
+                    continue;
+                }
+                if !end_opts {
+                    if let Some(res) = try_parse_limit_or_lang(
+                        sub_args,
+                        &mut k,
+                        "files",
+                        &mut limit,
+                        &mut lang_mask,
+                        &mut has_lang,
+                    )
+                    .or_else(|| {
+                        try_parse_kind_or_type(
+                            sub_args,
+                            &mut k,
+                            "files",
+                            &mut ign_kind,
+                            &mut ign_has_kind,
+                            &mut lang_mask,
+                            &mut has_lang,
+                        )
+                    }) {
+                        if let Err(c) = res {
+                            return c;
+                        }
+                        k += 1;
+                        continue;
+                    }
+                    match cur {
+                        "--no-tests" => no_tests = true,
+                        "--tests" | "--include-tests" | "-a" | "--all" => no_tests = false,
+                        "-i" | "--ignore-case" => ignore_case = true,
+                        other if other.starts_with('-') => {
+                            maybe_record_cli_error_detail(CliErrCategory::Flag, other);
+                            eprintln!("zmap files: unknown option '{other}'");
+                            return 2;
+                        }
+                        path_s => scope_args.push(path_s.to_string()),
+                    }
+                } else {
+                    scope_args.push(cur.to_string());
+                }
+                k += 1;
             }
-            maybe_record_cli_error();
-            eprintln!("zmap: unknown subcommand '{unknown}' (run `zmap --help` for usage)");
+            let target = if scope_args.len() == 1 && work_dir.join(&scope_args[0]).is_dir() {
+                work_dir.join(&scope_args[0])
+            } else {
+                work_dir.clone()
+            };
+            let mut est_raw = 32_768usize;
+            let res = execute_with_recovery(&target, force_rebuild, |ws, idx| {
+                let (out, scoped_bytes) = run_files(
+                    ws,
+                    idx,
+                    Some(&work_dir),
+                    &scope_args,
+                    no_tests,
+                    lang_mask,
+                    ignore_case,
+                    limit,
+                    json,
+                    tty,
+                )?;
+                est_raw = scoped_bytes.clamp(1024, 131_072);
+                Ok((out, true))
+            });
+            finish_query(res, est_raw, true, t0, DirectCmd::Outline)
+        }
+        "index" | "build" | "warm" => {
+            let target = sub_args
+                .iter()
+                .find(|a| !a.starts_with('-'))
+                .map_or_else(|| work_dir.clone(), |p| work_dir.join(p));
+            let rebuild_now = force_rebuild || sub == "build";
+            match open_or_build_index(&target, rebuild_now) {
+                Ok(opened) => {
+                    let us = t0.elapsed().as_micros() as u64;
+                    if json {
+                        write_stdout(&format!(
+                            "{{\"workspace\":\"{}\",\"files\":{},\"symbols\":{},\"refs\":{},\"rebuilt\":{},\"elapsed_us\":{us}}}\n",
+                            sys::json_escape(&opened.ws.root.to_string_lossy()),
+                            opened.index.file_count(),
+                            opened.index.sym_count(),
+                            opened.index.ref_count(),
+                            opened.rebuilt
+                        ))
+                    } else {
+                        write_stdout(&format!(
+                            "Indexed {} ({} files, {} symbols, {} refs, {}) in {:.2} ms\n",
+                            sys::sanitize_tty_str(&opened.ws.root.to_string_lossy(), tty),
+                            opened.index.file_count(),
+                            opened.index.sym_count(),
+                            opened.index.ref_count(),
+                            if opened.rebuilt { "rebuilt" } else { "warm" },
+                            (us as f64) / 1000.0
+                        ))
+                    }
+                }
+                Err(e) => map_io_err(&e),
+            }
+        }
+        unknown => {
+            if unknown.starts_with('-') {
+                maybe_record_cli_error_detail(CliErrCategory::Flag, unknown);
+            } else {
+                maybe_record_cli_error_detail(CliErrCategory::Subcmd, "unknown-subcmd");
+            }
+            eprintln!(
+                "zmap: unknown subcommand '{unknown}' (try `zmap outline`, `zmap def <sym>`, `zmap refs <sym>`, `zmap slice <spec>`, or `zmap --help`)"
+            );
             2
         }
     }
+}
+
+fn is_implicit_outline_flag(arg: &str) -> bool {
+    matches!(
+        arg,
+        "-d" | "--depth"
+            | "--max-depth"
+            | "--maxdepth"
+            | "-b"
+            | "--budget"
+            | "--tokens"
+            | "--max-tokens"
+            | "--token-budget"
+            | "-e"
+            | "--exported"
+            | "--public"
+            | "-a"
+            | "--all"
+            | "--no-tests"
+            | "--tests"
+            | "--include-tests"
+            | "--no-sigs"
+            | "--names-only"
+            | "-s"
+            | "--signatures"
+            | "-l"
+            | "--lang"
+            | "--language"
+            | "-k"
+            | "--kind"
+            | "-t"
+            | "--type"
+            | "-n"
+            | "--limit"
+            | "--max-count"
+            | "--max"
+            | "--top"
+            | "--head"
+            | "-f"
+            | "--file"
+            | "--path"
+    ) || arg.starts_with("--depth=")
+        || arg.starts_with("--max-depth=")
+        || arg.starts_with("--maxdepth=")
+        || arg.starts_with("--budget=")
+        || arg.starts_with("--tokens=")
+        || arg.starts_with("--max-tokens=")
+        || arg.starts_with("--token-budget=")
+        || arg.starts_with("--lang=")
+        || arg.starts_with("--language=")
+        || arg.starts_with("--kind=")
+        || arg.starts_with("--type=")
+        || arg.starts_with("--limit=")
+        || arg.starts_with("--max-count=")
+        || arg.starts_with("--max=")
+        || arg.starts_with("--top=")
+        || arg.starts_with("--head=")
+        || arg.starts_with("--file=")
+        || arg.starts_with("--path=")
+        || ((arg.starts_with("-d") || arg.starts_with("-b") || arg.starts_with("-n"))
+            && arg.len() > 2
+            && arg.as_bytes()[2..].iter().all(u8::is_ascii_digit))
 }

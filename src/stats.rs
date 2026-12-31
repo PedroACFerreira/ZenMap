@@ -8,13 +8,20 @@ use std::{fmt::Write as _, fs, io, io::Read as _, io::Write as _, path::Path};
 use crate::sys;
 
 #[derive(Clone, Copy, Debug)]
+pub(crate) enum CliErrCategory {
+    Subcmd,
+    Flag,
+    Arg,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum TelemetryKind {
     Outline,
     Def { found: bool, qualified: bool },
     Refs { found: bool, qualified: bool },
     Impact { found: bool },
     Slice { found: bool },
-    CliError,
+    CliError { cat: CliErrCategory },
     ShimCtags,
     ShimCtagsFallback,
     ShimReadtags,
@@ -40,10 +47,12 @@ impl TelemetryKind {
                 | Self::Refs { .. }
                 | Self::Impact { .. }
                 | Self::Slice { .. }
-                | Self::CliError
+                | Self::CliError { .. }
         )
     }
 }
+
+const STATS_PADDED_BYTES: usize = 1536;
 
 #[derive(Clone, Debug, Default)]
 pub struct StatsLedger {
@@ -66,6 +75,10 @@ pub struct StatsLedger {
     pub cmd_impact: u64,
     pub cmd_slice: u64,
     pub cli_errors: u64,
+    pub cli_err_subcmd: u64,
+    pub cli_err_flag: u64,
+    pub cli_err_arg: u64,
+    pub last_cli_err_hint: String,
     pub miss_def: u64,
     pub miss_refs: u64,
     pub miss_impact: u64,
@@ -123,12 +136,54 @@ fn parse_bool_field(json: &[u8], key: &[u8]) -> bool {
     find_json_val(json, key).is_some_and(|r| r.starts_with(b"true"))
 }
 
-pub(crate) fn format_ledger_json(l: &StatsLedger) -> String {
+fn parse_str_field(json: &[u8], key: &[u8]) -> String {
+    let Some(rest) = find_json_val(json, key) else { return String::new() };
+    let Some((&b'"', tail)) = rest.split_first() else { return String::new() };
+    let end = tail.iter().position(|&b| b == b'"' || b == b'\\').unwrap_or(0);
+    let slice = &tail[..end.min(28)];
+    if slice.iter().all(|&b| b.is_ascii_lowercase() || b == b'-') {
+        String::from_utf8_lossy(slice).into_owned()
+    } else {
+        String::new()
+    }
+}
+
+/// Strictly redacts CLI error hints to zero-PII shape tokens:
+/// only lowercase ASCII flag names (`--unknown-flag`, `-x`) with any `=value` stripped,
+/// or static category tags (`unknown-subcmd`, `missing-arg`, `bad-number`, `bad-kind`, `empty-scope`).
+pub(crate) fn sanitize_cli_err_hint(raw_hint: &str) -> String {
+    if raw_hint.starts_with('-') {
+        let tok = raw_hint.split('=').next().unwrap_or(raw_hint);
+        if (2..=26).contains(&tok.len())
+            && tok.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+            && tok.bytes().any(|b| b.is_ascii_lowercase())
+        {
+            return tok.to_string();
+        }
+        if tok.len() == 2 && tok.as_bytes()[0] == b'-' && tok.as_bytes()[1].is_ascii_alphabetic() {
+            return format!("-{}", (tok.as_bytes()[1] as char).to_ascii_lowercase());
+        }
+        return "bad-flag".to_string();
+    }
+    match raw_hint {
+        "unknown-subcmd" | "missing-arg" | "bad-number" | "bad-kind" | "empty-scope" => {
+            raw_hint.to_string()
+        }
+        _ => "cli-error".to_string(),
+    }
+}
+
+fn format_ledger_json_inner(l: &StatsLedger, pad_to: Option<usize>) -> String {
     let direct_q = l.total_queries.saturating_sub(l.shim_queries);
-    let mut s = String::with_capacity(640);
-    let _ = writeln!(
+    let safe_hint = if l.last_cli_err_hint.is_empty() {
+        String::new()
+    } else {
+        sanitize_cli_err_hint(&l.last_cli_err_hint)
+    };
+    let mut s = String::with_capacity(pad_to.unwrap_or(800));
+    let _ = write!(
         s,
-        "{{\"telemetry_enabled\":{},\"total_queries\":{},\"direct_queries\":{},\"shim_queries\":{},\"warm_hits\":{},\"cold_builds\":{},\"worktree_pool_hits\":{},\"est_tokens_emitted\":{},\"est_tokens_saved\":{},\"total_elapsed_us\":{},\"direct_elapsed_us\":{},\"shim_elapsed_us\":{},\"cold_build_elapsed_us\":{},\"max_elapsed_us\":{},\"cmd_outline\":{},\"cmd_def\":{},\"cmd_refs\":{},\"cmd_impact\":{},\"cmd_slice\":{},\"cli_errors\":{},\"miss_def\":{},\"miss_refs\":{},\"miss_impact\":{},\"miss_slice\":{},\"miss_qualified\":{},\"shim_ctags\":{},\"shim_ctags_fb\":{},\"shim_readtags\":{},\"ag_narrowed_idx\":{},\"ag_narrowed_zrg\":{},\"ag_empty\":{},\"ag_small_files\":{},\"ag_fb_subcmd\":{},\"ag_fb_rewrite_cfg\":{},\"ag_fb_dollar_nolang\":{},\"ag_fb_over_cap\":{},\"ag_fb_no_anchor\":{},\"ag_fb_flag\":{}}}",
+        "{{\"telemetry_enabled\":{},\"total_queries\":{},\"direct_queries\":{},\"shim_queries\":{},\"warm_hits\":{},\"cold_builds\":{},\"worktree_pool_hits\":{},\"est_tokens_emitted\":{},\"est_tokens_saved\":{},\"total_elapsed_us\":{},\"direct_elapsed_us\":{},\"shim_elapsed_us\":{},\"cold_build_elapsed_us\":{},\"max_elapsed_us\":{},\"cmd_outline\":{},\"cmd_def\":{},\"cmd_refs\":{},\"cmd_impact\":{},\"cmd_slice\":{},\"cli_errors\":{},\"cli_err_subcmd\":{},\"cli_err_flag\":{},\"cli_err_arg\":{},\"last_cli_err_hint\":\"{}\",\"miss_def\":{},\"miss_refs\":{},\"miss_impact\":{},\"miss_slice\":{},\"miss_qualified\":{},\"shim_ctags\":{},\"shim_ctags_fb\":{},\"shim_readtags\":{},\"ag_narrowed_idx\":{},\"ag_narrowed_zrg\":{},\"ag_empty\":{},\"ag_small_files\":{},\"ag_fb_subcmd\":{},\"ag_fb_rewrite_cfg\":{},\"ag_fb_dollar_nolang\":{},\"ag_fb_over_cap\":{},\"ag_fb_no_anchor\":{},\"ag_fb_flag\":{}}}",
         l.telemetry_enabled,
         l.total_queries,
         direct_q,
@@ -149,6 +204,10 @@ pub(crate) fn format_ledger_json(l: &StatsLedger) -> String {
         l.cmd_impact,
         l.cmd_slice,
         l.cli_errors,
+        l.cli_err_subcmd,
+        l.cli_err_flag,
+        l.cli_err_arg,
+        safe_hint,
         l.miss_def,
         l.miss_refs,
         l.miss_impact,
@@ -168,7 +227,64 @@ pub(crate) fn format_ledger_json(l: &StatsLedger) -> String {
         l.ag_fb_no_anchor,
         l.ag_fb_flag,
     );
+    if let Some(target) = pad_to
+        && s.len() + 1 < target
+    {
+        let pad_spaces = target - 1 - s.len();
+        s.extend(std::iter::repeat_n(' ', pad_spaces));
+    }
+    s.push('\n');
     s
+}
+
+pub(crate) fn format_ledger_json(l: &StatsLedger) -> String {
+    format_ledger_json_inner(l, None)
+}
+
+fn parse_ledger_bytes(raw: &[u8]) -> StatsLedger {
+    StatsLedger {
+        telemetry_enabled: parse_bool_field(raw, b"telemetry_enabled"),
+        total_queries: parse_u64_field(raw, b"total_queries"),
+        shim_queries: parse_u64_field(raw, b"shim_queries"),
+        warm_hits: parse_u64_field(raw, b"warm_hits"),
+        cold_builds: parse_u64_field(raw, b"cold_builds"),
+        worktree_pool_hits: parse_u64_field(raw, b"worktree_pool_hits"),
+        est_tokens_emitted: parse_u64_field(raw, b"est_tokens_emitted"),
+        est_tokens_saved: parse_u64_field(raw, b"est_tokens_saved"),
+        total_elapsed_us: parse_u64_field(raw, b"total_elapsed_us"),
+        direct_elapsed_us: parse_u64_field(raw, b"direct_elapsed_us"),
+        shim_elapsed_us: parse_u64_field(raw, b"shim_elapsed_us"),
+        cold_build_elapsed_us: parse_u64_field(raw, b"cold_build_elapsed_us"),
+        max_elapsed_us: parse_u64_field(raw, b"max_elapsed_us"),
+        cmd_outline: parse_u64_field(raw, b"cmd_outline"),
+        cmd_def: parse_u64_field(raw, b"cmd_def"),
+        cmd_refs: parse_u64_field(raw, b"cmd_refs"),
+        cmd_impact: parse_u64_field(raw, b"cmd_impact"),
+        cmd_slice: parse_u64_field(raw, b"cmd_slice"),
+        cli_errors: parse_u64_field(raw, b"cli_errors"),
+        cli_err_subcmd: parse_u64_field(raw, b"cli_err_subcmd"),
+        cli_err_flag: parse_u64_field(raw, b"cli_err_flag"),
+        cli_err_arg: parse_u64_field(raw, b"cli_err_arg"),
+        last_cli_err_hint: parse_str_field(raw, b"last_cli_err_hint"),
+        miss_def: parse_u64_field(raw, b"miss_def"),
+        miss_refs: parse_u64_field(raw, b"miss_refs"),
+        miss_impact: parse_u64_field(raw, b"miss_impact"),
+        miss_slice: parse_u64_field(raw, b"miss_slice"),
+        miss_qualified: parse_u64_field(raw, b"miss_qualified"),
+        shim_ctags: parse_u64_field(raw, b"shim_ctags"),
+        shim_ctags_fb: parse_u64_field(raw, b"shim_ctags_fb"),
+        shim_readtags: parse_u64_field(raw, b"shim_readtags"),
+        ag_narrowed_idx: parse_u64_field(raw, b"ag_narrowed_idx"),
+        ag_narrowed_zrg: parse_u64_field(raw, b"ag_narrowed_zrg"),
+        ag_empty: parse_u64_field(raw, b"ag_empty"),
+        ag_small_files: parse_u64_field(raw, b"ag_small_files"),
+        ag_fb_subcmd: parse_u64_field(raw, b"ag_fb_subcmd"),
+        ag_fb_rewrite_cfg: parse_u64_field(raw, b"ag_fb_rewrite_cfg"),
+        ag_fb_dollar_nolang: parse_u64_field(raw, b"ag_fb_dollar_nolang"),
+        ag_fb_over_cap: parse_u64_field(raw, b"ag_fb_over_cap"),
+        ag_fb_no_anchor: parse_u64_field(raw, b"ag_fb_no_anchor"),
+        ag_fb_flag: parse_u64_field(raw, b"ag_fb_flag"),
+    }
 }
 
 fn load_ledger_from_dir(dir: &Path) -> StatsLedger {
@@ -182,45 +298,7 @@ fn load_ledger_from_dir(dir: &Path) -> StatsLedger {
     if f.read_to_end(&mut raw).is_err() {
         return StatsLedger::default();
     }
-    StatsLedger {
-        telemetry_enabled: parse_bool_field(&raw, b"telemetry_enabled"),
-        total_queries: parse_u64_field(&raw, b"total_queries"),
-        shim_queries: parse_u64_field(&raw, b"shim_queries"),
-        warm_hits: parse_u64_field(&raw, b"warm_hits"),
-        cold_builds: parse_u64_field(&raw, b"cold_builds"),
-        worktree_pool_hits: parse_u64_field(&raw, b"worktree_pool_hits"),
-        est_tokens_emitted: parse_u64_field(&raw, b"est_tokens_emitted"),
-        est_tokens_saved: parse_u64_field(&raw, b"est_tokens_saved"),
-        total_elapsed_us: parse_u64_field(&raw, b"total_elapsed_us"),
-        direct_elapsed_us: parse_u64_field(&raw, b"direct_elapsed_us"),
-        shim_elapsed_us: parse_u64_field(&raw, b"shim_elapsed_us"),
-        cold_build_elapsed_us: parse_u64_field(&raw, b"cold_build_elapsed_us"),
-        max_elapsed_us: parse_u64_field(&raw, b"max_elapsed_us"),
-        cmd_outline: parse_u64_field(&raw, b"cmd_outline"),
-        cmd_def: parse_u64_field(&raw, b"cmd_def"),
-        cmd_refs: parse_u64_field(&raw, b"cmd_refs"),
-        cmd_impact: parse_u64_field(&raw, b"cmd_impact"),
-        cmd_slice: parse_u64_field(&raw, b"cmd_slice"),
-        cli_errors: parse_u64_field(&raw, b"cli_errors"),
-        miss_def: parse_u64_field(&raw, b"miss_def"),
-        miss_refs: parse_u64_field(&raw, b"miss_refs"),
-        miss_impact: parse_u64_field(&raw, b"miss_impact"),
-        miss_slice: parse_u64_field(&raw, b"miss_slice"),
-        miss_qualified: parse_u64_field(&raw, b"miss_qualified"),
-        shim_ctags: parse_u64_field(&raw, b"shim_ctags"),
-        shim_ctags_fb: parse_u64_field(&raw, b"shim_ctags_fb"),
-        shim_readtags: parse_u64_field(&raw, b"shim_readtags"),
-        ag_narrowed_idx: parse_u64_field(&raw, b"ag_narrowed_idx"),
-        ag_narrowed_zrg: parse_u64_field(&raw, b"ag_narrowed_zrg"),
-        ag_empty: parse_u64_field(&raw, b"ag_empty"),
-        ag_small_files: parse_u64_field(&raw, b"ag_small_files"),
-        ag_fb_subcmd: parse_u64_field(&raw, b"ag_fb_subcmd"),
-        ag_fb_rewrite_cfg: parse_u64_field(&raw, b"ag_fb_rewrite_cfg"),
-        ag_fb_dollar_nolang: parse_u64_field(&raw, b"ag_fb_dollar_nolang"),
-        ag_fb_over_cap: parse_u64_field(&raw, b"ag_fb_over_cap"),
-        ag_fb_no_anchor: parse_u64_field(&raw, b"ag_fb_no_anchor"),
-        ag_fb_flag: parse_u64_field(&raw, b"ag_fb_flag"),
-    }
+    parse_ledger_bytes(&raw)
 }
 
 pub(crate) fn load_ledger() -> StatsLedger {
@@ -229,7 +307,7 @@ pub(crate) fn load_ledger() -> StatsLedger {
 
 fn write_ledger_unlocked(dir: &Path, l: &StatsLedger) -> io::Result<()> {
     let (mut f, tmp) = sys::create_private_temp_file(dir, "stats")?;
-    let s = format_ledger_json(l);
+    let s = format_ledger_json_inner(l, Some(STATS_PADDED_BYTES));
     let write_res = f.write_all(s.as_bytes()).and_then(|()| f.sync_data());
     drop(f);
     if let Err(e) = write_res {
@@ -258,9 +336,24 @@ pub(crate) fn clear_stats() -> io::Result<()> {
     write_ledger_unlocked(&dir, &l)
 }
 
+#[allow(dead_code)]
 pub(crate) fn maybe_record_cli_error() {
+    maybe_record_cli_error_detail(CliErrCategory::Arg, "cli-error");
+}
+
+pub(crate) fn maybe_record_cli_error_detail(cat: CliErrCategory, raw_hint: &str) {
     if let Some(dir) = sys::cache_root_dir() {
-        maybe_record_query_full(&dir, false, 0, 0, 0, 0, TelemetryKind::CliError);
+        let safe = sanitize_cli_err_hint(raw_hint);
+        maybe_record_query_inner(
+            &dir,
+            false,
+            0,
+            0,
+            0,
+            0,
+            TelemetryKind::CliError { cat },
+            Some(&safe),
+        );
     }
 }
 
@@ -273,7 +366,7 @@ pub(crate) fn maybe_record_query(
     elapsed_us: u64,
     kind: TelemetryKind,
 ) {
-    maybe_record_query_full(
+    maybe_record_query_inner(
         dir,
         rebuilt,
         pool_hits,
@@ -281,6 +374,7 @@ pub(crate) fn maybe_record_query(
         est_raw_repo_bytes,
         elapsed_us,
         kind,
+        None,
     );
 }
 
@@ -293,7 +387,7 @@ pub(crate) fn maybe_record_shim_query(
     kind: TelemetryKind,
 ) {
     if let Some(dir) = sys::cache_root_dir() {
-        maybe_record_query_full(
+        maybe_record_query_inner(
             &dir,
             rebuilt,
             pool_hits,
@@ -301,11 +395,13 @@ pub(crate) fn maybe_record_shim_query(
             est_raw_repo_bytes,
             elapsed_us,
             kind,
+            None,
         );
     }
 }
 
-fn maybe_record_query_full(
+#[allow(clippy::too_many_arguments)]
+fn maybe_record_query_inner(
     dir: &Path,
     rebuilt: bool,
     pool_hits: usize,
@@ -313,6 +409,7 @@ fn maybe_record_query_full(
     est_raw_repo_bytes: usize,
     elapsed_us: u64,
     kind: TelemetryKind,
+    cli_hint: Option<&str>,
 ) {
     if std::env::var_os("ZMAP_CACHE_DIR").is_none()
         && ["RUST_TEST_THREADS", "NEXTEST", "NEXTEST_RUN_ID"]
@@ -321,20 +418,41 @@ fn maybe_record_query_full(
     {
         return;
     }
-    if !load_ledger_from_dir(dir).telemetry_enabled {
+    let stats_path = dir.join("stats.json");
+    if fs::symlink_metadata(&stats_path).is_err() {
         return;
     }
-    let Ok(guard) = sys::open_private_rw(&dir.join("stats.lock"), false) else { return };
+    let Ok(guard) = sys::open_private_rw(&dir.join("stats.lock"), true) else { return };
     if sys::try_lock_exclusive(&guard).is_err() {
         return;
     }
-    let mut l = load_ledger_from_dir(dir);
-    if !l.telemetry_enabled {
+    let Ok(mut sf) = sys::open_private_rw(&stats_path, false) else {
+        drop(guard);
+        return;
+    };
+    let mut raw = Vec::with_capacity(STATS_PADDED_BYTES + 256);
+    if sf.read_to_end(&mut raw).is_err() || raw.is_empty() || raw.len() > 65_536 {
+        drop(sf);
+        drop(guard);
         return;
     }
+    if !parse_bool_field(&raw, b"telemetry_enabled") {
+        drop(sf);
+        drop(guard);
+        return;
+    }
+    let mut l = parse_ledger_bytes(&raw);
 
-    if matches!(kind, TelemetryKind::CliError) {
+    if let TelemetryKind::CliError { cat } = kind {
         l.cli_errors = l.cli_errors.saturating_add(1);
+        match cat {
+            CliErrCategory::Subcmd => l.cli_err_subcmd = l.cli_err_subcmd.saturating_add(1),
+            CliErrCategory::Flag => l.cli_err_flag = l.cli_err_flag.saturating_add(1),
+            CliErrCategory::Arg => l.cli_err_arg = l.cli_err_arg.saturating_add(1),
+        }
+        if let Some(h) = cli_hint {
+            l.last_cli_err_hint = sanitize_cli_err_hint(h);
+        }
     } else {
         let is_shim = kind.is_shim();
         l.total_queries = l.total_queries.saturating_add(1);
@@ -393,7 +511,7 @@ fn maybe_record_query_full(
                     l.miss_slice = l.miss_slice.saturating_add(1);
                 }
             }
-            TelemetryKind::CliError => {}
+            TelemetryKind::CliError { .. } => {}
             TelemetryKind::ShimCtags => l.shim_ctags = l.shim_ctags.saturating_add(1),
             TelemetryKind::ShimCtagsFallback => l.shim_ctags_fb = l.shim_ctags_fb.saturating_add(1),
             TelemetryKind::ShimReadtags => l.shim_readtags = l.shim_readtags.saturating_add(1),
@@ -424,6 +542,19 @@ fn maybe_record_query_full(
         }
     }
 
-    let _ = write_ledger_unlocked(dir, &l);
+    // Fixed-width in-place positional write (`pwrite` / `WriteFile` at offset 0) with zero
+    // temp-file churn and zero `fdatasync` journal stalls on the sub-millisecond query path.
+    let padded = format_ledger_json_inner(&l, Some(STATS_PADDED_BYTES));
+    if sys::write_all_at_file(&sf, padded.as_bytes(), 0).is_ok() {
+        if raw.len() != padded.len() {
+            let _ = sf.set_len(padded.len() as u64);
+        }
+    } else {
+        drop(sf);
+        let _ = write_ledger_unlocked(dir, &l);
+        drop(guard);
+        return;
+    }
+    drop(sf);
     drop(guard);
 }

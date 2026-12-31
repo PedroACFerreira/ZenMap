@@ -19,7 +19,7 @@
         |
         |  3. Atomic temp-write + fsync + rename under private ~/.cache/zmap/v1 (0700)
         v
-  ZMAPIDX1 v4 Zero-Copy mmap + ZMAPDIR8 Dir Stamps + ZMAPWTP9 2-Level Worktree Pool
+  ZMAPIDX1 v4 Zero-Copy mmap + ZMAPDIR9 Dir Stamps + ZMAPWTP9 2-Level Worktree Pool
         |
         |  4. Keyed 4 KiB per-page SipHash-2-4 MAC verification on mapped pages
         v
@@ -52,9 +52,10 @@ All cache artifacts live under a private per-user root (`$XDG_CACHE_HOME/zmap/v1
 - **Zero-copy sections:** `FileEntry` table, `SymbolEntry` table (with pre-computed quantized PageRank, line spans, kind, visibility, parent symbol index, and string-table slices), sorted name-hash lookup table, CSR forward/reverse call-edge arrays, and deduplicated UTF-8 string arena (`<= 64B` FNV-1a byte-verified dedup including signatures).
 - **Per-page 4 KiB authentication:** Every 4 KiB page carries an 8-byte `SipHash-2-4` tag keyed by a per-user secret (`~/.cache/zmap/v1/zmap.key`, mode `0600`) mixed with `(file_id_tag, page_idx)` and tracked in 64-page `AtomicU64` verification words. Warm queries verify only the trailer/tag directory plus the pages they touch; any mismatch triggers an automatic lock-serialized rebuild.
 
-### 3.2 `ZMAPDIR8` L1-Deduplicated Leaf Freshness Stamps
+### 3.2 `ZMAPDIR9` Watched-Entry Leaf Freshness Stamps
 
 - Stores sorted directory records plus `(parent_dir_id, leaf_cstr)` file/aux records (`-43%` smaller on disk) alongside `.gitignore`/`.ignore`/`.gitattributes` metadata and build timestamps (`build_start`, `build_finish`).
+- **Zero false cold rebuilds on non-code edits:** Directory listing tags hash only watched entries (source files, non-skipped subdirectories, and ignore files), so editing `README.md`, `Cargo.toml`, `Cargo.lock`, or editor swap files inside watched directories verifies in microseconds and heals aged directory stamps without rebuilding the index.
 - **1-hop integer-ID parent FD cache (`ParentDirFdCache`):** Warm queries verify 50,000+ paths via 1-cycle `cur_dir_id == parent_id` lookup + bare leaf `fstatat` (`AT_SYMLINK_NOFOLLOW`), cutting 50,000-file warm freshness + `def` lookup to **`5.6 ms`** at **`3.6–4.8 MiB` RSS**.
 - **Racy-clean guard:** Any directory or file whose timestamp falls inside the coarse kernel timer window around `[build_start .. build_finish]` is verified by content/directory digest (`SHA-1` Git OID tag or fast content tag) so same-millisecond edits immediately after indexing are never missed.
 

@@ -351,6 +351,9 @@ pub(in crate::scan) fn extract_python(
                     }
                     p += 1;
                 }
+                if last_ident == b"fixture" {
+                    meta.test_fn = true;
+                }
                 if p < n
                     && toks[p].kind == TKind::LParen
                     && let Some(cp) = ctx.lex.close_of(p)
@@ -443,7 +446,8 @@ pub(in crate::scan) fn extract_python(
                     let sig_end = toks[sig_last].off + toks[sig_last].len as u32;
                     let is_priv = fname.starts_with(b"_")
                         && !(fname.starts_with(b"__") && fname.ends_with(b"__"));
-                    let is_test = fname.starts_with(b"test_")
+                    let is_test = meta.test_fn
+                        || fname.starts_with(b"test_")
                         || (cur_class.len > 0 && ctx.out.str_at(cur_class).starts_with("Test"));
                     let mut flags = if !is_priv { SYM_FLAG_EXPORTED } else { 0 };
                     if is_async {
@@ -495,6 +499,7 @@ pub(in crate::scan) fn extract_python(
                     {
                         q = gb + 1;
                     }
+                    let mut is_enum_c = false;
                     if q < n
                         && toks[q].kind == TKind::LParen
                         && let Some(cp) = ctx.lex.close_of(q)
@@ -507,6 +512,12 @@ pub(in crate::scan) fn extract_python(
                                     continue;
                                 }
                                 let bname = toks[k].slice(ctx.src);
+                                if matches!(
+                                    bname,
+                                    b"Enum" | b"IntEnum" | b"StrEnum" | b"Flag" | b"IntFlag"
+                                ) {
+                                    is_enum_c = true;
+                                }
                                 if !matches!(bname, b"object" | b"Protocol" | b"ABC" | b"Generic") {
                                     ctx.emit_ref(
                                         bname,
@@ -548,7 +559,7 @@ pub(in crate::scan) fn extract_python(
                             sig_end,
                             doc_sp,
                             meta.route,
-                            SymKind::Class,
+                            if is_enum_c { SymKind::Enum } else { SymKind::Class },
                             (if !cname.starts_with(b"_") { SYM_FLAG_EXPORTED } else { 0 })
                                 | (if is_test_c { SYM_FLAG_TEST } else { 0 }),
                             attr_ln,
@@ -562,7 +573,7 @@ pub(in crate::scan) fn extract_python(
                                 name: sp,
                                 is_test_mod: is_test_c,
                                 is_type_body: true,
-                                members_exported: false,
+                                members_exported: is_enum_c,
                             });
                             i = ob + 1;
                         } else {
@@ -629,7 +640,11 @@ pub(in crate::scan) fn extract_python(
                     }
                 }
 
-                if scopes.is_empty() && at_stmt_start {
+                let in_class_body =
+                    scopes.len() == 1 && scopes.last().is_some_and(|s| s.is_type_body);
+                let in_enum_class =
+                    in_class_body && scopes.last().is_some_and(|s| s.members_exported);
+                if (scopes.is_empty() || in_class_body) && at_stmt_start {
                     let is_colon = i + 1 < n && toks[i + 1].kind == TKind::Colon;
                     let is_eq = i + 1 < n && toks[i + 1].kind == TKind::Eq && toks[i + 1].len == 1;
                     if !is_py_stmt_keyword(kw) && (is_colon || is_eq) {
@@ -663,7 +678,7 @@ pub(in crate::scan) fn extract_python(
                                 && toks[ann_end].kind == TKind::Eq
                                 && toks[ann_end].len == 1)
                                 .then_some(ann_end);
-                            let is_type_ctor_rhs = if let Some(eq_i) = eq_opt {
+                            let is_type_ctor_rhs = if !in_class_body && let Some(eq_i) = eq_opt {
                                 let mut rp = eq_i + 1;
                                 while rp + 2 < n
                                     && toks[rp].kind == TKind::Ident
@@ -693,9 +708,13 @@ pub(in crate::scan) fn extract_python(
                                 && kw.iter().all(|&b| {
                                     b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'
                                 });
-                            let emit_kind = if is_type_alias_ann || is_type_ctor_rhs {
+                            let emit_kind = if !in_class_body
+                                && (is_type_alias_ann || is_type_ctor_rhs)
+                            {
                                 Some(SymKind::TypeAlias)
-                            } else if is_colon || is_all_caps || kw == b"__all__" {
+                            } else if (in_enum_class && is_all_caps)
+                                || (!in_class_body && (is_colon || is_all_caps || kw == b"__all__"))
+                            {
                                 Some(SymKind::Constant)
                             } else {
                                 None
@@ -711,7 +730,7 @@ pub(in crate::scan) fn extract_python(
                                     && !(kw.starts_with(b"__") && kw.ends_with(b"__"));
                                 ctx.emit_sym(
                                     kw,
-                                    Span32::default(),
+                                    if in_class_body { cur_class } else { Span32::default() },
                                     t.off,
                                     sig_end,
                                     meta.doc,
@@ -723,10 +742,22 @@ pub(in crate::scan) fn extract_python(
                                     end_ln,
                                     false,
                                 );
-                            } else {
+                            } else if !in_class_body {
                                 top_locals.push(fnv1a_64(kw));
                             }
-                            if let Some(eq_i) = eq_opt {
+                            if in_class_body {
+                                locals.clear();
+                                if let Some(eq_i) = eq_opt {
+                                    scan_py_body_calls(
+                                        &mut ctx,
+                                        u32::MAX,
+                                        eq_i,
+                                        stmt_end,
+                                        false,
+                                        &mut locals,
+                                    );
+                                }
+                            } else if let Some(eq_i) = eq_opt {
                                 scan_py_body_calls(
                                     &mut ctx,
                                     u32::MAX,
@@ -744,6 +775,12 @@ pub(in crate::scan) fn extract_python(
                             };
                             continue;
                         }
+                    }
+
+                    if in_class_body {
+                        meta.clear();
+                        i += 1;
+                        continue;
                     }
 
                     // Module top-level statements & control headers (`main()`, `app.include_router(...)`).

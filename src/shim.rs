@@ -1466,6 +1466,7 @@ fn matches_standalone_ast_lang(lang_low: &str, df_lang: Lang, rel_ws: &str) -> b
         "py" | "python" => df_lang == Lang::Python,
         "go" | "golang" => df_lang == Lang::Go,
         "ts" | "typescript" => df_lang == Lang::TypeScript,
+        "js" | "javascript" | "mjs" | "cjs" => df_lang == Lang::JavaScript,
         "tsx" => {
             df_lang == Lang::Tsx
                 && rel_ws.len() >= 4
@@ -1480,6 +1481,7 @@ fn matches_standalone_ast_lang(lang_low: &str, df_lang: Lang, rel_ws: &str) -> b
         "sol" | "solidity" => df_lang == Lang::Solidity,
         "sql" | "postgres" | "postgresql" | "sqlite" | "mysql" => df_lang == Lang::Sql,
         "c" => df_lang == Lang::C,
+        "cpp" | "c++" | "cxx" | "cc" | "hpp" => matches!(df_lang, Lang::Cpp | Lang::C),
         _ => false,
     }
 }
@@ -1488,6 +1490,25 @@ fn decl_ident_from_pattern<'a>(lang_raw: &str, pat: &'a str) -> Option<(&'static
     let p = pat.trim_start();
     let l = lang_raw.to_ascii_lowercase();
     let (langs, prefixes): (&'static [Lang], &[&str]) = match l.as_str() {
+        "rs" | "rust" => (
+            &[Lang::Rust],
+            &[
+                "pub async fn ",
+                "pub const fn ",
+                "pub unsafe fn ",
+                "pub fn ",
+                "async fn ",
+                "fn ",
+                "pub struct ",
+                "struct ",
+                "pub enum ",
+                "enum ",
+                "pub trait ",
+                "trait ",
+                "pub type ",
+                "type ",
+            ],
+        ),
         "go" | "golang" => (&[Lang::Go], &["func ", "type "]),
         "py" | "python" => (&[Lang::Python], &["async def ", "def ", "class "]),
         "ts" | "typescript" => (
@@ -1501,6 +1522,12 @@ fn decl_ident_from_pattern<'a>(lang_raw: &str, pat: &'a str) -> Option<(&'static
                 "export const ",
                 "export type ",
                 "export enum ",
+                "async function ",
+                "function ",
+                "interface ",
+                "class ",
+                "type ",
+                "enum ",
             ],
         ),
         "tsx" => (
@@ -1512,12 +1539,42 @@ fn decl_ident_from_pattern<'a>(lang_raw: &str, pat: &'a str) -> Option<(&'static
                 "export class ",
                 "export const ",
                 "export type ",
+                "async function ",
+                "function ",
+                "interface ",
+                "class ",
             ],
         ),
-        "js" | "javascript" | "jsx" => (
+        "js" | "javascript" | "jsx" | "mjs" | "cjs" => (
             &[Lang::JavaScript, Lang::Tsx],
-            &["export async function ", "export function ", "export class ", "export const "],
+            &[
+                "export async function ",
+                "export function ",
+                "export class ",
+                "export const ",
+                "async function ",
+                "function ",
+                "class ",
+            ],
         ),
+        "java" => (
+            &[Lang::Java],
+            &[
+                "public final class ",
+                "public abstract class ",
+                "public class ",
+                "public interface ",
+                "public record ",
+                "public enum ",
+                "class ",
+                "interface ",
+                "record ",
+                "enum ",
+            ],
+        ),
+        "c" | "cpp" | "c++" | "cxx" | "cc" | "hpp" => {
+            (&[Lang::C, Lang::Cpp], &["class ", "struct ", "namespace ", "enum class ", "enum "])
+        }
         "sol" | "solidity" => (&[Lang::Solidity], &["contract ", "interface ", "library "]),
         _ => return None,
     };
@@ -1952,6 +2009,10 @@ fn run_ast_grep(raw_args: &[String]) -> i32 {
                 | "golang"
                 | "ts"
                 | "typescript"
+                | "js"
+                | "javascript"
+                | "mjs"
+                | "cjs"
                 | "tsx"
                 | "jsx"
                 | "java"
@@ -1963,6 +2024,11 @@ fn run_ast_grep(raw_args: &[String]) -> i32 {
                 | "sqlite"
                 | "mysql"
                 | "c"
+                | "cpp"
+                | "c++"
+                | "cxx"
+                | "cc"
+                | "hpp"
         );
         if supported
             && let Ok(cwd_canon) = fs::canonicalize(&cwd)

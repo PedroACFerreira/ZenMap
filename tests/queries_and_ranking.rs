@@ -535,3 +535,237 @@ fn test_verify_session_rejects_empty() {
         "index.rs hijacked Rust mod.rs directory resolution: {imp_mod}"
     );
 }
+
+#[test]
+fn v014_cpp_ctor_braces_typedefs_cjs_require_priv_hash_and_fixtures() {
+    let scratch = TestScratchDir::new("v014_scanners");
+    let ws = scratch.path().join("ws");
+    let cache = scratch.path().join("cache");
+    std::fs::create_dir_all(ws.join("include/core")).unwrap();
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::create_dir_all(ws.join("app/lib")).unwrap();
+
+    // 1. C/C++: C++11 brace member initializers, typedef struct/fn-ptr/array, inline namespace, concept, include/
+    std::fs::write(
+        ws.join("include/core/widget.hpp"),
+        "inline namespace v1 {\n\
+         template<typename T>\n\
+         concept Renderable = sizeof(T) > 0;\n\
+         typedef struct RawRect {\n\
+             int w;\n\
+             int h;\n\
+         } RectBox;\n\
+         typedef int (*DrawCallback)(int, int);\n\
+         typedef float Mat4x4[4][4];\n\
+         class Widget {\n\
+             int w_;\n\
+             int h_;\n\
+         public:\n\
+             Widget(int w, int h) : w_{w}, h_{h} {\n\
+                 init_gpu_surface();\n\
+             }\n\
+         };\n\
+         }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("src/widget.cpp"),
+        "#include \"core/widget.hpp\"\nvoid init_gpu_surface() {}\n",
+    )
+    .unwrap();
+
+    // 2. Rust: const/static initializer calls + Go: Fuzz*/Example* test flags
+    std::fs::write(
+        ws.join("src/init.rs"),
+        "pub fn build_table() -> u32 { 42 }\n\
+         pub static GLOBAL_TABLE: u32 = build_table();\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("src/fuzz_sample.go"),
+        "package main\n\
+         func ProdRun() {}\n\
+         func FuzzParser(b []byte) { ProdRun() }\n\
+         func ExampleProdRun() { ProdRun() }\n",
+    )
+    .unwrap();
+
+    // 3. Python: @pytest.fixture + class Enum/constants + Pydantic Field(...) call
+    std::fs::write(
+        ws.join("src/models.py"),
+        concat!(
+            "import pytest\n",
+            "def Field(default=None):\n",
+            "    return default\n",
+            "class OrderStatus(Enum):\n",
+            "    PENDING = 1\n",
+            "    PAID = 2\n",
+            "class OrderModel:\n",
+            "    amount: int = Field(default=0)\n",
+            "@pytest.fixture\n",
+            "def db_session():\n",
+            "    return OrderStatus()\n",
+        ),
+    )
+    .unwrap();
+
+    // 4. JS/TS: CommonJS require(...) edges, Next.js root `@/app/lib/db` alias, ES2022 `#private`
+    std::fs::write(
+        ws.join("app/lib/db.ts"),
+        "export class PoolConn {\n\
+             #authenticate(token: string) { return token.length > 0; }\n\
+             open(tok: string) { return this.#authenticate(tok); }\n\
+         }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("app/route.ts"),
+        "import { PoolConn } from '@/app/lib/db';\n\
+         export function handleReq() { return new PoolConn().open('ok'); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("src/legacy_ helper.cjs").with_file_name("legacy_helper.cjs"),
+        "module.exports = { runLegacy: function() {} };\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("src/consumer.cjs"),
+        "const { runLegacy } = require('./legacy_helper.cjs');\n\
+         function entryCjs() { runLegacy(); }\n",
+    )
+    .unwrap();
+
+    let opened = zenmap::index::open_or_build_index_in(&ws, false, Some(&cache)).unwrap();
+
+    // Verify C++11 brace member-initializer constructor slices the FULL body (`init_gpu_surface`), not `{w}`!
+    let (ctor_sl, ctor_ok) =
+        run_slice(&opened.ws, &opened.index, "widget.hpp:Widget::Widget", false, false).unwrap();
+    assert!(
+        ctor_ok && ctor_sl.contains("init_gpu_surface()"),
+        "C++11 brace initializer truncated constructor slice: {ctor_sl}"
+    );
+    for sym in ["RectBox", "RawRect", "DrawCallback", "Mat4x4", "Renderable"] {
+        let (_, ok) = run_def(&opened.index, sym, false, false).unwrap();
+        assert!(ok, "missing C/C++ symbol `{sym}`");
+    }
+    let (inc_imp, inc_ok) = run_impact(
+        &opened.ws,
+        &opened.index,
+        &ImpactOpts {
+            target: Some("include/core/widget.hpp".into()),
+            git_diff: false,
+            max_depth: 1,
+            json: false,
+        },
+        false,
+    )
+    .unwrap();
+    assert!(inc_ok && inc_imp.contains("src/widget.cpp"), "include/ resolution failed: {inc_imp}");
+
+    // Verify Rust `static` initializer call edge
+    let (rs_refs, rs_ok) = run_refs(
+        &opened.index,
+        &RefsOpts {
+            symbol: "build_table".into(),
+            callers_only: true,
+            impls_only: false,
+            no_tests: false,
+            json: false,
+        },
+        false,
+    )
+    .unwrap();
+    assert!(rs_ok && rs_refs.contains("GLOBAL_TABLE"), "missed static init call: {rs_refs}");
+
+    // Verify Go Fuzz*/Example* & Python @pytest.fixture respect `no_tests`
+    let (go_refs_notest, _) = run_refs(
+        &opened.index,
+        &RefsOpts {
+            symbol: "ProdRun".into(),
+            callers_only: true,
+            impls_only: false,
+            no_tests: true,
+            json: false,
+        },
+        false,
+    )
+    .unwrap();
+    assert!(
+        !go_refs_notest.contains("FuzzParser") && !go_refs_notest.contains("ExampleProdRun"),
+        "Go Fuzz/Example leaked past --no-tests: {go_refs_notest}"
+    );
+    let (_, fix_found_all) = run_def(&opened.index, "db_session", false, false).unwrap();
+    assert!(fix_found_all);
+    let (py_field_refs, py_f_ok) = run_refs(
+        &opened.index,
+        &RefsOpts {
+            symbol: "Field".into(),
+            callers_only: true,
+            impls_only: false,
+            no_tests: false,
+            json: false,
+        },
+        false,
+    )
+    .unwrap();
+    assert!(py_f_ok && py_field_refs.contains("models.py"), "missed class Field() call");
+    assert!(run_def(&opened.index, "OrderStatus::PENDING", false, false).unwrap().1);
+
+    // Verify ES2022 `#authenticate` def + `this.#authenticate()` ref + Next.js `@/` + CommonJS `require`
+    let (priv_def, priv_ok) =
+        run_def(&opened.index, "PoolConn::#authenticate", true, false).unwrap();
+    assert!(
+        priv_ok && !priv_def.contains("\"exported\":true"),
+        "ES2022 #private method missing or wrongly exported: {priv_def}"
+    );
+    let (priv_refs, pr_ok) = run_refs(
+        &opened.index,
+        &RefsOpts {
+            symbol: "#authenticate".into(),
+            callers_only: true,
+            impls_only: false,
+            no_tests: false,
+            json: false,
+        },
+        false,
+    )
+    .unwrap();
+    assert!(pr_ok && priv_refs.contains("open"), "missed this.#authenticate() call: {priv_refs}");
+
+    let (alias_imp, alias_ok) = run_impact(
+        &opened.ws,
+        &opened.index,
+        &ImpactOpts {
+            target: Some("app/lib/db.ts".into()),
+            git_diff: false,
+            max_depth: 1,
+            json: false,
+        },
+        false,
+    )
+    .unwrap();
+    assert!(alias_ok && alias_imp.contains("app/route.ts"), "root @/ alias failed: {alias_imp}");
+
+    let (cjs_imp, cjs_ok) = run_impact(
+        &opened.ws,
+        &opened.index,
+        &ImpactOpts {
+            target: Some("src/legacy_helper.cjs".into()),
+            git_diff: false,
+            max_depth: 1,
+            json: false,
+        },
+        false,
+    )
+    .unwrap();
+    assert!(cjs_ok && cjs_imp.contains("src/consumer.cjs"), "CJS require edge failed: {cjs_imp}");
+
+    // Verify `,` and `+` line selectors on `slice`
+    let (comma_sl, comma_ok) =
+        run_slice(&opened.ws, &opened.index, "src/init.rs:1,2", false, false).unwrap();
+    assert!(comma_ok && comma_sl.contains("GLOBAL_TABLE"));
+    let (plus_sl, plus_ok) =
+        run_slice(&opened.ws, &opened.index, "src/init.rs:1+1", false, false).unwrap();
+    assert!(plus_ok && plus_sl.contains("GLOBAL_TABLE"));
+}

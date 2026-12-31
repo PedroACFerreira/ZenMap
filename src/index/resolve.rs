@@ -234,11 +234,26 @@ impl ModuleResolver {
 
         match lang {
             Lang::TypeScript | Lang::Tsx | Lang::JavaScript | Lang::Solidity => {
+                let mut alias_rest: Option<&str> = None;
+                let mut pkg_src_buf = [0u8; 1536];
                 let candidate: &str = if spec.starts_with('.') {
                     normalize_rel_join_buf(parent_dir, spec, &mut buf)?
                 } else if let Some(rest) =
                     spec.strip_prefix("@/").or_else(|| spec.strip_prefix("~/"))
                 {
+                    alias_rest = Some(rest);
+                    if let Some(pkg_idx) = parent_dir.rfind("/src")
+                        && (pkg_idx + 4 == parent_dir.len()
+                            || parent_dir.as_bytes().get(pkg_idx + 4) == Some(&b'/'))
+                        && let Some(pkg_cand) = normalize_rel_join_buf(
+                            &parent_dir[..pkg_idx + 4],
+                            rest,
+                            &mut pkg_src_buf,
+                        )
+                        && let Some(id) = self.probe_ts_js_candidate(lang, pkg_cand)
+                    {
+                        return Some(id);
+                    }
                     let cand = normalize_rel_join_buf("src", rest, &mut buf)?;
                     if let Some(id) = self.exact.get(fnv1a_64(cand.as_bytes())) {
                         return Some(id);
@@ -247,77 +262,15 @@ impl ModuleResolver {
                 } else {
                     normalize_rel_join_buf("", spec, &mut buf)?
                 };
-                if !candidate.is_empty()
-                    && let Some(id) = self.exact.get(fnv1a_64(candidate.as_bytes()))
-                {
+                if let Some(id) = self.probe_ts_js_candidate(lang, candidate) {
                     return Some(id);
                 }
-                let stem = strip_known_ext(candidate.trim_end_matches('/'));
-                let exts: &[&str] = match lang {
-                    Lang::Tsx => &[
-                        ".tsx",
-                        ".ts",
-                        ".mts",
-                        ".cts",
-                        "/index.tsx",
-                        "/index.ts",
-                        "/index.mts",
-                        ".jsx",
-                        ".js",
-                        ".mjs",
-                        ".cjs",
-                        "/index.js",
-                        ".d.ts",
-                    ],
-                    Lang::TypeScript => &[
-                        ".ts",
-                        ".mts",
-                        ".cts",
-                        ".tsx",
-                        "/index.ts",
-                        "/index.mts",
-                        "/index.tsx",
-                        ".js",
-                        ".mjs",
-                        ".cjs",
-                        ".jsx",
-                        "/index.js",
-                        ".d.ts",
-                        ".d.mts",
-                        ".d.cts",
-                    ],
-                    Lang::Solidity => &[".sol"],
-                    _ => &[
-                        ".js",
-                        ".jsx",
-                        ".mjs",
-                        ".cjs",
-                        "/index.js",
-                        "/index.mjs",
-                        ".ts",
-                        ".mts",
-                        ".cts",
-                        ".tsx",
-                        "/index.ts",
-                    ],
-                };
-                // Zero-allocation incremental FNV-1a extension probing!
-                let stem_raw = fnv1a_64_step(FNV1A_64_INIT, stem.as_bytes());
-                for ext in exts {
-                    let h = if stem.is_empty() {
-                        fnv1a_64(ext.strip_prefix('/').unwrap_or(ext).as_bytes())
-                    } else {
-                        fnv1a_64_finish(fnv1a_64_step(stem_raw, ext.as_bytes()))
-                    };
-                    if let Some(id) = self.exact.get(h) {
-                        return Some(id);
-                    }
+                if let Some(rest) = alias_rest
+                    && let Some(root_cand) = normalize_rel_join_buf("", rest, &mut pkg_src_buf)
+                {
+                    return self.probe_ts_js_candidate(lang, root_cand);
                 }
-                if !stem.is_empty() {
-                    self.stem_or_index.get(fnv1a_64_finish(stem_raw))
-                } else {
-                    None
-                }
+                None
             }
             Lang::Rust => self.resolve_rust(from_path, parent_dir, spec, &mut buf),
             Lang::Python => {
@@ -366,6 +319,16 @@ impl ModuleResolver {
                 if let Some(id) = self.exact.get(fnv1a_64(spec.as_bytes())) {
                     return Some(id);
                 }
+                let clean_spec = spec.trim_start_matches("./");
+                for pfx in [&b"include/"[..], &b"src/"[..]] {
+                    let h = fnv1a_64_finish(fnv1a_64_step(
+                        fnv1a_64_step(FNV1A_64_INIT, pfx),
+                        clean_spec.as_bytes(),
+                    ));
+                    if let Some(id) = self.exact.get(h) {
+                        return Some(id);
+                    }
+                }
                 let base = spec.rsplit('/').next().unwrap_or(spec);
                 self.by_basename.get(fnv1a_64(base.as_bytes()))
             }
@@ -406,6 +369,75 @@ impl ModuleResolver {
             }
             Lang::Sql => None,
         }
+    }
+
+    fn probe_ts_js_candidate(&self, lang: Lang, candidate: &str) -> Option<u32> {
+        if !candidate.is_empty()
+            && let Some(id) = self.exact.get(fnv1a_64(candidate.as_bytes()))
+        {
+            return Some(id);
+        }
+        let stem = strip_known_ext(candidate.trim_end_matches('/'));
+        let exts: &[&str] = match lang {
+            Lang::Tsx => &[
+                ".tsx",
+                ".ts",
+                ".mts",
+                ".cts",
+                "/index.tsx",
+                "/index.ts",
+                "/index.mts",
+                ".jsx",
+                ".js",
+                ".mjs",
+                ".cjs",
+                "/index.js",
+                ".d.ts",
+            ],
+            Lang::TypeScript => &[
+                ".ts",
+                ".mts",
+                ".cts",
+                ".tsx",
+                "/index.ts",
+                "/index.mts",
+                "/index.tsx",
+                ".js",
+                ".mjs",
+                ".cjs",
+                ".jsx",
+                "/index.js",
+                ".d.ts",
+                ".d.mts",
+                ".d.cts",
+            ],
+            Lang::Solidity => &[".sol"],
+            _ => &[
+                ".js",
+                ".jsx",
+                ".mjs",
+                ".cjs",
+                "/index.js",
+                "/index.mjs",
+                ".ts",
+                ".mts",
+                ".cts",
+                ".tsx",
+                "/index.ts",
+            ],
+        };
+        let stem_raw = fnv1a_64_step(FNV1A_64_INIT, stem.as_bytes());
+        for ext in exts {
+            let h = if stem.is_empty() {
+                fnv1a_64(ext.strip_prefix('/').unwrap_or(ext).as_bytes())
+            } else {
+                fnv1a_64_finish(fnv1a_64_step(stem_raw, ext.as_bytes()))
+            };
+            if let Some(id) = self.exact.get(h) {
+                return Some(id);
+            }
+        }
+        if !stem.is_empty() { self.stem_or_index.get(fnv1a_64_finish(stem_raw)) } else { None }
     }
 
     fn resolve_rust(

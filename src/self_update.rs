@@ -791,7 +791,7 @@ fn perform_update(check_only: bool, force: bool, json: bool) -> Result<String, S
         if fs::symlink_metadata(&shim_path).is_ok_and(|m| m.is_file())
             && crate::wrapper::file_contains_self_marker(&shim_path)
         {
-            replace_binary(&installed_zmap, &dir, &shim_name, cfg!(windows))?;
+            replace_binary(&installed_zmap, &dir, &shim_name, true)?;
             updated_bins.push(shim_name);
         }
     }

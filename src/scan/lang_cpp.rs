@@ -1,7 +1,10 @@
 //! Structural declaration, preprocessor, class/namespace, and shadowed-scope call extractor for C and C++.
 
 use crate::{
-    model::{ExtractedImport, RefKind, SYM_FLAG_EXPORTED, Span32, SymKind, truncate_utf8_bytes},
+    model::{
+        ExtractedImport, ExtractedSym, RefKind, SYM_FLAG_EXPORTED, Span32, SymKind,
+        truncate_utf8_bytes,
+    },
     scan::{
         PendingMeta,
         lang_brace::{
@@ -101,8 +104,22 @@ pub(in crate::scan) fn extract_c_cpp(ctx: &mut ExtractCtx<'_>) {
                     continue;
                 }
 
-                if s == b"namespace" && i + 1 < n && toks[i + 1].kind == TKind::Ident {
-                    let mut p = i + 1;
+                let ns_kw = if s == b"inline"
+                    && i + 2 < n
+                    && toks[i + 1].kind == TKind::Ident
+                    && toks[i + 1].slice(ctx.src) == b"namespace"
+                {
+                    Some(i + 1)
+                } else if s == b"namespace" {
+                    Some(i)
+                } else {
+                    None
+                };
+                if let Some(nki) = ns_kw
+                    && nki + 1 < n
+                    && toks[nki + 1].kind == TKind::Ident
+                {
+                    let mut p = nki + 1;
                     let mut ns_name = toks[p].slice(ctx.src);
                     while p + 2 < n
                         && toks[p + 1].kind == TKind::Colon2
@@ -142,25 +159,171 @@ pub(in crate::scan) fn extract_c_cpp(ctx: &mut ExtractCtx<'_>) {
                     }
                 }
 
+                if s == b"concept"
+                    && i + 2 < n
+                    && toks[i + 1].kind == TKind::Ident
+                    && toks[i + 2].kind == TKind::Eq
+                {
+                    let cname = toks[i + 1].slice(ctx.src);
+                    let semi = skip_to_semi(ctx.lex, i + 3, n);
+                    let end_ln = if semi < n { ctx.line(toks[semi].off) } else { decl_line };
+                    ctx.emit_sym(
+                        cname,
+                        cur_scope,
+                        t.off,
+                        toks[i + 1].off + toks[i + 1].len as u32,
+                        meta.doc,
+                        Span32::default(),
+                        SymKind::Interface,
+                        SYM_FLAG_EXPORTED,
+                        attr_line,
+                        decl_line,
+                        end_ln,
+                        false,
+                    );
+                    meta.clear();
+                    i = (semi + 1).min(n);
+                    continue;
+                }
+
                 if s == b"typedef" {
                     let semi = skip_to_semi(ctx.lex, i + 1, n);
-                    if semi > i + 1 && toks[semi - 1].kind == TKind::Ident {
-                        let tname = toks[semi - 1].slice(ctx.src);
-                        let end_ln = if semi < n { ctx.line(toks[semi].off) } else { decl_line };
-                        ctx.emit_sym(
-                            tname,
-                            cur_scope,
-                            t.off,
-                            toks[semi - 1].off + toks[semi - 1].len as u32,
-                            meta.doc,
-                            Span32::default(),
-                            SymKind::TypeAlias,
-                            SYM_FLAG_EXPORTED,
-                            attr_line,
-                            decl_line,
-                            end_ln,
-                            false,
-                        );
+                    let end_ln = if semi < n { ctx.line(toks[semi].off) } else { decl_line };
+                    let mut handled_td = false;
+                    // 1. `typedef struct|union|enum [Tag] { ... } Alias;`
+                    if i + 2 < semi
+                        && toks[i + 1].kind == TKind::Ident
+                        && matches!(toks[i + 1].slice(ctx.src), b"struct" | b"union" | b"enum")
+                        && let Some(lb) = (i + 2..semi).find(|&k| toks[k].kind == TKind::LBrace)
+                        && let Some(cb) = ctx.lex.close_of(lb)
+                        && cb < semi
+                    {
+                        let kw_td = toks[i + 1].slice(ctx.src);
+                        let td_kind =
+                            if kw_td == b"enum" { SymKind::Enum } else { SymKind::Struct };
+                        let tag_opt = (lb == i + 3 && toks[i + 2].kind == TKind::Ident)
+                            .then(|| toks[i + 2].slice(ctx.src));
+                        let alias_tok = (cb + 1..semi).find(|&k| toks[k].kind == TKind::Ident);
+                        if let Some(ai) = alias_tok {
+                            let aname = toks[ai].slice(ctx.src);
+                            let mut sig_b = Vec::with_capacity(32 + aname.len());
+                            sig_b.extend_from_slice(b"typedef ");
+                            sig_b.extend_from_slice(kw_td);
+                            if let Some(tg) = tag_opt {
+                                sig_b.push(b' ');
+                                sig_b.extend_from_slice(tg);
+                            }
+                            sig_b.extend_from_slice(b" { ... } ");
+                            sig_b.extend_from_slice(aname);
+                            let name_sp = ctx.out.push_bytes(aname);
+                            let sig_sp = ctx.out.push_bytes(&sig_b);
+                            let doc_sp = if meta.doc.len > 0 {
+                                let d_end = (meta.doc.off as usize + meta.doc.len as usize)
+                                    .min(ctx.src.len());
+                                ctx.out.push_bytes(truncate_utf8_bytes(
+                                    &ctx.src[meta.doc.off as usize..d_end],
+                                    160,
+                                ))
+                            } else {
+                                Span32::default()
+                            };
+                            ctx.out.syms.push(ExtractedSym {
+                                name: name_sp,
+                                scope: cur_scope,
+                                sig: sig_sp,
+                                doc: doc_sp,
+                                route: Span32::default(),
+                                kind: td_kind,
+                                flags: SYM_FLAG_EXPORTED,
+                                attr_start_line: attr_line.min(decl_line),
+                                decl_line,
+                                end_line: end_ln.max(decl_line),
+                            });
+                            if let Some(tg) = tag_opt
+                                && tg != aname
+                            {
+                                ctx.emit_sym(
+                                    tg,
+                                    cur_scope,
+                                    toks[i + 1].off,
+                                    toks[i + 2].off + toks[i + 2].len as u32,
+                                    Span32::default(),
+                                    Span32::default(),
+                                    td_kind,
+                                    SYM_FLAG_EXPORTED,
+                                    attr_line,
+                                    decl_line,
+                                    end_ln,
+                                    false,
+                                );
+                            }
+                            handled_td = true;
+                        }
+                    }
+                    // 2. Function pointer `typedef Ret (*FnPtr)(Args);`
+                    if !handled_td {
+                        for k in i + 1..semi {
+                            if toks[k].kind == TKind::LParen
+                                && let Some(cp) = ctx.lex.close_of(k)
+                                && cp + 1 < semi
+                                && toks[cp + 1].kind == TKind::LParen
+                                && let Some(star_p) =
+                                    (k + 1..cp).find(|&x| toks[x].kind == TKind::Star)
+                                && let Some(id_p) =
+                                    (star_p + 1..cp).rfind(|&x| toks[x].kind == TKind::Ident)
+                            {
+                                let fn_ptr_name = toks[id_p].slice(ctx.src);
+                                ctx.emit_sym(
+                                    fn_ptr_name,
+                                    cur_scope,
+                                    t.off,
+                                    toks[semi - 1].off + toks[semi - 1].len as u32,
+                                    meta.doc,
+                                    Span32::default(),
+                                    SymKind::TypeAlias,
+                                    SYM_FLAG_EXPORTED,
+                                    attr_line,
+                                    decl_line,
+                                    end_ln,
+                                    false,
+                                );
+                                handled_td = true;
+                                break;
+                            }
+                        }
+                    }
+                    // 3. Standard & array typedefs: `typedef Old New;` / `typedef T Arr[N][M];`
+                    if !handled_td && semi > i + 1 {
+                        let mut np = semi - 1;
+                        while np > i + 1 && toks[np].kind == TKind::RBrack {
+                            if let Some(ob) =
+                                (i + 1..np).rfind(|&x| ctx.lex.close_of(x) == Some(np))
+                            {
+                                if ob == 0 {
+                                    break;
+                                }
+                                np = ob - 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if np > i + 1 && toks[np].kind == TKind::Ident {
+                            let tname = toks[np].slice(ctx.src);
+                            ctx.emit_sym(
+                                tname,
+                                cur_scope,
+                                t.off,
+                                toks[semi - 1].off + toks[semi - 1].len as u32,
+                                meta.doc,
+                                Span32::default(),
+                                SymKind::TypeAlias,
+                                SYM_FLAG_EXPORTED,
+                                attr_line,
+                                decl_line,
+                                end_ln,
+                                false,
+                            );
+                        }
                     }
                     meta.clear();
                     i = (semi + 1).min(n);
@@ -514,14 +677,24 @@ pub(in crate::scan) fn extract_c_cpp(ctx: &mut ExtractCtx<'_>) {
                             }
                             if after < n && toks[after].kind == TKind::Colon {
                                 let il_lim = (after + 256).min(n);
-                                while after < il_lim
-                                    && !matches!(toks[after].kind, TKind::LBrace | TKind::Semi)
-                                {
+                                while after < il_lim && toks[after].kind != TKind::Semi {
                                     if toks[after].kind == TKind::LParen
                                         && let Some(icp) = ctx.lex.close_of(after)
                                     {
                                         after = icp + 1;
                                         continue;
+                                    }
+                                    if toks[after].kind == TKind::LBrace {
+                                        if let Some(icb) = ctx.lex.close_of(after)
+                                            && matches!(
+                                                toks.get(icb + 1).map(|t| t.kind),
+                                                Some(TKind::Comma | TKind::LBrace)
+                                            )
+                                        {
+                                            after = icb + 1;
+                                            continue;
+                                        }
+                                        break;
                                     }
                                     after += 1;
                                 }
