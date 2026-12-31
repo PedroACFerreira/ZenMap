@@ -11,7 +11,7 @@ use crate::{
 
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(in crate::scan) enum TKind {
+pub(crate) enum TKind {
     Ident = 1,
     LBrace = 2,
     RBrace = 3,
@@ -40,9 +40,9 @@ pub(in crate::scan) enum TKind {
     Other = 26,
 }
 
-pub(in crate::scan) const TOK_FLAG_FAT_ARROW: u8 = 1 << 0; // `=>` vs `->`
+pub(crate) const TOK_FLAG_FAT_ARROW: u8 = 1 << 0; // `=>` vs `->`
 pub(in crate::scan) const TOK_FLAG_EXPR_END: u8 = 1 << 2; // Numeric/postfix expr end (prevents `1/a` mislexing as JS regex)
-pub(in crate::scan) const TOK_FLAG_RAW_IDENT: u8 = 1 << 3; // Rust `r#ident` raw identifier
+pub(crate) const TOK_FLAG_RAW_IDENT: u8 = 1 << 3; // Rust `r#ident` raw identifier
 const TOK_FLAG_CTRL_PAREN: u8 = 1 << 4; // JS/TS `( ... )` header of `if`/`while`/`for`/`with`/`catch`
 
 #[derive(Clone, Copy, Debug)]
@@ -53,7 +53,7 @@ struct PpFrame {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(in crate::scan) struct Tok {
+pub(crate) struct Tok {
     pub off: u32,
     pub len: u16,
     pub kind: TKind,
@@ -68,7 +68,7 @@ impl Tok {
     }
 }
 
-pub(in crate::scan) struct LexScratch {
+pub(crate) struct LexScratch {
     pub toks: Vec<Tok>,
     pair: Vec<u32>,
     /// Full `(start, end)` byte spans for SQL `DollarBody` tokens.
@@ -744,7 +744,7 @@ fn skip_c_if0_dead_branch(src: &[u8], mut i: usize, tier: SimdTier) -> (usize, b
     (len, true)
 }
 
-pub(in crate::scan) fn tokenize(src: &[u8], lang: Lang, tier: SimdTier, out: &mut LexScratch) {
+pub(crate) fn tokenize(src: &[u8], lang: Lang, tier: SimdTier, out: &mut LexScratch) {
     out.toks.clear();
     out.pair.clear();
     out.dollar_spans.clear();

@@ -4,6 +4,12 @@ All notable changes to `ZenMap` (`zmap`) are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.14] - 2026-12-31
+
+### Changed
+
+- **Eliminated `refs-bare` misses on struct/class fields, module variables, value-passed callbacks, test-only symbols, and `,`/`|` multi-symbol alternations (`+94` live queries across 4 hourly ticks):** Added a zero-hot-path-cost, SIMD-pre-filtered, language-tokenized reference fallback (`src/query/refs_fallback.rs`) that resolves unindexed struct/class/interface fields, enum variants, top-level module dicts/variables, and functions/callbacks passed without `()` while skipping 100% of comment and string-literal noise; brought `DiskRef` lookup to full parity with `def` (all canonical `defs` names, `_`/casing normalization, and multi-word token-subsequence matching); added a clear 1-line diagnostic when `--no-tests` filters out a test-only symbol; and expanded `,` and `|` multi-symbol alternations across `def`, `refs`, and `slice`.
+
 ## [0.1.13] - 2026-12-31
 
 ### Changed

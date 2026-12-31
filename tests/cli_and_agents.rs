@@ -1404,12 +1404,12 @@ fn v0110_warm_flag_and_slice_in_file_fallbacks() {
     .unwrap();
     fs::write(
         repo.join("src/_scientific.py"),
-        "class KgWriterAgent:\n    pass\n\ndef _eval_scientific_claim(claim: str) -> bool:\n    return len(claim) > 0\n",
+        "class KgWriterAgent:\n    pass\n\ndef _eval_scientific_claim(claim: str) -> bool:\n    return len(claim) > 0\n\nSTAGE_HANDLERS = {\"eval\": _eval_scientific_claim}\n\ndef test_only_helper() -> int:\n    return 42\n",
     )
     .unwrap();
     fs::write(
         repo.join("src/ledger.rs"),
-        "pub enum MissShape {\n    MissingFile,\n    MissingSymInFile,\n}\n\npub struct StatsRow {\n    pub miss_slice_sym: u64,\n    pub warm_hits: u64,\n}\n\npub fn reset_row() -> StatsRow {\n    StatsRow { miss_slice_sym: 0, warm_hits: 0 }\n}\n",
+        "// miss_slice_sym comment noise must never appear in refs\npub enum MissShape {\n    MissingFile,\n    MissingSymInFile,\n}\n\npub struct StatsRow {\n    pub miss_slice_sym: u64,\n    pub warm_hits: u64,\n}\n\npub fn reset_row() -> StatsRow {\n    let _lit = \"miss_slice_sym\";\n    StatsRow { miss_slice_sym: 0, warm_hits: 0 }\n}\n",
     )
     .unwrap();
 
@@ -1545,6 +1545,72 @@ fn v0110_warm_flag_and_slice_in_file_fallbacks() {
         assert!(String::from_utf8_lossy(&out.stdout).contains(expected));
     }
 
+    // 2d. `refs` resolves bare & qualified struct fields (`miss_slice_sym`, `StatsRow::warm_hits`),
+    //     module-level dicts (`phase_prompts`), functions passed by value (`_eval_scientific_claim`),
+    //     normalized `_`/camelCase callers (`buildPrompt`), and `,`/`|` multi-symbol alternations —
+    //     without matching comment/string noise (`:1` or `:13`) and with `0` `miss_refs`!
+    for (args, expected, forbidden) in [
+        (
+            &["refs", "miss_slice_sym"][..],
+            &["StatsRow.pub miss_slice_sym: u64", "in reset_row"][..],
+            &["src/ledger.rs:1\t", "src/ledger.rs:13\t"][..],
+        ),
+        (&["refs", "StatsRow::warm_hits"][..], &["in reset_row"][..], &[][..]),
+        (
+            &["refs", "phase_prompts"][..],
+            &["[var]\tphase_prompts = {", "in _build_prompt"][..],
+            &[][..],
+        ),
+        (
+            &["refs", "_eval_scientific_claim", "--callers"][..],
+            &["src/_scientific.py:7\tin STAGE_HANDLERS"][..],
+            &[][..],
+        ),
+        (&["refs", "buildPrompt", "--callers"][..], &["in run_stage"][..], &[][..]),
+        (
+            &["refs", "miss_slice_sym|warm_hits"][..],
+            &["=== miss_slice_sym ===", "=== warm_hits ==="][..],
+            &[][..],
+        ),
+        (
+            &["def", "StatsRow|reset_row"][..],
+            &["pub struct StatsRow", "pub fn reset_row"][..],
+            &[][..],
+        ),
+    ] {
+        let out = Command::new(zmap_bin())
+            .env("ZMAP_CACHE_DIR", &cache)
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "args {args:?} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let txt = String::from_utf8_lossy(&out.stdout);
+        for exp in expected {
+            assert!(txt.contains(exp), "args {args:?} missing {exp:?}, got:\n{txt}");
+        }
+        for bad in forbidden {
+            assert!(!txt.contains(bad), "args {args:?} leaked noise {bad:?}, got:\n{txt}");
+        }
+    }
+    let test_only_refs = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .current_dir(&repo)
+        .args(["refs", "test_only_helper", "--no-tests"])
+        .output()
+        .unwrap();
+    assert_eq!(test_only_refs.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&test_only_refs.stdout).contains("test-only symbol defined at"),
+        "expected test-only diagnostic, got: {}",
+        String::from_utf8_lossy(&test_only_refs.stdout)
+    );
+
     // 3. Genuinely nonexistent symbol in an indexed file MUST still exit 1, print available symbols, and record `miss_slice_sym`
     let miss = Command::new(zmap_bin())
         .env("ZMAP_CACHE_DIR", &cache)
@@ -1561,5 +1627,6 @@ fn v0110_warm_flag_and_slice_in_file_fallbacks() {
 
     let st = fs::read_to_string(cache.join("stats.json")).unwrap();
     assert!(st.contains("\"cli_errors\":0"), "expected 0 cli_errors, got: {st}");
+    assert!(st.contains("\"miss_refs\":0,"), "expected 0 miss_refs, got: {st}");
     assert!(st.contains("\"miss_slice_sym\":1"), "expected exactly 1 miss_slice_sym, got: {st}");
 }

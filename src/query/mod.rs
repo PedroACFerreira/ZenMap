@@ -1,6 +1,7 @@
 //! Execution engine for the 5 native `zmap` subcommands:
 //! `outline`, `def`, `refs`, `impact`, and `slice` (token-miserly text + `--json`).
 
+mod refs_fallback;
 pub mod slice_impact;
 
 use std::{collections::HashSet, fmt::Write as _, path::Path};
@@ -2073,6 +2074,31 @@ pub(crate) fn run_refs_with_site_filter_budget_ext(
     token_budget: Option<usize>,
     tty: bool,
 ) -> Result<(String, bool, bool), IndexCorruptError> {
+    run_refs_with_site_filter_budget_ws(
+        None,
+        idx,
+        opts,
+        site_filter,
+        lang_mask,
+        ignore_case,
+        limit,
+        token_budget,
+        tty,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_refs_with_site_filter_budget_ws(
+    ws: Option<&WorkspaceInfo>,
+    idx: &MappedIndex,
+    opts: &RefsOpts,
+    site_filter: Option<&str>,
+    lang_mask: u64,
+    ignore_case: bool,
+    limit: Option<usize>,
+    token_budget: Option<usize>,
+    tty: bool,
+) -> Result<(String, bool, bool), IndexCorruptError> {
     let (path_opt, qual_opt, base_name) = parse_qualified_or_path_query(&opts.symbol);
     let mut defs = find_ranked_defs_ext(idx, &opts.symbol, ignore_case)?;
     if lang_mask != u64::MAX {
@@ -2107,23 +2133,69 @@ pub(crate) fn run_refs_with_site_filter_budget_ext(
     if path_exists_when_empty {
         if !ignore_case {
             idx.lookup_refs_by_name(base_name, &mut ref_ids)?;
-            // If exact ref lookup found 0 hits, check if case-insensitive `defs` resolved a
-            // canonical symbol name (e.g. `zmap refs mappedindex` -> `MappedIndex`).
-            if ref_ids.is_empty()
-                && let Some(d0) = defs.first()
-            {
-                let canon = strip_raw_ident(idx.str_span(d0.sym.name)?);
-                if canon != base_name {
-                    idx.lookup_refs_by_name(canon, &mut ref_ids)?;
+            // If exact ref lookup found 0 hits, check all distinct canonical symbol names
+            // resolved in `defs` (e.g. `zmap refs mappedindex` -> `MappedIndex`, `_eval_claim`).
+            if ref_ids.is_empty() {
+                let mut seen_canon: Vec<&str> = Vec::new();
+                for d in &defs {
+                    let canon = strip_raw_ident(idx.str_span(d.sym.name)?);
+                    if canon != base_name && !seen_canon.contains(&canon) {
+                        seen_canon.push(canon);
+                        idx.lookup_refs_by_name(canon, &mut ref_ids)?;
+                        if seen_canon.len() >= 8 {
+                            break;
+                        }
+                    }
                 }
             }
         }
-        if (ignore_case || (ref_ids.is_empty() && qual_opt.is_none())) && !base_name.is_empty() {
+        if (ignore_case || ref_ids.is_empty()) && !base_name.is_empty() {
             let total_refs = idx.ref_count();
             for rid in 0..total_refs {
                 let r = idx.rref(rid)?;
                 if strip_raw_ident(idx.str_span(r.name())?).eq_ignore_ascii_case(base_name) {
                     ref_ids.push(rid);
+                }
+            }
+            if ref_ids.is_empty() {
+                let norm_q = norm_ident_alnum_lower(base_name);
+                if norm_q.len() >= 3 {
+                    for rid in 0..total_refs {
+                        let r = idx.rref(rid)?;
+                        let r_name = strip_raw_ident(idx.str_span(r.name())?);
+                        if norm_ident_alnum_lower(r_name) == norm_q {
+                            ref_ids.push(rid);
+                        }
+                    }
+                }
+                if ref_ids.is_empty() && defs.is_empty() && qual_opt.is_none() && norm_q.len() >= 6
+                {
+                    let q_words = split_ident_words(base_name);
+                    if q_words.len() >= 2 {
+                        for rid in 0..total_refs {
+                            let r = idx.rref(rid)?;
+                            let r_name = strip_raw_ident(idx.str_span(r.name())?);
+                            let r_words = split_ident_words(r_name);
+                            if r_words.len() < q_words.len() {
+                                continue;
+                            }
+                            let mut ri = 0usize;
+                            let mut all_ok = true;
+                            for qw in &q_words {
+                                while ri < r_words.len() && r_words[ri] != *qw {
+                                    ri += 1;
+                                }
+                                if ri == r_words.len() {
+                                    all_ok = false;
+                                    break;
+                                }
+                                ri += 1;
+                            }
+                            if all_ok {
+                                ref_ids.push(rid);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2239,9 +2311,57 @@ pub(crate) fn run_refs_with_site_filter_budget_ext(
     let show_impls = !any_filter || opts.impls_only;
     let show_callers = !any_filter || opts.callers_only;
 
-    let mut visible_defs: Vec<&DefMatch> =
-        defs.iter().filter(|d| !opts.no_tests || (d.sym.flags & SYM_FLAG_TEST) == 0).collect();
-    let primary_def = visible_defs.first().copied();
+    // Zero-cost-on-hit SIMD-lexer fallback when `DiskSym` + `DiskRef` have 0 matching refs
+    // (fields, enum variants, module dicts/vars, or functions/callbacks passed without `()`).
+    if let Some(ws_info) = ws
+        && path_exists_when_empty
+        && (!opts.impls_only || opts.callers_only)
+        && token_budget != Some(0)
+        && limit != Some(0)
+        && impls.is_empty()
+        && reexports.is_empty()
+        && callers_prod.is_empty()
+        && (opts.no_tests || callers_test.is_empty())
+        && (defs.is_empty()
+            || defs.iter().all(|d| {
+                matches!(
+                    d.sym.sym_kind(),
+                    SymKind::Function
+                        | SymKind::Method
+                        | SymKind::Constructor
+                        | SymKind::Macro
+                        | SymKind::Constant
+                        | SymKind::Field
+                        | SymKind::Event
+                        | SymKind::ErrorDef
+                        | SymKind::Modifier
+                        | SymKind::Endpoint
+                )
+            }))
+        && let Some(fb) = refs_fallback::try_find_unindexed_code_refs(
+            ws_info,
+            idx,
+            opts,
+            site_filter,
+            lang_mask,
+            ignore_case,
+            limit,
+            token_budget,
+            &defs,
+            tty,
+        )?
+    {
+        return Ok(fb);
+    }
+
+    let mut visible_defs: Vec<&DefMatch> = defs
+        .iter()
+        .filter(|d| {
+            !opts.no_tests
+                || ((d.sym.flags & SYM_FLAG_TEST) == 0 && (d.file.flags & FILE_FLAG_TEST) == 0)
+        })
+        .collect();
+    let primary_def = visible_defs.first().copied().or_else(|| defs.first());
 
     let budget_item_cap = token_budget.map(|b| if b == 0 { 0 } else { (b / 12).max(1) });
     let eff_limit = match (limit, budget_item_cap) {
@@ -2301,10 +2421,12 @@ pub(crate) fn run_refs_with_site_filter_budget_ext(
     // When `--callers` or `--impls` is requested on a symbol that provably EXISTS in `visible_defs`
     // and has 0 matching callers/impls, keep standard Unix exit code `1` (`found_any = false`) while
     // emitting an authoritative 1-line leaf message and marking `sym_known = true` for telemetry!
-    let proven_leaf_def =
-        (!matched_rows && any_filter && token_budget != Some(0) && limit != Some(0))
-            .then_some(primary_def)
-            .flatten();
+    let proven_leaf_def = (!matched_rows
+        && (any_filter || opts.no_tests)
+        && token_budget != Some(0)
+        && limit != Some(0))
+    .then_some(primary_def)
+    .flatten();
     let found_any = matched_rows;
     let sym_known = matched_rows || proven_leaf_def.is_some();
 
@@ -2462,7 +2584,14 @@ pub(crate) fn run_refs_with_site_filter_budget_ext(
         let d0_path = idx.str_span(d0.file.path)?;
         let d0_name = idx.str_span(d0.sym.name)?;
         let d0_ln = d0.sym.decl_line;
-        if show_callers && !show_impls {
+        if !any_filter && opts.no_tests {
+            let _ = writeln!(
+                out,
+                "No non-test definitions or callers found for {} (test-only symbol defined at {}:{d0_ln}).",
+                disp(d0_name, tty),
+                disp(d0_path, tty),
+            );
+        } else if show_callers && !show_impls {
             if opts.no_tests && hidden_test_caller_cnt > 0 {
                 let _ = writeln!(
                     out,

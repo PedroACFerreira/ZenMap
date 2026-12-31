@@ -10,7 +10,7 @@ use crate::{
     model::{Lang, ParsedUnit, Span32, is_test_path, truncate_utf8_bytes},
     simd::{SimdTier, active_tier, build_line_offsets, is_likely_binary},
 };
-use lex::{LexScratch, TKind, Tok};
+pub(crate) use lex::{LexScratch, TKind, TOK_FLAG_FAT_ARROW, Tok, tokenize};
 
 pub struct ScannerScratch {
     pub(crate) tier: SimdTier,

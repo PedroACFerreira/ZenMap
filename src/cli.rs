@@ -15,7 +15,7 @@ use crate::{
         ImpactOpts, OutlineExtra, OutlineOpts, OutlinePlan, RefsOpts, has_glob_meta,
         looks_like_file_path, parse_kind_mask, parse_lang_mask, parse_slice_spec,
         resolve_outline_plan, run_def_filtered_budget, run_files, run_impact_in_dir_budget,
-        run_outline_with_plan, run_refs_with_site_filter_budget_ext,
+        run_outline_with_plan, run_refs_with_site_filter_budget_ws,
         run_slice_in_dir_budget_with_miss, try_find_enclosing_field_def,
     },
     self_update::{maybe_spawn_background_autoupdate, run_autoupdate_cli, run_update_cli},
@@ -368,6 +368,41 @@ fn try_parse_str_flag(
         return Some(Ok(()));
     }
     None
+}
+
+fn expand_multi_sym_arg(raw: &str, out: &mut Vec<String>) {
+    if !raw.contains([',', '|'])
+        || raw.contains(['(', ')', '<', '>', '[', ']', '{', '}'])
+        || raw.contains("operator")
+    {
+        out.push(raw.to_string());
+        return;
+    }
+    if let Some((fpart, sympart)) = crate::query::parse_slice_spec(raw)
+        && crate::query::looks_like_file_path(fpart)
+        && !fpart.contains([',', '|'])
+        && sympart.contains([',', '|'])
+    {
+        let parts: Vec<&str> =
+            sympart.split([',', '|']).map(str::trim).filter(|s| !s.is_empty()).collect();
+        if parts.len() >= 2 {
+            for p in parts {
+                out.push(format!("{fpart}:{p}"));
+            }
+            return;
+        }
+    }
+    if !raw.contains(['/', '\\']) {
+        let parts: Vec<&str> =
+            raw.split([',', '|']).map(str::trim).filter(|s| !s.is_empty()).collect();
+        if parts.len() >= 2 {
+            for p in parts {
+                out.push(p.to_string());
+            }
+            return;
+        }
+    }
+    out.push(raw.to_string());
 }
 
 fn qualify_with_scope_and_file(raw_sym: &str, scope: Option<&str>, file: Option<&str>) -> String {
@@ -1606,9 +1641,13 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                 target_dir = td;
                 sub_file_filter = sf;
             }
-            let owned_syms: Vec<String> = raw_syms
+            let mut expanded_def_syms = Vec::with_capacity(raw_syms.len());
+            for &s in raw_syms {
+                expand_multi_sym_arg(s, &mut expanded_def_syms);
+            }
+            let owned_syms: Vec<String> = expanded_def_syms
                 .iter()
-                .map(|&s| {
+                .map(|s| {
                     qualify_with_scope_and_file(s, scope_opt.as_deref(), sub_file_filter.as_deref())
                 })
                 .collect();
@@ -1833,9 +1872,13 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                 target_dir = td;
                 site_filter = sf;
             }
-            let owned_syms: Vec<String> = raw_syms
+            let mut expanded_ref_syms = Vec::with_capacity(raw_syms.len());
+            for &s in raw_syms {
+                expand_multi_sym_arg(s, &mut expanded_ref_syms);
+            }
+            let owned_syms: Vec<String> = expanded_ref_syms
                 .iter()
-                .map(|&s| qualify_with_scope_and_file(s, scope_opt.as_deref(), None))
+                .map(|s| qualify_with_scope_and_file(s, scope_opt.as_deref(), None))
                 .collect();
             if file_opt.is_none()
                 && trailing_path.is_none()
@@ -1870,7 +1913,8 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                         no_tests,
                         json,
                     };
-                    let (s, ok, kn) = run_refs_with_site_filter_budget_ext(
+                    let (s, ok, kn) = run_refs_with_site_filter_budget_ws(
+                        Some(ws),
                         idx,
                         &opts,
                         site_filter.as_deref(),
@@ -1902,7 +1946,8 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                             no_tests,
                             json: true,
                         };
-                        let (s, ok, kn) = run_refs_with_site_filter_budget_ext(
+                        let (s, ok, kn) = run_refs_with_site_filter_budget_ws(
+                            Some(ws),
                             idx,
                             &opts,
                             site_filter.as_deref(),
@@ -1933,7 +1978,8 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                             no_tests,
                             json: false,
                         };
-                        let (s, ok, kn) = run_refs_with_site_filter_budget_ext(
+                        let (s, ok, kn) = run_refs_with_site_filter_budget_ws(
+                            Some(ws),
                             idx,
                             &opts,
                             site_filter.as_deref(),
@@ -2308,10 +2354,12 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                     };
                     if !qualified.ends_with(')')
                         && let Some((fpart, sympart)) = crate::query::parse_slice_spec(&qualified)
-                        && sympart.contains(',')
+                        && sympart.contains([',', '|'])
                         && !sympart.contains(['(', ')', '<', '>'])
                     {
-                        for part in sympart.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        for part in
+                            sympart.split([',', '|']).map(str::trim).filter(|s| !s.is_empty())
+                        {
                             out_specs.push(format!("{fpart}:{part}"));
                         }
                     } else {
