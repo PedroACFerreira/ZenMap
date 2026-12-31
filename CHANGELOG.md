@@ -9,7 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 
 - **Complete CLI flag parity (`--scope`, `--file`, `--lines`, `-C<dir>`), absolute-path queries, and agent subcommand aliases:** Implemented `--scope <Type>` / `-s <Type>` across `def`, `refs`, `impact`, and `slice`, added `-f` / `--file` / `--path` (including `Type::method --file <path>` and cross-directory absolute `/path/to/file:symbol` resolution across `def`, `refs`, `impact`, and `slice`), `-L` / `--lines` on `slice`, glued `-C<dir>` directory switching, uniform `-l`/`-n`/`--no-tests`/`-C` handling across all five query commands, and natural subcommand aliases (`search`, `lookup`, `symbol`, `tree`, `overview`, `deps`, `blast`, `read`, `body`).
-- **Standalone zero-companion wrapper parity (`ast-grep`, `ctags`, `etags`, `readtags`):** Added in-process index-backed file narrowing and zero-match JSON/stream fast exits when neither `zrg` nor `rg` is installed on the host, plus clean standalone `--version` / `--help` responses across all four shims when upstream companion binaries are absent.
+- **Standalone zero-companion wrapper parity (`ast-grep`, `ctags`, `etags`, `readtags`) and macOS/BSD legacy `ctags` guard:** Added in-process index-backed file narrowing and zero-match JSON/stream fast exits when neither `zrg` nor `rg` is installed on the host, clean standalone `--version` / `--help` responses across all four shims when upstream companion binaries are absent, and automatic skipping of legacy 4.4BSD `/usr/bin/ctags` on macOS and `*BSD` unless `ZMAP_BYPASS=1`.
 
 ## [0.1.2] - 2026-12-31
 

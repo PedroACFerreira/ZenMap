@@ -600,16 +600,29 @@ fn round_two_telemetry_security_scanner_and_slice_regressions() {
         assert!(abs_flag_def.status.success());
         assert!(String::from_utf8_lossy(&abs_flag_def.stdout).contains("onSave"));
 
-        // Standalone `--version` & `--help` on shims when NO upstream binary exists in PATH!
+        // Standalone `--version` & `--help` on shims when NO upstream binary exists (including
+        // macOS/BSD where `/usr/bin/ctags` is legacy 4.4BSD ctags without `--version`)!
         let iso_bin = scratch.path().join("iso-shims");
         fs::create_dir_all(&iso_bin).unwrap();
-        for name in ["ctags", "ast-grep"] {
+        for name in ["ctags", "etags", "readtags", "ast-grep"] {
             let dst = iso_bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
             fs::copy(zmap_bin(), &dst).unwrap();
             let ver = Command::new(&dst).env("PATH", &iso_bin).arg("--version").output().unwrap();
-            assert!(ver.status.success(), "{name} --version failed without upstream binary");
-            let hlp = Command::new(&dst).env("PATH", &iso_bin).arg("--help").output().unwrap();
-            assert!(hlp.status.success(), "{name} --help failed without upstream binary");
+            assert!(ver.status.success(), "{name} --version failed with minimal PATH");
+            let iso_ver = Command::new(&dst)
+                .env("PATH", &iso_bin)
+                .env("ZMAP_NO_FALLBACK_FOR_TEST", "1")
+                .arg("--version")
+                .output()
+                .unwrap();
+            assert!(iso_ver.status.success(), "{name} standalone --version failed");
+            let hlp = Command::new(&dst)
+                .env("PATH", &iso_bin)
+                .env("ZMAP_NO_FALLBACK_FOR_TEST", "1")
+                .arg("--help")
+                .output()
+                .unwrap();
+            assert!(hlp.status.success(), "{name} standalone --help failed");
         }
     }
 }

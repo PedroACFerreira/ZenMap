@@ -203,6 +203,9 @@ pub(crate) fn find_in_search_paths(
 
 /// Locates the genuine non-`zmap` system binary for `kind` on `PATH` (or via override / backup).
 pub(crate) fn find_real_tool(kind: ShimKind) -> Option<PathBuf> {
+    if env::var_os("ZMAP_NO_FALLBACK_FOR_TEST").is_some() {
+        return None;
+    }
     let self_exe = env::current_exe().ok().and_then(|p| fs::canonicalize(&p).ok().or(Some(p)));
     if let Ok(ov) = env::var(kind.override_env())
         && !ov.is_empty()
@@ -251,15 +254,33 @@ pub(crate) fn find_real_tool(kind: ShimKind) -> Option<PathBuf> {
             return Some(cargo_sg);
         }
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
     if matches!(kind, ShimKind::Ctags | ShimKind::Etags)
         && found.as_deref() == Some(Path::new("/usr/bin/ctags"))
     {
-        for brew in ["/opt/homebrew/bin/ctags", "/usr/local/bin/ctags", "/opt/local/bin/ctags"] {
-            let p = Path::new(brew);
+        for alt in [
+            "/opt/homebrew/bin/ctags",
+            "/opt/homebrew/bin/universal-ctags",
+            "/usr/local/bin/ctags",
+            "/usr/local/bin/universal-ctags",
+            "/usr/local/bin/uctags",
+            "/opt/local/bin/ctags",
+            "/usr/pkg/bin/uctags",
+        ] {
+            let p = Path::new(alt);
             if is_usable_real_candidate(p, self_exe.as_deref()) {
                 return Some(p.to_path_buf());
             }
+        }
+        if !is_bypass_enabled() {
+            // `/usr/bin/ctags` on macOS and *BSD is legacy 4.4BSD ctags (no `-R`, `--version`,
+            // `--languages=`, or `--output-format=`); handle tags natively unless `ZMAP_BYPASS=1`.
+            return None;
         }
     }
     found
