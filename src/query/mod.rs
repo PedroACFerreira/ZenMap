@@ -11,9 +11,11 @@ use crate::{
         DiskFile, DiskSym, FILE_FLAG_DIRTY, FILE_FLAG_TEST, IndexCorruptError, MappedIndex,
     },
     model::{
-        REF_FLAG_STATIC_PATH, REF_FLAG_TEST, RefKind, SYM_FLAG_ENUM_VARIANT, SYM_FLAG_EXPORTED,
-        SYM_FLAG_PROTOTYPE, SYM_FLAG_REEXPORT, SYM_FLAG_TEST, SymKind,
+        Lang, ParsedUnit, REF_FLAG_STATIC_PATH, REF_FLAG_TEST, RefKind, SYM_FLAG_ENUM_VARIANT,
+        SYM_FLAG_EXPORTED, SYM_FLAG_PROTOTYPE, SYM_FLAG_REEXPORT, SYM_FLAG_TEST, SymKind,
+        is_test_path,
     },
+    scan::{ScannerScratch, scan_source},
     simd::{active_tier, build_line_offsets},
     sys::{self, MAX_SOURCE_FILE_BYTES, json_escape_into, sanitize_tty_str},
 };
@@ -23,10 +25,13 @@ pub use slice_impact::{
 };
 #[allow(unused_imports)]
 pub(crate) use slice_impact::{
-    looks_like_file_path, normalize_query_for_ws, normalize_user_rel_path, rel_has_path_suffix,
-    resolve_query_file_ids, run_files, run_impact_in_dir_budget, run_slice_in_dir_budget,
-    run_slice_in_dir_budget_with_miss, run_slice_in_dir_padded,
+    SliceLineSel, glob_match_path, glob_static_dir_prefix, has_glob_meta, looks_like_file_path,
+    normalize_query_for_ws, normalize_user_rel_path, parse_line_selector,
+    raw_is_redundant_repo_self, rel_has_path_suffix, resolve_query_file_ids, run_files,
+    run_impact_in_dir_budget, run_slice_in_dir_budget, run_slice_in_dir_budget_with_miss,
+    run_slice_in_dir_padded,
 };
+use slice_impact::{resolve_existing_dir_rel_path, resolve_existing_rel_path};
 
 #[derive(Clone, Debug)]
 pub struct OutlineOpts {
@@ -383,17 +388,91 @@ pub(super) fn index_has_scope_prefix(
     Ok(rel == scope_norm || rel.strip_prefix(scope_norm).is_some_and(|r| r.starts_with('/')))
 }
 
-pub(crate) fn resolve_outline_scopes(
+#[derive(Clone, Debug)]
+pub(crate) enum OutlineSymFilter {
+    Lines(u32, u32),
+    Symbol { scope_opt: Option<String>, name: String, ignore_case: bool },
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct OutlinePlan {
+    pub whole_workspace: bool,
+    pub unfiltered_scopes: Vec<String>,
+    pub filtered_files: Vec<(String, OutlineSymFilter)>,
+    pub disk_files: Vec<(String, Lang)>,
+}
+
+#[inline]
+fn str_eq_opt_case(a: &str, b: &str, ignore_case: bool) -> bool {
+    if ignore_case { a.eq_ignore_ascii_case(b) } else { a == b }
+}
+
+fn outline_sym_matches_filter(
+    raw_name: &str,
+    raw_scope: &str,
+    decl_line: u32,
+    end_line: u32,
+    flt: &OutlineSymFilter,
+) -> bool {
+    match flt {
+        OutlineSymFilter::Lines(la, lb) => decl_line <= *lb && end_line >= *la,
+        OutlineSymFilter::Symbol { scope_opt, name, ignore_case } => {
+            let nm = strip_raw_ident(raw_name);
+            let sc = strip_raw_ident(raw_scope);
+            if let Some(qs) = scope_opt {
+                if !str_eq_opt_case(nm, name, *ignore_case) {
+                    return false;
+                }
+                str_eq_opt_case(sc, qs, *ignore_case)
+                    || (sc.len() > qs.len()
+                        && str_eq_opt_case(&sc[sc.len() - qs.len()..], qs, *ignore_case)
+                        && (sc[..sc.len() - qs.len()].ends_with("::")
+                            || sc[..sc.len() - qs.len()].ends_with('.')))
+            } else {
+                str_eq_opt_case(nm, name, *ignore_case)
+                    || str_eq_opt_case(sc, name, *ignore_case)
+                    || (sc.len() > name.len()
+                        && str_eq_opt_case(&sc[sc.len() - name.len()..], name, *ignore_case)
+                        && (sc[..sc.len() - name.len()].ends_with("::")
+                            || sc[..sc.len() - name.len()].ends_with('.')))
+                    || (sc.len() > name.len()
+                        && str_eq_opt_case(&sc[..name.len()], name, *ignore_case)
+                        && (sc[name.len()..].starts_with("::")
+                            || sc[name.len()..].starts_with('.')))
+            }
+        }
+    }
+}
+
+fn push_unique_str(vec: &mut Vec<String>, val: &str) {
+    if !val.is_empty() && !vec.iter().any(|x| x == val) {
+        vec.push(val.to_string());
+    }
+}
+
+fn push_unique_disk_file(vec: &mut Vec<(String, Lang)>, rel: String, lang: Lang) {
+    if !vec.iter().any(|(r, _)| r == &rel) {
+        vec.push((rel, lang));
+    }
+}
+
+pub(crate) fn resolve_outline_plan(
     ws_root: &Path,
     idx: &MappedIndex,
     work_dir: Option<&Path>,
     raw_scopes: &[String],
-) -> Result<Result<Vec<String>, String>, IndexCorruptError> {
-    let mut resolved = Vec::with_capacity(raw_scopes.len());
+) -> Result<Result<OutlinePlan, String>, IndexCorruptError> {
+    let rh = sys::RootDirHandle::open(ws_root);
+    let mut plan = OutlinePlan::default();
     for raw in raw_scopes {
         let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed == "." || trimmed == "./" {
-            return Ok(Ok(Vec::new()));
+        if trimmed.is_empty()
+            || trimmed == "."
+            || trimmed == "./"
+            || raw_is_redundant_repo_self(ws_root, trimmed)
+        {
+            plan.whole_workspace = true;
+            continue;
         }
         let (norm, wd_cand) = normalize_user_rel_path(ws_root, work_dir, trimmed);
         let canon_cand = work_dir
@@ -409,30 +488,234 @@ pub(crate) fn resolve_outline_scopes(
             let Some(cand) = cand_opt else { continue };
             let c = cand.trim_matches('/');
             if c.is_empty() && (canon_cand.is_some() || Path::new(trimmed) == ws_root) {
-                return Ok(Ok(Vec::new()));
+                plan.whole_workspace = true;
+                matched = true;
+                break;
             }
-            if !c.is_empty() && (index_has_scope_prefix(idx, c)? || ws_root.join(c).is_dir()) {
-                if !resolved.iter().any(|x| x == c) {
-                    resolved.push(c.to_string());
-                }
+            if !c.is_empty()
+                && (index_has_scope_prefix(idx, c)?
+                    || resolve_existing_dir_rel_path(ws_root, &rh, None, c).is_some()
+                    || ws_root.join(c).is_dir())
+            {
+                push_unique_str(&mut plan.unfiltered_scopes, c);
                 matched = true;
                 break;
             }
         }
-        if !matched {
-            let fids = resolve_query_file_ids(ws_root, idx, work_dir, trimmed)?;
-            if fids.is_empty() {
-                return Ok(Err(trimmed.to_string()));
+        if !matched && has_glob_meta(trimmed) {
+            let mut glob_pats: Vec<String> = Vec::with_capacity(2);
+            if let Some(ref wdc) = wd_cand {
+                let wc = wdc.trim_matches('/');
+                if !wc.is_empty() {
+                    glob_pats.push(wc.to_string());
+                }
             }
-            for fid in fids {
-                let p = idx.str_span(idx.file(fid)?.path)?;
-                if !resolved.iter().any(|x| x == p) {
-                    resolved.push(p.to_string());
+            let nc = norm.trim_matches('/');
+            if !nc.is_empty() && !glob_pats.iter().any(|x| x == nc) {
+                glob_pats.push(nc.to_string());
+            }
+            let mut any_hit = false;
+            for df in idx.all_files()? {
+                let rel = idx.str_span(df.path)?;
+                if glob_pats.iter().any(|gp| glob_match_path(gp, rel, false)) {
+                    push_unique_str(&mut plan.unfiltered_scopes, rel);
+                    any_hit = true;
+                }
+            }
+            if any_hit {
+                matched = true;
+            } else {
+                let base_valid = glob_pats.iter().any(|gp| {
+                    let pfx = glob_static_dir_prefix(gp);
+                    pfx.is_empty()
+                        || index_has_scope_prefix(idx, pfx).unwrap_or(false)
+                        || resolve_existing_dir_rel_path(ws_root, &rh, None, pfx).is_some()
+                        || ws_root.join(pfx).is_dir()
+                });
+                if base_valid {
+                    matched = true;
                 }
             }
         }
+        if !matched {
+            let fids = resolve_query_file_ids(ws_root, idx, work_dir, trimmed)?;
+            if !fids.is_empty() {
+                for fid in fids {
+                    let p = idx.str_span(idx.file(fid)?.path)?;
+                    push_unique_str(&mut plan.unfiltered_scopes, p);
+                }
+                matched = true;
+            }
+        }
+        if !matched
+            && let Some(existing_rel) = resolve_existing_rel_path(ws_root, &rh, work_dir, trimmed)
+        {
+            if idx.find_exact_file_id(&existing_rel)?.is_some() {
+                push_unique_str(&mut plan.unfiltered_scopes, &existing_rel);
+            } else if let Some(lang) = Lang::from_path_bytes(existing_rel.as_bytes()) {
+                push_unique_disk_file(&mut plan.disk_files, existing_rel, lang);
+            }
+            matched = true;
+        }
+        if !matched && let Some((raw_file, selector)) = parse_slice_spec(trimmed) {
+            let fids = resolve_query_file_ids(ws_root, idx, work_dir, raw_file)?;
+            if !fids.is_empty() {
+                match parse_line_selector(selector) {
+                    Some(SliceLineSel::ZeroInvalid) => return Ok(Err(trimmed.to_string())),
+                    Some(SliceLineSel::Single(ln)) => {
+                        for fid in fids {
+                            let p = idx.str_span(idx.file(fid)?.path)?;
+                            plan.filtered_files
+                                .push((p.to_string(), OutlineSymFilter::Lines(ln, ln)));
+                        }
+                        matched = true;
+                    }
+                    Some(SliceLineSel::Range(la, lb)) => {
+                        for fid in fids {
+                            let p = idx.str_span(idx.file(fid)?.path)?;
+                            plan.filtered_files
+                                .push((p.to_string(), OutlineSymFilter::Lines(la, lb)));
+                        }
+                        matched = true;
+                    }
+                    None => {
+                        let (q_scope, q_name) = split_qualified_query(selector);
+                        if !q_name.is_empty() {
+                            for ic in [false, true] {
+                                let flt = OutlineSymFilter::Symbol {
+                                    scope_opt: q_scope.map(str::to_string),
+                                    name: q_name.to_string(),
+                                    ignore_case: ic,
+                                };
+                                let mut hit_fids = Vec::new();
+                                for &fid in &fids {
+                                    let df = idx.file(fid)?;
+                                    let syms = idx.file_syms(&df)?;
+                                    let mut file_hit = false;
+                                    for s in syms {
+                                        let (nm, sc) =
+                                            (idx.str_span(s.name)?, idx.str_span(s.scope)?);
+                                        if outline_sym_matches_filter(
+                                            nm,
+                                            sc,
+                                            s.decl_line,
+                                            s.end_line,
+                                            &flt,
+                                        ) {
+                                            file_hit = true;
+                                            break;
+                                        }
+                                    }
+                                    if file_hit {
+                                        hit_fids.push(fid);
+                                    }
+                                }
+                                if !hit_fids.is_empty() {
+                                    for fid in hit_fids {
+                                        let p = idx.str_span(idx.file(fid)?.path)?;
+                                        plan.filtered_files.push((p.to_string(), flt.clone()));
+                                    }
+                                    matched = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if let Some(existing_rel) =
+                resolve_existing_rel_path(ws_root, &rh, work_dir, raw_file)
+            {
+                if let Some(lang) = Lang::from_path_bytes(existing_rel.as_bytes()) {
+                    match parse_line_selector(selector) {
+                        Some(SliceLineSel::ZeroInvalid) => return Ok(Err(trimmed.to_string())),
+                        Some(SliceLineSel::Single(ln)) => {
+                            push_unique_disk_file(&mut plan.disk_files, existing_rel.clone(), lang);
+                            plan.filtered_files
+                                .push((existing_rel, OutlineSymFilter::Lines(ln, ln)));
+                            matched = true;
+                        }
+                        Some(SliceLineSel::Range(la, lb)) => {
+                            push_unique_disk_file(&mut plan.disk_files, existing_rel.clone(), lang);
+                            plan.filtered_files
+                                .push((existing_rel, OutlineSymFilter::Lines(la, lb)));
+                            matched = true;
+                        }
+                        None => {
+                            let (q_scope, q_name) = split_qualified_query(selector);
+                            if !q_name.is_empty() {
+                                push_unique_disk_file(
+                                    &mut plan.disk_files,
+                                    existing_rel.clone(),
+                                    lang,
+                                );
+                                plan.filtered_files.push((
+                                    existing_rel,
+                                    OutlineSymFilter::Symbol {
+                                        scope_opt: q_scope.map(str::to_string),
+                                        name: q_name.to_string(),
+                                        ignore_case: false,
+                                    },
+                                ));
+                                matched = true;
+                            }
+                        }
+                    }
+                } else {
+                    matched = true;
+                }
+            }
+        }
+        if !matched
+            && !trimmed.ends_with('/')
+            && !trimmed.contains('\\')
+            && !looks_like_file_path(trimmed)
+        {
+            let defs = find_ranked_defs_ext(idx, trimmed, false)?;
+            if !defs.is_empty() {
+                let (q_scope, q_name) = split_qualified_query(trimmed);
+                let sym_name = if q_name.is_empty() { trimmed } else { q_name };
+                let flt = OutlineSymFilter::Symbol {
+                    scope_opt: q_scope.map(str::to_string),
+                    name: sym_name.to_string(),
+                    ignore_case: false,
+                };
+                for d in defs {
+                    let p = idx.str_span(d.file.path)?;
+                    if !plan.filtered_files.iter().any(|(fp, _)| fp == p) {
+                        plan.filtered_files.push((p.to_string(), flt.clone()));
+                    }
+                }
+                matched = true;
+            }
+        }
+        if !matched {
+            return Ok(Err(trimmed.to_string()));
+        }
     }
-    Ok(Ok(resolved))
+    Ok(Ok(plan))
+}
+
+#[allow(dead_code)]
+pub(crate) fn resolve_outline_scopes(
+    ws_root: &Path,
+    idx: &MappedIndex,
+    work_dir: Option<&Path>,
+    raw_scopes: &[String],
+) -> Result<Result<Vec<String>, String>, IndexCorruptError> {
+    match resolve_outline_plan(ws_root, idx, work_dir, raw_scopes)? {
+        Ok(plan) if plan.whole_workspace => Ok(Ok(Vec::new())),
+        Ok(plan) => {
+            let mut out = plan.unfiltered_scopes;
+            for (fp, _) in plan.filtered_files {
+                push_unique_str(&mut out, &fp);
+            }
+            for (fp, _) in plan.disk_files {
+                push_unique_str(&mut out, &fp);
+            }
+            Ok(Ok(out))
+        }
+        Err(missing) => Ok(Err(missing)),
+    }
 }
 
 // ==================== 1. OUTLINE ====================
@@ -482,6 +765,32 @@ pub(crate) fn run_outline_with_extra(
     extra: &OutlineExtra<'_>,
     tty: bool,
 ) -> Result<(String, usize), IndexCorruptError> {
+    let mut plan = OutlinePlan::default();
+    let s0 = opts.scope_rel.trim_matches('/');
+    if !s0.is_empty() {
+        plan.unfiltered_scopes.push(s0.to_string());
+    }
+    for es in extra.extra_scopes {
+        let trim_es = es.trim_matches('/');
+        if !trim_es.is_empty() {
+            push_unique_str(&mut plan.unfiltered_scopes, trim_es);
+        }
+    }
+    if plan.unfiltered_scopes.is_empty() {
+        plan.whole_workspace = true;
+    }
+    run_outline_with_plan(ws, idx, opts, extra, &plan, tty)
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn run_outline_with_plan(
+    ws: &WorkspaceInfo,
+    idx: &MappedIndex,
+    opts: &OutlineOpts,
+    extra: &OutlineExtra<'_>,
+    plan: &OutlinePlan,
+    tty: bool,
+) -> Result<(String, usize), IndexCorruptError> {
     let no_tests = extra.no_tests;
     let lang_mask = extra.lang_mask;
     let kind_mask = extra.kind_mask;
@@ -499,19 +808,21 @@ pub(crate) fn run_outline_with_extra(
         None
     };
 
-    let mut scopes_buf: Vec<&str> = Vec::with_capacity(1 + extra.extra_scopes.len());
-    let s0 = opts.scope_rel.trim_matches('/');
-    if !s0.is_empty() {
-        scopes_buf.push(s0);
+    let mut scopes_buf: Vec<&str> =
+        Vec::with_capacity(plan.unfiltered_scopes.len() + plan.filtered_files.len());
+    for us in &plan.unfiltered_scopes {
+        let t = us.trim_matches('/');
+        if !t.is_empty() && !scopes_buf.contains(&t) {
+            scopes_buf.push(t);
+        }
     }
-    for es in extra.extra_scopes {
-        let trim_es = es.trim_matches('/');
-        if !trim_es.is_empty() && !scopes_buf.contains(&trim_es) {
-            scopes_buf.push(trim_es);
+    for (fp, _) in &plan.filtered_files {
+        let t = fp.trim_matches('/');
+        if !t.is_empty() && !scopes_buf.contains(&t) {
+            scopes_buf.push(t);
         }
     }
     scopes_buf.sort_unstable();
-    let scope_norm = if scopes_buf.len() == 1 { scopes_buf[0] } else { "" };
 
     struct CandSym<'a> {
         fid: u32,
@@ -521,12 +832,16 @@ pub(crate) fn run_outline_with_extra(
         est_toks: usize,
     }
 
-    let defer_path_str = scopes_buf.is_empty() && opts.max_depth.is_none() && git_idx.is_none();
+    let defer_path_str = plan.whole_workspace
+        && plan.filtered_files.is_empty()
+        && opts.max_depth.is_none()
+        && git_idx.is_none();
     let mut scoped_bytes = 0usize;
     let mut eligible_files: Vec<(u32, DiskFile, &str, u64)> =
         Vec::with_capacity(total_files.min(4096));
-    let mut seen_fid: Option<HashSet<u32>> =
-        (scopes_buf.len() > 1).then(|| HashSet::with_capacity(64));
+    let mut seen_fid: Option<HashSet<u32>> = (scopes_buf.len() > 1
+        || plan.whole_workspace && !scopes_buf.is_empty())
+    .then(|| HashSet::with_capacity(64));
     let mut push_if_eligible = |fid: u32,
                                 df: DiskFile,
                                 cur_scope: &str|
@@ -596,12 +911,11 @@ pub(crate) fn run_outline_with_extra(
         Ok(true)
     };
 
-    if scopes_buf.is_empty() {
-        let _ = scope_norm;
+    if plan.whole_workspace {
         for (fid, &df) in idx.all_files()?.iter().enumerate() {
             let _ = push_if_eligible(fid as u32, df, "")?;
         }
-    } else {
+    } else if !scopes_buf.is_empty() {
         for sc in &scopes_buf {
             let (mut lo, mut hi) = (0usize, total_files);
             while lo < hi {
@@ -642,13 +956,34 @@ pub(crate) fn run_outline_with_extra(
 
     let mut cands: Vec<CandSym<'_>> = Vec::new();
     for &(fid, ref df, rel, file_upper) in &eligible_files {
+        let is_unfiltered = plan.whole_workspace
+            || plan.unfiltered_scopes.iter().any(|u| {
+                let ut = u.trim_matches('/');
+                rel == ut || rel.strip_prefix(ut).is_some_and(|r| r.starts_with('/'))
+            });
+        let has_sym_filter = !is_unfiltered
+            && plan
+                .filtered_files
+                .iter()
+                .any(|(fp, flt)| fp == rel && matches!(flt, OutlineSymFilter::Symbol { .. }));
         for &s in idx.file_syms(df)? {
             if (opts.exported_only && (s.flags & SYM_FLAG_EXPORTED) == 0)
                 || (no_tests && (s.flags & SYM_FLAG_TEST) != 0)
-                || ((s.flags & SYM_FLAG_ENUM_VARIANT) != 0 && kind_mask == u32::MAX)
+                || ((s.flags & SYM_FLAG_ENUM_VARIANT) != 0
+                    && kind_mask == u32::MAX
+                    && !has_sym_filter)
                 || !sym_matches_kind(&s, kind_mask)
             {
                 continue;
+            }
+            if !is_unfiltered {
+                let (nm, sc) = (idx.str_span(s.name)?, idx.str_span(s.scope)?);
+                let ok = plan.filtered_files.iter().any(|(fp, flt)| {
+                    fp == rel && outline_sym_matches_filter(nm, sc, s.decl_line, s.end_line, flt)
+                });
+                if !ok {
+                    continue;
+                }
             }
             // Read inline `Span32.len` directly from `DiskSym` without faulting `arena` pages
             // for thousands of symbols that `--budget` will discard!
@@ -664,6 +999,87 @@ pub(crate) fn run_outline_with_extra(
             let exp_mult: u64 = if (s.flags & SYM_FLAG_EXPORTED) != 0 { 150 } else { 85 };
             let prio = (file_upper * (s.rank_score as u64).max(10) * exp_mult) / 10_000;
             cands.push(CandSym { fid, rel_path: rel, sym: s, priority: prio, est_toks });
+        }
+    }
+
+    struct AdhocSym {
+        name: String,
+        scope: String,
+        sig: String,
+        doc: String,
+        route: String,
+        kind: SymKind,
+        decl_line: u32,
+        end_line: u32,
+        exported: bool,
+    }
+    struct AdhocFile {
+        rel_path: String,
+        lang: Lang,
+        syms: Vec<AdhocSym>,
+    }
+    let mut adhoc_files: Vec<AdhocFile> = Vec::new();
+    if !plan.disk_files.is_empty() {
+        let rh = sys::RootDirHandle::open(&ws.root);
+        let mut src_buf = Vec::new();
+        let mut scratch = ScannerScratch::new();
+        let mut unit = ParsedUnit::default();
+        for (rel, lang) in &plan.disk_files {
+            if (lang_mask & (1u64 << (*lang as u8))) == 0
+                || (no_tests && is_test_path(rel))
+                || rh.read_rel_bounded_into(rel, MAX_SOURCE_FILE_BYTES, &mut src_buf).is_err()
+                || src_buf.is_empty()
+            {
+                continue;
+            }
+            scoped_bytes = scoped_bytes.saturating_add(src_buf.len());
+            if !scan_source(&src_buf, *lang, rel, &mut scratch, &mut unit) {
+                continue;
+            }
+            let is_unfiltered =
+                plan.whole_workspace || !plan.filtered_files.iter().any(|(fp, _)| fp == rel);
+            let has_sym_filter = !is_unfiltered
+                && plan
+                    .filtered_files
+                    .iter()
+                    .any(|(fp, flt)| fp == rel && matches!(flt, OutlineSymFilter::Symbol { .. }));
+            let mut fsyms = Vec::new();
+            for es in &unit.syms {
+                if (opts.exported_only && (es.flags & SYM_FLAG_EXPORTED) == 0)
+                    || (no_tests && (es.flags & SYM_FLAG_TEST) != 0)
+                    || ((es.flags & SYM_FLAG_ENUM_VARIANT) != 0
+                        && kind_mask == u32::MAX
+                        && !has_sym_filter)
+                    || (kind_mask != u32::MAX && (kind_mask & (1u32 << (es.kind as u8 & 31))) == 0)
+                {
+                    continue;
+                }
+                let nm = unit.str_at(es.name);
+                let sc = unit.str_at(es.scope);
+                if !is_unfiltered {
+                    let ok = plan.filtered_files.iter().any(|(fp, flt)| {
+                        fp == rel
+                            && outline_sym_matches_filter(nm, sc, es.decl_line, es.end_line, flt)
+                    });
+                    if !ok {
+                        continue;
+                    }
+                }
+                fsyms.push(AdhocSym {
+                    name: nm.to_string(),
+                    scope: sc.to_string(),
+                    sig: unit.str_at(es.sig).to_string(),
+                    doc: unit.str_at(es.doc).to_string(),
+                    route: unit.str_at(es.route).to_string(),
+                    kind: es.kind,
+                    decl_line: es.decl_line,
+                    end_line: es.end_line,
+                    exported: (es.flags & SYM_FLAG_EXPORTED) != 0,
+                });
+            }
+            if !fsyms.is_empty() {
+                adhoc_files.push(AdhocFile { rel_path: rel.clone(), lang: *lang, syms: fsyms });
+            }
         }
     }
 
@@ -711,6 +1127,16 @@ pub(crate) fn run_outline_with_extra(
         cands.sort_unstable_by(|a, b| {
             a.fid.cmp(&b.fid).then_with(|| a.sym.decl_line.cmp(&b.sym.decl_line))
         });
+    }
+    if let Some(max_n) = limit {
+        let mut rem = max_n.saturating_sub(cands.len());
+        for af in &mut adhoc_files {
+            if af.syms.len() > rem {
+                af.syms.truncate(rem);
+            }
+            rem = rem.saturating_sub(af.syms.len());
+        }
+        adhoc_files.retain(|af| !af.syms.is_empty());
     }
 
     if opts.json {
@@ -770,6 +1196,46 @@ pub(crate) fn run_outline_with_extra(
             }
             out.push('}');
         }
+        for af in &adhoc_files {
+            if !first_file {
+                out.push_str("]},");
+            }
+            first_file = false;
+            jput!(
+                &mut out,
+                "{\"path\":",
+                (af.rel_path.as_str()),
+                [",\"lang\":\"{}\",\"pagerank\":100,\"symbols\":[", af.lang.label()]
+            );
+            for (si, s) in af.syms.iter().enumerate() {
+                if si > 0 {
+                    out.push(',');
+                }
+                jput!(
+                    &mut out,
+                    "{\"name\":",
+                    (s.name.as_str()),
+                    [
+                        ",\"kind\":\"{}\",\"line\":{},\"end_line\":{},\"exported\":{}",
+                        s.kind.label(),
+                        s.decl_line,
+                        s.end_line,
+                        s.exported
+                    ]
+                );
+                if !s.scope.is_empty() {
+                    jput!(&mut out, ",\"scope\":", (s.scope.as_str()));
+                }
+                if !s.route.is_empty() {
+                    jput!(&mut out, ",\"route\":", (s.route.as_str()));
+                }
+                jput!(&mut out, ",\"sig\":", (s.sig.as_str()));
+                if !s.doc.is_empty() {
+                    jput!(&mut out, ",\"doc\":", (s.doc.as_str()));
+                }
+                out.push('}');
+            }
+        }
         if !first_file {
             out.push_str("]}");
         }
@@ -821,6 +1287,44 @@ pub(crate) fn run_outline_with_extra(
             }
         }
         out.push('\n');
+    }
+    for af in &adhoc_files {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        let _ = writeln!(out, "{}:", disp(&af.rel_path, tty));
+        for s in &af.syms {
+            let indent = if s.scope.is_empty() { "  " } else { "    " };
+            let _ = write!(out, "{indent}{:>4}: ", s.decl_line);
+            if !s.route.is_empty() {
+                let _ = write!(out, "[{}] ", disp(&s.route, tty));
+            }
+            if extra.no_sigs {
+                let _ = write!(out, "{} ", s.kind.label());
+                if !s.scope.is_empty() {
+                    let _ = write!(out, "{}.", disp(&s.scope, tty));
+                }
+                let _ = write!(out, "{}", disp(&s.name, tty));
+            } else {
+                if !s.scope.is_empty() && !sig_has_scope_prefix(&s.sig, &s.scope) {
+                    let _ = write!(out, "{}.", disp(&s.scope, tty));
+                }
+                let _ = write!(out, "{}", disp(&s.sig, tty));
+                if !s.doc.is_empty() && opts.token_budget.is_none_or(|b| b >= 800) {
+                    let short_doc = if s.doc.len() > 72 {
+                        let mut cut = 72;
+                        while !s.doc.is_char_boundary(cut) {
+                            cut -= 1;
+                        }
+                        &s.doc[..cut]
+                    } else {
+                        s.doc.as_str()
+                    };
+                    let _ = write!(out, "  // {}", disp(short_doc, tty));
+                }
+            }
+            out.push('\n');
+        }
     }
     Ok((out, scoped_bytes))
 }

@@ -45,6 +45,234 @@ pub(crate) fn rel_has_path_suffix(rel: &str, suffix: &str) -> bool {
         && rel.as_bytes()[rel.len() - suffix.len() - 1] == b'/'
 }
 
+pub(crate) fn raw_is_redundant_repo_self(ws_root: &Path, raw: &str) -> bool {
+    let clean = raw.trim().trim_start_matches("./").trim_matches(['/', '\\']);
+    !clean.is_empty()
+        && ws_root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|rn| clean == rn && !ws_root.join(rn).exists())
+}
+
+fn strip_redundant_repo_prefix(ws_root: &Path, rel: &str) -> String {
+    let trimmed = rel.trim_end_matches('/');
+    if let Some(rn) = ws_root.file_name().and_then(|n| n.to_str())
+        && !rn.is_empty()
+        && !ws_root.join(rn).exists()
+    {
+        if trimmed == rn {
+            return String::new();
+        }
+        if let Some(rest) = rel.strip_prefix(rn).and_then(|r| r.strip_prefix('/')) {
+            return rest.to_string();
+        }
+    }
+    rel.to_string()
+}
+
+pub(crate) fn has_glob_meta(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.contains(&b'*') || bytes.contains(&b'?') {
+        return true;
+    }
+    if let Some(lb) = bytes.iter().position(|&b| b == b'[')
+        && bytes[lb + 1..].contains(&b']')
+    {
+        return true;
+    }
+    if let Some(lc) = bytes.iter().position(|&b| b == b'{')
+        && let Some(rc_off) = bytes[lc + 1..].iter().position(|&b| b == b'}')
+        && bytes[lc + 1..lc + 1 + rc_off].contains(&b',')
+    {
+        return true;
+    }
+    false
+}
+
+pub(crate) fn glob_static_dir_prefix(pat: &str) -> &str {
+    let p = pat.trim_matches('/');
+    let cut = p.find(['*', '?', '[', '{']).unwrap_or(p.len());
+    let head = &p[..cut];
+    match head.rfind('/') {
+        Some(sl) => &head[..sl],
+        None => "",
+    }
+}
+
+fn expand_glob_braces(pat: &str, out: &mut Vec<String>, depth: u8) {
+    if depth >= 3 || out.len() >= 16 {
+        out.push(pat.to_string());
+        return;
+    }
+    let bytes = pat.as_bytes();
+    let Some(open_idx) = bytes.iter().position(|&b| b == b'{') else {
+        out.push(pat.to_string());
+        return;
+    };
+    let mut nest = 0i32;
+    let mut close_idx = None;
+    let mut has_top_comma = false;
+    for (off, &b) in bytes[open_idx..].iter().enumerate() {
+        match b {
+            b'{' => nest += 1,
+            b'}' => {
+                nest -= 1;
+                if nest == 0 {
+                    close_idx = Some(open_idx + off);
+                    break;
+                }
+            }
+            b',' if nest == 1 => has_top_comma = true,
+            _ => {}
+        }
+    }
+    let Some(ci) = close_idx.filter(|_| has_top_comma) else {
+        out.push(pat.to_string());
+        return;
+    };
+    let (prefix, inner, suffix) = (&pat[..open_idx], &pat[open_idx + 1..ci], &pat[ci + 1..]);
+    let mut part_start = 0usize;
+    let mut sub_nest = 0i32;
+    for (i, b) in inner.bytes().enumerate() {
+        match b {
+            b'{' => sub_nest += 1,
+            b'}' => sub_nest -= 1,
+            b',' if sub_nest == 0 => {
+                let merged = format!("{prefix}{}{suffix}", &inner[part_start..i]);
+                expand_glob_braces(&merged, out, depth + 1);
+                part_start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let merged = format!("{prefix}{}{suffix}", &inner[part_start..]);
+    expand_glob_braces(&merged, out, depth + 1);
+}
+
+#[inline]
+fn glob_byte_eq(a: u8, b: u8, ignore_case: bool) -> bool {
+    if ignore_case { a.eq_ignore_ascii_case(&b) } else { a == b }
+}
+
+fn glob_char_class_matches(mut cls: &[u8], ch: u8, ignore_case: bool) -> bool {
+    if cls.is_empty() {
+        return false;
+    }
+    let negated = cls[0] == b'!' || cls[0] == b'^';
+    if negated {
+        cls = &cls[1..];
+    }
+    let c = if ignore_case { ch.to_ascii_lowercase() } else { ch };
+    let mut matched = false;
+    let mut i = 0usize;
+    while i < cls.len() {
+        if i + 2 < cls.len() && cls[i + 1] == b'-' {
+            let mut lo = cls[i];
+            let mut hi = cls[i + 2];
+            if ignore_case {
+                lo = lo.to_ascii_lowercase();
+                hi = hi.to_ascii_lowercase();
+            }
+            if lo <= c && c <= hi {
+                matched = true;
+                break;
+            }
+            i += 3;
+        } else {
+            if glob_byte_eq(cls[i], ch, ignore_case) {
+                matched = true;
+                break;
+            }
+            i += 1;
+        }
+    }
+    if negated { !matched } else { matched }
+}
+
+fn glob_match_single(pat: &[u8], text: &[u8], ignore_case: bool) -> bool {
+    let (plen, tlen) = (pat.len(), text.len());
+    if plen > 256 || tlen > 1024 {
+        return false;
+    }
+    let stride = tlen + 1;
+    let mut dp = vec![false; (plen + 1) * stride];
+    dp[0] = true;
+    for p in 0..plen {
+        for t in 0..=tlen {
+            if !dp[p * stride + t] {
+                continue;
+            }
+            if pat[p..].starts_with(b"**/") {
+                if t == 0 || text[t - 1] == b'/' {
+                    dp[(p + 3) * stride + t] = true;
+                }
+                if t < tlen
+                    && let Some(sl) = text[t..].iter().position(|&b| b == b'/')
+                {
+                    dp[p * stride + (t + sl + 1)] = true;
+                }
+            } else if &pat[p..] == b"/**" {
+                if t < tlen && text[t] == b'/' {
+                    dp[plen * stride + tlen] = true;
+                }
+            } else if pat[p..].starts_with(b"**") {
+                dp[(p + 2) * stride + t] = true;
+                if t < tlen {
+                    dp[p * stride + (t + 1)] = true;
+                }
+            } else if pat[p] == b'*' {
+                dp[(p + 1) * stride + t] = true;
+                if t < tlen && text[t] != b'/' {
+                    dp[p * stride + (t + 1)] = true;
+                }
+            } else if pat[p] == b'?' {
+                if t < tlen && text[t] != b'/' {
+                    dp[(p + 1) * stride + (t + 1)] = true;
+                }
+            } else if pat[p] == b'['
+                && let Some(end_off) = pat[p + 1..].iter().position(|&b| b == b']')
+            {
+                let end_idx = p + 1 + end_off;
+                if t < tlen
+                    && text[t] != b'/'
+                    && glob_char_class_matches(&pat[p + 1..end_idx], text[t], ignore_case)
+                {
+                    dp[(end_idx + 1) * stride + (t + 1)] = true;
+                }
+            } else if t < tlen && glob_byte_eq(pat[p], text[t], ignore_case) {
+                dp[(p + 1) * stride + (t + 1)] = true;
+            }
+        }
+    }
+    dp[plen * stride + tlen]
+}
+
+pub(crate) fn glob_match_path(pat: &str, rel_path: &str, ignore_case: bool) -> bool {
+    let clean = pat.trim_matches('/');
+    if clean.is_empty() {
+        return true;
+    }
+    let check_one = |g: &str| -> bool {
+        let gb = g.as_bytes();
+        if glob_match_single(gb, rel_path.as_bytes(), ignore_case) {
+            return true;
+        }
+        if !g.contains('/') {
+            let base = rel_path.rsplit('/').next().unwrap_or(rel_path);
+            if glob_match_single(gb, base.as_bytes(), ignore_case) {
+                return true;
+            }
+        }
+        false
+    };
+    if !clean.contains('{') {
+        return check_one(clean);
+    }
+    let mut expanded = Vec::with_capacity(4);
+    expand_glob_braces(clean, &mut expanded, 0);
+    expanded.iter().any(|g| check_one(g.trim_matches('/')))
+}
+
 pub(crate) fn normalize_user_rel_path(
     ws_root: &Path,
     work_dir: Option<&Path>,
@@ -64,7 +292,8 @@ pub(crate) fn normalize_user_rel_path(
             .unwrap_or_else(|| raw.replace('\\', "/"));
         return (abs, None);
     }
-    let root_rel = raw.trim_start_matches("./").replace('\\', "/");
+    let root_rel =
+        strip_redundant_repo_prefix(ws_root, &raw.trim_start_matches("./").replace('\\', "/"));
     let wd_rel = work_dir.and_then(|wd| {
         if let Ok(canon) = std::fs::canonicalize(wd.join(raw))
             && let Ok(rel) = canon.strip_prefix(ws_root)
@@ -723,7 +952,7 @@ fn slice_miss(json: bool, kind: SliceMissKind) -> (String, bool, Option<SliceMis
     (if json { "{\"found\":false}\n".to_string() } else { String::new() }, false, Some(kind))
 }
 
-fn resolve_existing_rel_path(
+pub(super) fn resolve_existing_rel_path(
     ws_root: &Path,
     rh: &sys::RootDirHandle,
     work_dir: Option<&Path>,
@@ -746,7 +975,7 @@ fn resolve_existing_rel_path(
     None
 }
 
-fn resolve_existing_dir_rel_path(
+pub(super) fn resolve_existing_dir_rel_path(
     ws_root: &Path,
     rh: &sys::RootDirHandle,
     work_dir: Option<&Path>,
@@ -1561,7 +1790,9 @@ pub(crate) fn run_files(
         let rel = idx.str_span(df.path)?;
         if !norm_filters.is_empty() {
             let matched = norm_filters.iter().any(|flt| {
-                if ignore_case {
+                if has_glob_meta(flt) {
+                    glob_match_path(flt, rel, ignore_case)
+                } else if ignore_case {
                     rel.to_ascii_lowercase().contains(flt.as_str())
                 } else {
                     rel == flt.as_str()

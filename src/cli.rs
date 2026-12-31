@@ -12,11 +12,11 @@ use crate::{
         rebuild_after_corruption,
     },
     query::{
-        ImpactOpts, OutlineExtra, OutlineOpts, RefsOpts, looks_like_file_path, parse_kind_mask,
-        parse_lang_mask, parse_slice_spec, resolve_outline_scopes, run_def_filtered_budget,
-        run_files, run_impact_in_dir_budget, run_outline_with_extra,
-        run_refs_with_site_filter_budget_ext, run_slice_in_dir_budget_with_miss,
-        try_find_enclosing_field_def,
+        ImpactOpts, OutlineExtra, OutlineOpts, OutlinePlan, RefsOpts, has_glob_meta,
+        looks_like_file_path, parse_kind_mask, parse_lang_mask, parse_slice_spec,
+        resolve_outline_plan, run_def_filtered_budget, run_files, run_impact_in_dir_budget,
+        run_outline_with_plan, run_refs_with_site_filter_budget_ext,
+        run_slice_in_dir_budget_with_miss, try_find_enclosing_field_def,
     },
     self_update::{maybe_spawn_background_autoupdate, run_autoupdate_cli, run_update_cli},
     shim::run_shim,
@@ -444,6 +444,38 @@ fn resolve_target_and_subpath(work_dir: &Path, raw_path: &str) -> (PathBuf, Opti
         None
     };
     (chosen_target, sub_opt)
+}
+
+fn resolve_target_root_for_scope(work_dir: &Path, raw_scope: &str) -> Option<(PathBuf, PathBuf)> {
+    let probe = parse_slice_spec(raw_scope).map_or(raw_scope, |(fp, _)| fp);
+    if Path::new(probe).exists() || work_dir.join(probe).exists() {
+        let target = resolve_target_and_subpath(work_dir, probe).0;
+        let root =
+            crate::git::discover_workspace(&target).map_or_else(|_| target.clone(), |w| w.root);
+        Some((target, root))
+    } else {
+        None
+    }
+}
+
+fn prefix_multi_ws_outline(ws_root: &Path, body: &str, json: bool) -> String {
+    let Some(rn) = ws_root.file_name().and_then(|n| n.to_str()).filter(|s| !s.is_empty()) else {
+        return body.to_string();
+    };
+    if json {
+        let esc_rn = sys::json_escape(rn);
+        return body.replace("{\"path\":\"", &format!("{{\"path\":\"{esc_rn}/"));
+    }
+    let mut out = String::with_capacity(body.len() + 64);
+    for line in body.lines() {
+        if !line.is_empty() && !line.starts_with(' ') && line.ends_with(':') {
+            out.push_str(rn);
+            out.push('/');
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
 }
 
 fn split_trailing_path_arg<'a>(
@@ -1126,11 +1158,17 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
         } else {
             (raw_sub, &rem[1..])
         }
+    } else if !raw_sub.starts_with('-')
+        && parse_slice_spec(raw_sub).is_some_and(|(fp, _)| looks_like_file_path(fp))
+    {
+        ("slice", &rem[..])
     } else if work_dir.join(raw_sub).exists()
         || raw_sub == "."
         || is_implicit_outline_flag(raw_sub)
         || (!raw_sub.starts_with('-')
-            && crate::model::Lang::from_path_bytes(raw_sub.as_bytes()).is_some())
+            && (crate::model::Lang::from_path_bytes(raw_sub.as_bytes()).is_some()
+                || raw_sub.contains('/')
+                || has_glob_meta(raw_sub)))
     {
         ("outline", &rem[..])
     } else {
@@ -1234,61 +1272,163 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                 k += 1;
             }
 
-            let target = if let Some(first_sc) = scope_args.first()
-                && (Path::new(first_sc).exists() || work_dir.join(first_sc).exists())
-            {
-                resolve_target_and_subpath(&work_dir, first_sc).0
+            let default_pair = scope_args
+                .iter()
+                .find_map(|sc| resolve_target_root_for_scope(&work_dir, sc))
+                .unwrap_or_else(|| {
+                    let root = crate::git::discover_workspace(&work_dir)
+                        .map_or_else(|_| work_dir.clone(), |w| w.root);
+                    (work_dir.clone(), root)
+                });
+            let mut ws_groups: Vec<(PathBuf, PathBuf, Vec<String>)> = Vec::new();
+            if scope_args.is_empty() {
+                ws_groups.push((default_pair.0, default_pair.1, Vec::new()));
             } else {
-                work_dir.clone()
-            };
-            let mut est_raw = 32_768usize;
-            let mut bad_scope: Option<String> = None;
-            let res = execute_with_recovery(&target, force_rebuild, |ws, idx| {
-                let resolved_scopes = if scope_args.is_empty() {
-                    Vec::new()
-                } else {
-                    match resolve_outline_scopes(&ws.root, idx, Some(&work_dir), &scope_args)? {
-                        Ok(v) => v,
-                        Err(missing) => {
-                            bad_scope = Some(missing);
-                            return Ok((String::new(), false));
-                        }
-                    }
-                };
-                let (first_sc, rest_sc): (String, &[String]) =
-                    if let Some((head, tail)) = resolved_scopes.split_first() {
-                        (head.clone(), tail)
+                for sc in &scope_args {
+                    let (tgt, root) = resolve_target_root_for_scope(&work_dir, sc)
+                        .unwrap_or_else(|| (default_pair.0.clone(), default_pair.1.clone()));
+                    if let Some(grp) = ws_groups.iter_mut().find(|(_, r, _)| r == &root) {
+                        grp.2.push(sc.clone());
                     } else {
-                        (String::new(), &[])
-                    };
-                let opts = OutlineOpts {
-                    scope_rel: first_sc,
-                    max_depth,
-                    exported_only,
-                    token_budget,
-                    json,
-                };
-                let extra = OutlineExtra {
-                    extra_scopes: rest_sc,
-                    no_tests,
-                    lang_mask,
-                    kind_mask,
-                    limit,
-                    no_sigs,
-                };
-                let (out, scoped_bytes) = run_outline_with_extra(ws, idx, &opts, &extra, tty)?;
-                est_raw = scoped_bytes.clamp(1024, 131_072);
-                Ok((out, true))
-            });
-            if let Some(missing) = bad_scope {
-                maybe_record_cli_error_detail(CliErrCategory::Arg, "empty-scope");
-                eprintln!(
-                    "zmap outline: path '{}' not found in workspace",
-                    sys::sanitize_tty_str(&missing, io::stderr().is_terminal())
-                );
-                return 2;
+                        ws_groups.push((tgt, root, vec![sc.clone()]));
+                    }
+                }
             }
-            finish_query(res, est_raw, true, t0, DirectCmd::Outline)
+
+            if ws_groups.len() <= 1 {
+                let (target, _, grp_scopes) = ws_groups.pop().unwrap();
+                let mut est_raw = 32_768usize;
+                let mut bad_scope: Option<String> = None;
+                let res = execute_with_recovery(&target, force_rebuild, |ws, idx| {
+                    let plan = if grp_scopes.is_empty() {
+                        OutlinePlan { whole_workspace: true, ..OutlinePlan::default() }
+                    } else {
+                        match resolve_outline_plan(&ws.root, idx, Some(&work_dir), &grp_scopes)? {
+                            Ok(p) => p,
+                            Err(missing) => {
+                                bad_scope = Some(missing);
+                                return Ok((String::new(), false));
+                            }
+                        }
+                    };
+                    let opts = OutlineOpts {
+                        scope_rel: String::new(),
+                        max_depth,
+                        exported_only,
+                        token_budget,
+                        json,
+                    };
+                    let extra = OutlineExtra {
+                        extra_scopes: &[],
+                        no_tests,
+                        lang_mask,
+                        kind_mask,
+                        limit,
+                        no_sigs,
+                    };
+                    let (out, scoped_bytes) =
+                        run_outline_with_plan(ws, idx, &opts, &extra, &plan, tty)?;
+                    est_raw = scoped_bytes.clamp(1024, 131_072);
+                    Ok((out, true))
+                });
+                if let Some(missing) = bad_scope {
+                    maybe_record_cli_error_detail(CliErrCategory::Arg, "empty-scope");
+                    eprintln!(
+                        "zmap outline: path '{}' not found in workspace",
+                        sys::sanitize_tty_str(&missing, io::stderr().is_terminal())
+                    );
+                    return 2;
+                }
+                finish_query(res, est_raw, true, t0, DirectCmd::Outline)
+            } else {
+                let per_budget = token_budget.map(|b| (b / ws_groups.len()).max(1));
+                let mut total_scoped = 0usize;
+                let mut merged = if json { String::from("{\"files\":[") } else { String::new() };
+                let mut first_json_chunk = true;
+                let mut last_opened: Option<OpenIndexResult> = None;
+                for (grp_target, _, grp_scopes) in ws_groups {
+                    let mut bad_scope: Option<String> = None;
+                    let mut chunk_bytes = 0usize;
+                    let res = execute_with_recovery(&grp_target, force_rebuild, |ws, idx| {
+                        let plan = match resolve_outline_plan(
+                            &ws.root,
+                            idx,
+                            Some(&work_dir),
+                            &grp_scopes,
+                        )? {
+                            Ok(p) => p,
+                            Err(missing) => {
+                                bad_scope = Some(missing);
+                                return Ok((String::new(), false));
+                            }
+                        };
+                        let opts = OutlineOpts {
+                            scope_rel: String::new(),
+                            max_depth,
+                            exported_only,
+                            token_budget: per_budget,
+                            json,
+                        };
+                        let extra = OutlineExtra {
+                            extra_scopes: &[],
+                            no_tests,
+                            lang_mask,
+                            kind_mask,
+                            limit,
+                            no_sigs,
+                        };
+                        let (raw_out, sb) =
+                            run_outline_with_plan(ws, idx, &opts, &extra, &plan, tty)?;
+                        chunk_bytes = sb;
+                        Ok((prefix_multi_ws_outline(&ws.root, &raw_out, json), true))
+                    });
+                    if let Some(missing) = bad_scope {
+                        maybe_record_cli_error_detail(CliErrCategory::Arg, "empty-scope");
+                        eprintln!(
+                            "zmap outline: path '{}' not found in workspace",
+                            sys::sanitize_tty_str(&missing, io::stderr().is_terminal())
+                        );
+                        return 2;
+                    }
+                    match res {
+                        Ok((opened, chunk_out, _)) => {
+                            total_scoped = total_scoped.saturating_add(chunk_bytes);
+                            if json {
+                                let inner = chunk_out
+                                    .trim()
+                                    .strip_prefix("{\"files\":[")
+                                    .and_then(|s| s.strip_suffix("]}"))
+                                    .unwrap_or("");
+                                if !inner.is_empty() {
+                                    if !first_json_chunk {
+                                        merged.push(',');
+                                    }
+                                    first_json_chunk = false;
+                                    merged.push_str(inner);
+                                }
+                            } else if !chunk_out.is_empty() {
+                                if !merged.is_empty() {
+                                    merged.push('\n');
+                                }
+                                merged.push_str(&chunk_out);
+                            }
+                            last_opened = Some(opened);
+                        }
+                        Err(e) => return map_io_err(&e),
+                    }
+                }
+                if json {
+                    merged.push_str("]}\n");
+                }
+                let est_raw = total_scoped.clamp(1024, 131_072);
+                finish_query(
+                    Ok((last_opened.unwrap(), merged, true)),
+                    est_raw,
+                    true,
+                    t0,
+                    DirectCmd::Outline,
+                )
+            }
         }
         "def" | "defs" | "find" | "search" | "lookup" | "symbol" | "sym" | "locate" => {
             let mut pos_args: Vec<&str> = Vec::new();

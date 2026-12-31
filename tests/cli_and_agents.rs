@@ -1101,3 +1101,204 @@ fn v017_worktree_cache_typeref_and_slice_ergonomics() {
     assert!(st.contains("\"last_miss_hint\":\"slice-missing-file\""), "ledger: {st}");
     assert!(!st.contains("missing_secret_file"), "PII leaked into stats.json: {st}");
 }
+
+#[test]
+fn v018_outline_globs_symbols_gitignored_and_multi_workspace() {
+    let scratch = TestScratchDir::new("v018_outline");
+    let cache = scratch.path().join("cache");
+    let repo_a = scratch.path().join("alpha_repo");
+    let repo_b = scratch.path().join("beta_repo");
+    let umbrella = scratch.path().join("umbrella");
+    fs::create_dir_all(repo_a.join(".git")).unwrap();
+    fs::create_dir_all(repo_a.join("src/sub")).unwrap();
+    fs::create_dir_all(repo_b.join(".git")).unwrap();
+    fs::create_dir_all(repo_b.join("src")).unwrap();
+    fs::create_dir_all(&umbrella).unwrap();
+
+    fs::write(repo_a.join(".gitignore"), "scratch_note.py\n").unwrap();
+    fs::write(repo_a.join("Cargo.toml"), "[package]\nname = \"alpha\"\n").unwrap();
+    fs::write(
+        repo_a.join("scratch_note.py"),
+        "def adhoc_helper(seed: int) -> int:\n    return seed + 7\n",
+    )
+    .unwrap();
+    fs::write(
+        repo_a.join("src/mod_a.rs"),
+        "pub enum TaskStatus {\n    Pending,\n    Complete,\n}\n\npub struct OrderBook {\n    pub depth: usize,\n}\n\nimpl OrderBook {\n    pub fn best_bid(&self) -> usize {\n        self.depth\n    }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo_a.join("src/sub/leaf.py"),
+        "def compute_leaf(x: int) -> int:\n    return x * 2\n",
+    )
+    .unwrap();
+    fs::write(repo_b.join("src/service.go"), "package src\n\nfunc ServeBeta() int { return 42 }\n")
+        .unwrap();
+
+    let _ = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .current_dir(&repo_a)
+        .args(["--telemetry", "on"])
+        .output()
+        .unwrap();
+
+    // 1. Gitignored workspace source file outlined on the fly (both text and JSON)
+    let ig_out = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .current_dir(&repo_a)
+        .args(["outline", "scratch_note.py"])
+        .output()
+        .unwrap();
+    assert!(ig_out.status.success());
+    let ig_txt = String::from_utf8_lossy(&ig_out.stdout);
+    assert!(ig_txt.contains("adhoc_helper"), "gitignored outline missed symbol: {ig_txt}");
+
+    let ig_json = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .current_dir(&repo_a)
+        .args(["outline", "scratch_note.py", "--json"])
+        .output()
+        .unwrap();
+    assert!(ig_json.status.success());
+    assert!(String::from_utf8_lossy(&ig_json.stdout).contains("\"name\":\"adhoc_helper\""));
+
+    // 2. Existing non-code workspace file (`Cargo.toml`) exits 0 with empty outline (never EXIT 2)
+    let toml_out = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .current_dir(&repo_a)
+        .args(["outline", "Cargo.toml"])
+        .output()
+        .unwrap();
+    assert!(toml_out.status.success(), "Cargo.toml failed: {:?}", toml_out);
+    assert!(toml_out.stdout.is_empty());
+
+    // 3. Glob patterns (`src/**/*.py`, `*.rs`, `{src/mod_a.rs,src/sub/leaf.py}`) in `outline` and `files`
+    let glob_out = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .current_dir(&repo_a)
+        .args(["outline", "src/**/*.py"])
+        .output()
+        .unwrap();
+    assert!(glob_out.status.success());
+    let glob_txt = String::from_utf8_lossy(&glob_out.stdout);
+    assert!(glob_txt.contains("compute_leaf") && !glob_txt.contains("OrderBook"), "{glob_txt}");
+
+    let brace_files = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .current_dir(&repo_a)
+        .args(["files", "src/{mod_a.rs,sub/*.py}"])
+        .output()
+        .unwrap();
+    assert!(brace_files.status.success());
+    let bf_txt = String::from_utf8_lossy(&brace_files.stdout);
+    assert!(bf_txt.contains("src/mod_a.rs") && bf_txt.contains("src/sub/leaf.py"), "{bf_txt}");
+
+    // 4. Bare symbol/enum outline (`outline OrderBook`, `outline TaskStatus`) & `file:Symbol` / `file:lines`
+    let sym_out = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .current_dir(&repo_a)
+        .args(["outline", "OrderBook"])
+        .output()
+        .unwrap();
+    assert!(sym_out.status.success());
+    let sym_txt = String::from_utf8_lossy(&sym_out.stdout);
+    assert!(
+        sym_txt.contains("OrderBook")
+            && sym_txt.contains("best_bid")
+            && !sym_txt.contains("compute_leaf"),
+        "symbol outline unexpected: {sym_txt}"
+    );
+
+    let enum_out = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .current_dir(&repo_a)
+        .args(["outline", "TaskStatus"])
+        .output()
+        .unwrap();
+    assert!(enum_out.status.success());
+    let enum_txt = String::from_utf8_lossy(&enum_out.stdout);
+    assert!(enum_txt.contains("Pending") && enum_txt.contains("Complete"), "{enum_txt}");
+
+    let file_sym_out = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .current_dir(&repo_a)
+        .args(["outline", "src/mod_a.rs:OrderBook"])
+        .output()
+        .unwrap();
+    assert!(file_sym_out.status.success());
+    assert!(String::from_utf8_lossy(&file_sym_out.stdout).contains("best_bid"));
+
+    // 5. Redundant `<repo_basename>/...` prefix (`alpha_repo/src/mod_a.rs`) & implicit `zmap file:lines`
+    let red_out = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .current_dir(&repo_a)
+        .args(["outline", "alpha_repo/src"])
+        .output()
+        .unwrap();
+    assert!(red_out.status.success());
+    assert!(String::from_utf8_lossy(&red_out.stdout).contains("OrderBook"));
+
+    let imp_slice = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .current_dir(&repo_a)
+        .args(["alpha_repo/src/mod_a.rs:6-8"])
+        .output()
+        .unwrap();
+    assert!(imp_slice.status.success());
+    assert!(String::from_utf8_lossy(&imp_slice.stdout).contains("pub struct OrderBook"));
+
+    // 6. Multi-workspace `zmap outline ../alpha_repo/src ../beta_repo/src` from umbrella dir!
+    let multi_ws = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .current_dir(&umbrella)
+        .args([
+            "outline",
+            repo_a.join("src").to_str().unwrap(),
+            repo_b.join("src").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        multi_ws.status.success(),
+        "multi-ws stderr: {}",
+        String::from_utf8_lossy(&multi_ws.stderr)
+    );
+    let mw_txt = String::from_utf8_lossy(&multi_ws.stdout);
+    assert!(
+        mw_txt.contains("alpha_repo/src/mod_a.rs:") && mw_txt.contains("beta_repo/src/service.go:"),
+        "multi-ws output: {mw_txt}"
+    );
+
+    let multi_json = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .current_dir(&umbrella)
+        .args([
+            "outline",
+            repo_a.join("src").to_str().unwrap(),
+            repo_b.join("src").to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(multi_json.status.success());
+    let mj_txt = String::from_utf8_lossy(&multi_json.stdout);
+    assert!(
+        mj_txt.contains("alpha_repo/src/mod_a.rs") && mj_txt.contains("beta_repo/src/service.go")
+    );
+
+    // 7. Verify all 6 legitimate scope patterns above produced ZERO cli_errors, while a
+    // genuinely nonexistent scope still exits 2 and records `empty-scope` without PII!
+    let st_before = fs::read_to_string(cache.join("stats.json")).unwrap();
+    assert!(st_before.contains("\"cli_errors\":0,"), "unexpected cli_errors: {st_before}");
+
+    let miss_out = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .current_dir(&repo_a)
+        .args(["outline", "nonexistent_secret_dir/nope.rs"])
+        .output()
+        .unwrap();
+    assert_eq!(miss_out.status.code(), Some(2));
+    let st = fs::read_to_string(cache.join("stats.json")).unwrap();
+    assert!(st.contains("\"last_cli_err_hint\":\"empty-scope\""), "{st}");
+    assert!(!st.contains("nonexistent_secret_dir"), "{st}");
+}
