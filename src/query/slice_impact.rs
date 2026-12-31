@@ -1117,6 +1117,66 @@ fn norm_ident_alnum_lower(s: &str) -> String {
     out
 }
 
+fn split_ident_words(s: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let bytes = s.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if !b.is_ascii_alphanumeric() {
+            if !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        let is_upper = b.is_ascii_uppercase();
+        let prev_lower_or_digit =
+            i > 0 && (bytes[i - 1].is_ascii_lowercase() || bytes[i - 1].is_ascii_digit());
+        let next_lower = bytes.get(i + 1).is_some_and(|nb| nb.is_ascii_lowercase());
+        if is_upper && !cur.is_empty() && (prev_lower_or_digit || (cur.len() > 1 && next_lower)) {
+            words.push(std::mem::take(&mut cur));
+        }
+        cur.push(b.to_ascii_lowercase() as char);
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
+}
+
+fn ident_word_subseq_score(sym_name: &str, q_words: &[String], norm_q: &str) -> Option<i32> {
+    if norm_q.len() < 4 || q_words.is_empty() {
+        return None;
+    }
+    let norm_s = norm_ident_alnum_lower(sym_name);
+    if norm_s.is_empty() {
+        return None;
+    }
+    if norm_s.contains(norm_q) {
+        let mut bonus = 600i32;
+        if norm_s.starts_with(norm_q) || norm_s.ends_with(norm_q) {
+            bonus += 300;
+        }
+        let len_pen = (norm_s.len().saturating_sub(norm_q.len()) as i32).min(60) * 5;
+        return Some(bonus - len_pen);
+    }
+    if q_words.len() >= 2 {
+        let s_words = split_ident_words(sym_name);
+        let mut si = 0usize;
+        for qw in q_words {
+            while si < s_words.len() && !s_words[si].contains(qw.as_str()) {
+                si += 1;
+            }
+            if si == s_words.len() {
+                return None;
+            }
+            si += 1;
+        }
+        let extra = s_words.len().saturating_sub(q_words.len()) as i32;
+        return Some(400 - extra.min(20) * 10);
+    }
+    None
+}
+
 fn is_common_noise_keyword(s: &str) -> bool {
     matches!(
         s,
@@ -1222,6 +1282,16 @@ fn strip_decl_modifiers(mut s: &str) -> &str {
             "enum",
             "interface",
             "type",
+            "model",
+            "message",
+            "service",
+            "rpc",
+            "table",
+            "view",
+            "create",
+            "or",
+            "replace",
+            "procedure",
             "macro_rules!",
         ] {
             if let Some(rest) = t.strip_prefix(kw)
@@ -1564,6 +1634,41 @@ fn try_slice_non_indexed_symbol(
             }
         }
     }
+    if rel_path.ends_with(".md") || rel_path.ends_with(".mdx") {
+        let mut line_offs = Vec::new();
+        build_line_offsets(&src_buf, active_tier(), &mut line_offs);
+        if !line_offs.is_empty() {
+            let actual_lines = if src_buf.ends_with(b"\n") && line_offs.len() > 1 {
+                (line_offs.len() - 1) as u32
+            } else {
+                line_offs.len() as u32
+            };
+            let norm_q = norm_ident_alnum_lower(q_name);
+            let q_words = split_ident_words(q_name);
+            for ln in 1..=actual_lines {
+                let t = line_slice_utf8(&src_buf, &line_offs, ln).trim();
+                let lvl = t.bytes().take_while(|&b| b == b'#').count();
+                if (1..=6).contains(&lvl) && t.as_bytes().get(lvl) == Some(&b' ') {
+                    let heading = t[lvl + 1..].trim();
+                    let norm_h = norm_ident_alnum_lower(heading);
+                    if norm_h == norm_q
+                        || ident_word_subseq_score(heading, &q_words, &norm_q).is_some()
+                    {
+                        let mut end_ln = ln;
+                        for nxt in (ln + 1)..=ln.saturating_add(120).min(actual_lines) {
+                            let nt = line_slice_utf8(&src_buf, &line_offs, nxt).trim();
+                            let nlvl = nt.bytes().take_while(|&b| b == b'#').count();
+                            if (1..=lvl).contains(&nlvl) && nt.as_bytes().get(nlvl) == Some(&b' ') {
+                                break;
+                            }
+                            end_ln = nxt;
+                        }
+                        return Some((ln, end_ln.max(ln)));
+                    }
+                }
+            }
+        }
+    }
     find_unindexed_decl_or_ident_span(&src_buf, q_name, true).map(|(s, e, _, _)| (s, e))
 }
 
@@ -1846,8 +1951,54 @@ fn try_resolve_in_file_fallback_slice(
         }
     }
 
-    // Tiers 3-5: bounded on-disk inspection of `fids` (only when narrow file scope `<= 4` files)
-    if fids.len() <= 4 {
+    // Tier 2B: partial word-subsequence / substring `DiskSym` match within narrow `fids` (`<= 8`)
+    if norm_q.len() >= 4 && fids.len() <= 8 {
+        let q_words = split_ident_words(q_name);
+        let mut best: Option<(u32, usize, i32)> = None;
+        for &fid in fids {
+            let df = idx.file(fid)?;
+            let rel_path = idx.str_span(df.path)?;
+            let syms = idx.file_syms(&df)?;
+            for (si, s) in syms.iter().enumerate() {
+                let s_name = strip_raw_ident(idx.str_span(s.name)?);
+                let Some(sub_sc) = ident_word_subseq_score(s_name, &q_words, &norm_q) else {
+                    continue;
+                };
+                let mut scope_bonus = 0i32;
+                if let Some(qs) = q_scope {
+                    let sc = strip_raw_ident(idx.str_span(s.scope)?);
+                    if sc == qs || norm_ident_alnum_lower(sc) == norm_ident_alnum_lower(qs) {
+                        scope_bonus = 1000;
+                    } else if sc.is_empty() && path_seg_match(rel_path, qs) {
+                        scope_bonus = 400;
+                    } else {
+                        continue;
+                    }
+                }
+                let score = s.rank_score as i32
+                    + sub_sc
+                    + scope_bonus
+                    + if (s.flags & SYM_FLAG_PROTOTYPE) == 0 { 10_000 } else { 0 };
+                if best.is_none_or(|(_, _, bs)| score > bs) {
+                    best = Some((fid, si, score));
+                }
+            }
+        }
+        if let Some((fid, si, _)) = best {
+            let df = idx.file(fid)?;
+            let syms = idx.file_syms(&df)?;
+            return Ok(InFileFallback::Hit {
+                fid,
+                matched_sym_idx: Some(si),
+                start_ln: syms[si].attr_start_line,
+                end_ln: syms[si].end_line,
+                explicit_line_req: None,
+            });
+        }
+    }
+
+    // Tiers 3-5: bounded on-disk inspection of `fids` (up to 32 scoped files)
+    if fids.len() <= 32 {
         let mut src_buf = Vec::new();
         let mut line_offs = Vec::new();
         for &fid in fids {
@@ -2161,6 +2312,37 @@ pub(crate) fn run_slice_in_dir_budget_with_miss(
                                 return Ok(slice_miss(json, SliceMissKind::OutOfBoundsLine));
                             }
                             InFileFallback::Miss => {
+                                if !json && let Some(&fid) = fids.first() {
+                                    let df = idx.file(fid)?;
+                                    let rel = disp(idx.str_span(df.path)?, tty);
+                                    let syms = idx.file_syms(&df)?;
+                                    if !syms.is_empty() {
+                                        let mut hint = format!(
+                                            "// {rel}: symbol '{}' not found; symbols in file: ",
+                                            disp(selector, tty)
+                                        );
+                                        for (i, s) in syms.iter().take(12).enumerate() {
+                                            if i > 0 {
+                                                hint.push_str(", ");
+                                            }
+                                            let nm = disp(idx.str_span(s.name)?, tty);
+                                            let _ = write!(
+                                                hint,
+                                                "{nm} [{}-{}]",
+                                                s.attr_start_line, s.end_line
+                                            );
+                                        }
+                                        if syms.len() > 12 {
+                                            let _ = write!(hint, ", +{} more", syms.len() - 12);
+                                        }
+                                        hint.push('\n');
+                                        return Ok((
+                                            hint,
+                                            false,
+                                            Some(SliceMissKind::MissingSymInFile),
+                                        ));
+                                    }
+                                }
                                 return Ok(slice_miss(json, SliceMissKind::MissingSymInFile));
                             }
                         }

@@ -1388,6 +1388,11 @@ fn v0110_warm_flag_and_slice_in_file_fallbacks() {
     fs::create_dir_all(repo.join("src")).unwrap();
 
     fs::write(
+        repo.join("README.md"),
+        "# Demo\n\n## Quick Setup\nRun `zmap outline` first.\n\n## Architecture\nZero daemon.\n",
+    )
+    .unwrap();
+    fs::write(
         repo.join("Cargo.toml"),
         "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[dependencies]\nmemmap2 = \"0.9\"\n\n[dev-dependencies]\ntempfile = \"3\"\n",
     )
@@ -1451,8 +1456,11 @@ fn v0110_warm_flag_and_slice_in_file_fallbacks() {
         ("src/ledger.rs:StatsRow,reset_row", "pub fn reset_row"),
         // Bare struct field without `StatsRow.` prefix when file is given
         ("src/ledger.rs:miss_slice_sym", "pub miss_slice_sym: u64"),
-        // Non-indexed config section header (`Cargo.toml:dependencies`)
+        // Partial word-subsequence / substring match in named file (`run_stage` via `stage`)
+        ("src/pipeline.py:stage", "def run_stage"),
+        // Non-indexed config section header (`Cargo.toml:dependencies`) & Markdown heading (`README.md:Quick Setup`)
         ("Cargo.toml:dependencies", "memmap2 = \"0.9\""),
+        ("README.md:Quick Setup", "Run `zmap outline` first."),
     ] {
         let out = Command::new(zmap_bin())
             .env("ZMAP_CACHE_DIR", &cache)
@@ -1470,7 +1478,7 @@ fn v0110_warm_flag_and_slice_in_file_fallbacks() {
         assert!(txt.contains(expected), "slice {spec} missing {expected:?}, got:\n{txt}");
     }
 
-    // 3. Genuinely nonexistent symbol in an indexed file MUST still exit 1 and record `miss_slice_sym`
+    // 3. Genuinely nonexistent symbol in an indexed file MUST still exit 1, print available symbols, and record `miss_slice_sym`
     let miss = Command::new(zmap_bin())
         .env("ZMAP_CACHE_DIR", &cache)
         .current_dir(&repo)
@@ -1478,6 +1486,11 @@ fn v0110_warm_flag_and_slice_in_file_fallbacks() {
         .output()
         .unwrap();
     assert_eq!(miss.status.code(), Some(1));
+    let miss_out = String::from_utf8_lossy(&miss.stdout);
+    assert!(
+        miss_out.contains("symbols in file:") && miss_out.contains("StatsRow"),
+        "expected symbol hint on miss, got: {miss_out}"
+    );
 
     let st = fs::read_to_string(cache.join("stats.json")).unwrap();
     assert!(st.contains("\"cli_errors\":0"), "expected 0 cli_errors, got: {st}");

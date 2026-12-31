@@ -4,6 +4,12 @@ All notable changes to `ZenMap` (`zmap`) are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.11] - 2026-12-31
+
+### Changed
+
+- **Hourly telemetry tick #1 (`slice` partial-symbol, Markdown-heading, multi-file scope, and symbol-list miss diagnostic):** Added zero-I/O word-subsequence and substring `DiskSym` resolution when a target file is explicitly named (`src/pipeline.py:stage` -> `def run_stage`), widened directory/multi-file unindexed member and assignment fallback to up to `32` scoped files, added Markdown `#` heading section slicing (`README.md:Quick Setup`) and schema/SQL declaration keywords (`model`, `message`, `service`, `rpc`, `table`, `view`, `procedure`), and emitted a compact 1-line `symbols in file:` diagnostic with `[start-end]` line spans on genuine `MissingSymInFile` misses (preserving `EXIT 1` and exact `--json` output) so coding agents never blind-guess a second time.
+
 ## [0.1.10] - 2026-12-31
 
 ### Changed
