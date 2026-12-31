@@ -209,6 +209,9 @@ impl<'a> ExtractCtx<'a> {
             end_ln,
             in_test,
         );
+        if let Some((op, _)) = params {
+            self.emit_pascal_type_refs(op, body_tok.min(n), sym_id, name_b, false, in_test);
+        }
         meta.clear();
         if let Some(cb) = cb_opt {
             if matches!(
@@ -304,6 +307,195 @@ impl<'a> ExtractCtx<'a> {
         }
         self.out.refs.push(ExtractedRef { name, qualifier, enclosing_sym, line, kind, flags });
     }
+
+    /// Emits deduplicated `RefKind::TypeRef` edges for domain `PascalCase` types referenced in
+    /// function/method parameter & return headers, struct/interface/class fields, and type aliases.
+    pub fn emit_pascal_type_refs(
+        &mut self,
+        start_tok: usize,
+        end_tok: usize,
+        enclosing_sym: u32,
+        self_name: &[u8],
+        enum_payload_only: bool,
+        in_test: bool,
+    ) {
+        let toks = &self.lex.toks;
+        let n = toks.len();
+        let end = end_tok.min(n);
+        let mut inner_depth = 0i32;
+        let mut emitted = 0usize;
+        for k in start_tok..end {
+            match toks[k].kind {
+                TKind::LParen | TKind::LBrace | TKind::LBrack => {
+                    inner_depth += 1;
+                    continue;
+                }
+                TKind::RParen | TKind::RBrace | TKind::RBrack => {
+                    inner_depth = (inner_depth - 1).max(0);
+                    continue;
+                }
+                TKind::Ident => {}
+                _ => continue,
+            }
+            if enum_payload_only && inner_depth == 0 {
+                continue;
+            }
+            let id = toks[k].slice(self.src);
+            if id.len() < 2
+                || !id[0].is_ascii_uppercase()
+                || !id.iter().any(u8::is_ascii_lowercase)
+                || id == self_name
+                || is_std_wrapper_type(id)
+            {
+                continue;
+            }
+            // Skip `field: Type` / `param?: Type` declaration names (preserving `Mod::Type`).
+            let next_is_single_colon = k + 1 < n
+                && toks[k + 1].kind == TKind::Colon
+                && !(k + 2 < n && toks[k + 2].kind == TKind::Colon);
+            let next_is_opt_colon = k + 2 < n
+                && toks[k + 1].slice(self.src) == b"?"
+                && toks[k + 2].kind == TKind::Colon;
+            if next_is_single_colon || next_is_opt_colon {
+                continue;
+            }
+            // In Go (`Pool *ConnPool`, `Req RequestDto`, `Items []ItemDto`), skip field/param names.
+            if self.lang == Lang::Go
+                && k + 1 < end
+                && (matches!(toks[k + 1].kind, TKind::Ident | TKind::Star | TKind::LBrack)
+                    || toks[k + 1].slice(self.src) == b"<-")
+            {
+                continue;
+            }
+            // In C/C++/Java/Solidity (`ConnPool* Pool)`), skip PascalCase variable names after types.
+            if matches!(self.lang, Lang::C | Lang::Cpp | Lang::Java | Lang::Solidity)
+                && k >= 1
+                && k + 1 < n
+                && matches!(
+                    toks[k + 1].kind,
+                    TKind::Comma | TKind::RParen | TKind::Semi | TKind::Eq
+                )
+                && (matches!(
+                    toks[k - 1].kind,
+                    TKind::Ident | TKind::Star | TKind::RAngle | TKind::RBrack
+                ) || toks[k - 1].slice(self.src) == b"&")
+            {
+                continue;
+            }
+            let (qual_b, extra_flags) =
+                if k >= 2 && toks[k - 1].kind == TKind::Dot && toks[k - 2].kind == TKind::Ident {
+                    (toks[k - 2].slice(self.src), 0)
+                } else if k >= 3
+                    && toks[k - 1].kind == TKind::Colon
+                    && toks[k - 2].kind == TKind::Colon
+                    && toks[k - 3].kind == TKind::Ident
+                {
+                    (toks[k - 3].slice(self.src), REF_FLAG_STATIC_PATH)
+                } else {
+                    (&b""[..], 0)
+                };
+            let ln = self.line(toks[k].off);
+            self.emit_ref_ex(id, qual_b, enclosing_sym, ln, RefKind::TypeRef, in_test, extra_flags);
+            emitted += 1;
+            if emitted >= 64 {
+                break;
+            }
+        }
+    }
+}
+
+fn is_std_wrapper_type(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"Option"
+            | b"Result"
+            | b"Vec"
+            | b"String"
+            | b"Box"
+            | b"Arc"
+            | b"Rc"
+            | b"Weak"
+            | b"Cow"
+            | b"Cell"
+            | b"RefCell"
+            | b"Mutex"
+            | b"RwLock"
+            | b"Pin"
+            | b"PhantomData"
+            | b"Path"
+            | b"PathBuf"
+            | b"OsStr"
+            | b"OsString"
+            | b"CStr"
+            | b"CString"
+            | b"HashMap"
+            | b"HashSet"
+            | b"BTreeMap"
+            | b"BTreeSet"
+            | b"VecDeque"
+            | b"Formatter"
+            | b"Duration"
+            | b"Instant"
+            | b"SystemTime"
+            | b"File"
+            | b"Promise"
+            | b"Array"
+            | b"ReadonlyArray"
+            | b"Record"
+            | b"Partial"
+            | b"Required"
+            | b"Readonly"
+            | b"Pick"
+            | b"Omit"
+            | b"Exclude"
+            | b"Extract"
+            | b"NonNullable"
+            | b"ReturnType"
+            | b"Parameters"
+            | b"Map"
+            | b"Set"
+            | b"WeakMap"
+            | b"WeakSet"
+            | b"Error"
+            | b"TypeError"
+            | b"RangeError"
+            | b"Date"
+            | b"RegExp"
+            | b"Uint8Array"
+            | b"Buffer"
+            | b"React"
+            | b"ReactNode"
+            | b"ReactElement"
+            | b"Optional"
+            | b"Union"
+            | b"Any"
+            | b"List"
+            | b"Dict"
+            | b"Tuple"
+            | b"Callable"
+            | b"Sequence"
+            | b"Iterable"
+            | b"Iterator"
+            | b"Mapping"
+            | b"MutableMapping"
+            | b"ClassVar"
+            | b"Final"
+            | b"Literal"
+            | b"Annotated"
+            | b"TypeVar"
+            | b"Generic"
+            | b"Protocol"
+            | b"Object"
+            | b"Integer"
+            | b"Long"
+            | b"Double"
+            | b"Float"
+            | b"Boolean"
+            | b"Character"
+            | b"Byte"
+            | b"Short"
+            | b"Void"
+    )
 }
 
 pub(in crate::scan) fn is_non_call_keyword(lang: Lang, kw: &[u8]) -> bool {
@@ -1456,7 +1648,7 @@ fn extract_rust(ctx: &mut ExtractCtx<'_>) {
                             }
                         }
                         let in_test_ty = in_test_scope || meta.cfg_test;
-                        ctx.emit_sym(
+                        let ty_sym_id = ctx.emit_sym(
                             tname,
                             cur_scope,
                             sig_start_off,
@@ -1470,6 +1662,16 @@ fn extract_rust(ctx: &mut ExtractCtx<'_>) {
                             end_ln,
                             in_test_ty,
                         );
+                        if matches!(kind, SymKind::Struct | SymKind::Union) {
+                            ctx.emit_pascal_type_refs(
+                                kw_idx + 2,
+                                next_i.min(n),
+                                ty_sym_id,
+                                tname,
+                                false,
+                                in_test_ty,
+                            );
+                        }
                         if let Some((ob, cb)) = enum_body {
                             let esp = ctx.out.push_bytes(tname);
                             emit_brace_enum_variants(
@@ -1479,6 +1681,14 @@ fn extract_rust(ctx: &mut ExtractCtx<'_>) {
                                 cb,
                                 false,
                                 SYM_FLAG_EXPORTED | (base_flags & SYM_FLAG_TEST),
+                                in_test_ty,
+                            );
+                            ctx.emit_pascal_type_refs(
+                                ob + 1,
+                                cb,
+                                ty_sym_id,
+                                tname,
+                                true,
                                 in_test_ty,
                             );
                         }
@@ -1658,6 +1868,25 @@ fn extract_rust(ctx: &mut ExtractCtx<'_>) {
                         } else {
                             u32::MAX
                         };
+                        if kind == SymKind::TypeAlias && name_idx + 1 < semi {
+                            ctx.emit_pascal_type_refs(
+                                name_idx + 1,
+                                semi,
+                                const_sym_id,
+                                cname,
+                                false,
+                                in_test_const,
+                            );
+                        } else if kind == SymKind::Constant && name_idx + 1 < p {
+                            ctx.emit_pascal_type_refs(
+                                name_idx + 1,
+                                p,
+                                const_sym_id,
+                                cname,
+                                false,
+                                in_test_const,
+                            );
+                        }
                         if p < semi {
                             locals.clear();
                             scan_body_calls(ctx, const_sym_id, p, semi, in_test_const, &mut locals);
@@ -1777,7 +2006,7 @@ fn parse_go_type_spec(
             next_pos += 1;
         }
     }
-    ctx.emit_sym(
+    let go_sym_id = ctx.emit_sym(
         tname,
         Span32::default(),
         sig_start,
@@ -1789,6 +2018,14 @@ fn parse_go_type_spec(
         attr_ln,
         decl_ln,
         end_ln,
+        false,
+    );
+    ctx.emit_pascal_type_refs(
+        (p + 1).min(limit),
+        next_pos.min(limit),
+        go_sym_id,
+        tname,
+        false,
         false,
     );
     meta.clear();

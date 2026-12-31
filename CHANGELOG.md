@@ -4,6 +4,14 @@ All notable changes to `ZenMap` (`zmap`) are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.7] - 2026-12-31
+
+### Changed
+
+- **Eliminated concurrent linked-worktree cache thrashing, swept obsolete-version cache artifacts, and expanded directory drift healing:** Raised the active scratch worktree pool (`MAX_SCRATCH_CACHE_BYTES` to `256 MiB` with a 5-minute active worktree grace window) so parallel coding agents in large linked worktrees (`/.cursor/worktrees/...`, `50+ MiB` `.zmi` each) never ping-pong evict one another; added zero-mmap header/trailer version probes in `prune_cache_dir` to sweep obsolete `.zmi` and `.zmp` files immediately after schema upgrades; and raised `is_index_fresh` directory-drift healing capacity (`32 -> 256` directories) for large monorepos.
+- **Polyglot signature, field, and type-annotation `TypeRef` indexing (`INDEX_VERSION = 6`, `ZMAPWTPA`):** Extracted deduplicated domain `PascalCase` type references across callable parameter/return headers, struct/interface/class fields, enum variant payloads, and type aliases across Rust, TypeScript/TSX, Python (including FastAPI route annotations and Pydantic/`@dataclass` fields), Go, C/C++, Java, and Solidity.
+- **Authoritative leaf proof for `refs --callers`/`--impls`, expanded `slice` selectors, and zero-PII miss-shape telemetry:** Reported an authoritative leaf result (`EXIT 0`) when `--callers` or `--impls` queries a defined symbol with zero matching sites (including noting test callers hidden by `--no-tests`); added LSP `line:0`, `startLine:startCol-endLine:endCol`, `file(line,col)`, space-separated `slice <file> Type::method`, direct/barrel-import cross-file `slice`, on-the-fly AST symbol slicing for gitignored workspace files, and directory `slice` support; split `src/query/` into focused `<60 KB` modules; and added zero-PII redacted `last_miss_hint` + `miss_slice_{file,sym,line}` counters to `stats.json`.
+
 ## [0.1.6] - 2026-12-31
 
 ### Changed

@@ -1,0 +1,1639 @@
+//! Transitive blast-radius (`impact`), surgical declaration/file/range extraction (`slice`),
+//! and PageRank-sorted file listing (`files`).
+
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    fmt::Write as _,
+    path::Path,
+};
+
+use crate::{
+    git::{WorkspaceInfo, git_dirty_paths},
+    index::format::{
+        DiskFile, DiskSym, FILE_FLAG_DIRTY, FILE_FLAG_TEST, IndexCorruptError, MappedIndex,
+    },
+    model::{
+        Lang, ParsedUnit, REF_FLAG_TEST, RefKind, SYM_FLAG_EXPORTED, SYM_FLAG_PROTOTYPE,
+        SYM_FLAG_REEXPORT, SYM_FLAG_TEST, SymKind,
+    },
+    query::{
+        OutlineOpts, disp, file_matches_lang, find_member_line_in_type_span, find_ranked_defs,
+        find_ranked_defs_ext, index_has_scope_prefix, is_conflicting_call_qualifier, jput,
+        parse_qualified_or_path_query, path_matches_filter, path_seg_match, push_json_str,
+        run_outline_ext, split_qualified_query, strip_raw_ident,
+    },
+    scan::{ScannerScratch, scan_source},
+    simd::{active_tier, build_line_offsets},
+    stats::SliceMissKind,
+    sys::{self, MAX_SOURCE_FILE_BYTES},
+};
+
+#[derive(Clone, Debug)]
+pub struct ImpactOpts {
+    pub target: Option<String>,
+    pub git_diff: bool,
+    pub max_depth: usize,
+    pub json: bool,
+}
+
+// ==================== 4. IMPACT ====================
+
+#[inline]
+pub(crate) fn rel_has_path_suffix(rel: &str, suffix: &str) -> bool {
+    rel.len() > suffix.len()
+        && rel.ends_with(suffix)
+        && rel.as_bytes()[rel.len() - suffix.len() - 1] == b'/'
+}
+
+pub(crate) fn normalize_user_rel_path(
+    ws_root: &Path,
+    work_dir: Option<&Path>,
+    raw: &str,
+) -> (String, Option<String>) {
+    if Path::new(raw).is_absolute() {
+        let abs = Path::new(raw)
+            .strip_prefix(ws_root)
+            .ok()
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                std::fs::canonicalize(raw)
+                    .ok()
+                    .and_then(|c| c.strip_prefix(ws_root).ok().map(Path::to_path_buf))
+            })
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|| raw.replace('\\', "/"));
+        return (abs, None);
+    }
+    let root_rel = raw.trim_start_matches("./").replace('\\', "/");
+    let wd_rel = work_dir.and_then(|wd| {
+        if let Ok(canon) = std::fs::canonicalize(wd.join(raw))
+            && let Ok(rel) = canon.strip_prefix(ws_root)
+        {
+            return Some(rel.to_string_lossy().replace('\\', "/"));
+        }
+        let canon_wd = std::fs::canonicalize(wd).ok()?;
+        let sub_s = canon_wd.strip_prefix(ws_root).ok()?.to_string_lossy().replace('\\', "/");
+        (!sub_s.is_empty()).then(|| format!("{}/{}", sub_s.trim_matches('/'), root_rel))
+    });
+    (root_rel, wd_rel)
+}
+
+fn wd_prefix_slash(ws_root: &Path, work_dir: Option<&Path>) -> Option<String> {
+    let canon = std::fs::canonicalize(work_dir?).ok()?;
+    let s = canon.strip_prefix(ws_root).ok()?.to_string_lossy().replace('\\', "/");
+    let trimmed = s.trim_matches('/');
+    (!trimmed.is_empty()).then(|| format!("{trimmed}/"))
+}
+
+pub(crate) fn normalize_query_for_ws(
+    ws_root: &Path,
+    idx: &MappedIndex,
+    work_dir: Option<&Path>,
+    q: &str,
+) -> String {
+    if let Some((fpart, rhs)) = parse_slice_spec(q)
+        && looks_like_file_path(fpart)
+    {
+        let is_dir_hint = fpart.ends_with('/') || fpart.ends_with('\\');
+        let (norm, wd_cand) = normalize_user_rel_path(ws_root, work_dir, fpart);
+        if let Some(ref wdc) = wd_cand {
+            let wdc_clean = wdc.trim_matches('/');
+            if !wdc_clean.is_empty() {
+                if idx.find_exact_file_id(wdc_clean).ok().flatten().is_some() {
+                    return format!("{wdc_clean}:{rhs}");
+                }
+                if let Ok(files) = idx.all_files() {
+                    let pfx = format!("{wdc_clean}/");
+                    if files
+                        .iter()
+                        .any(|df| idx.str_span(df.path).is_ok_and(|p| p.starts_with(&pfx)))
+                    {
+                        return format!("{wdc_clean}/:{rhs}");
+                    }
+                }
+            } else if work_dir.is_some_and(|wd| wd.join(fpart).exists()) {
+                return rhs.to_string();
+            }
+        }
+        let norm_clean = norm.trim_matches('/');
+        if norm_clean.is_empty() {
+            return rhs.to_string();
+        }
+        if is_dir_hint
+            && !norm_clean.contains('/')
+            && Lang::from_path(Path::new(norm_clean)).is_none()
+        {
+            return format!("{norm_clean}/:{rhs}");
+        }
+        return format!("{norm_clean}:{rhs}");
+    }
+    q.to_string()
+}
+
+pub(crate) fn looks_like_file_path(s: &str) -> bool {
+    s.contains('/') || s.contains('\\') || Lang::from_path(Path::new(s)).is_some()
+}
+
+pub(crate) fn resolve_query_file_ids(
+    ws_root: &Path,
+    idx: &MappedIndex,
+    work_dir: Option<&Path>,
+    raw: &str,
+) -> Result<Vec<u32>, IndexCorruptError> {
+    let (norm, wd_cand) = normalize_user_rel_path(ws_root, work_dir, raw);
+    let norm_clean = norm.trim_matches('/');
+    let wd_clean = wd_cand.as_deref().map(|s| s.trim_matches('/')).filter(|s| !s.is_empty());
+    if let Some(wdc) = wd_clean
+        && let Some(fid) = idx.find_exact_file_id(wdc)?
+    {
+        return Ok(vec![fid]);
+    }
+    if !norm_clean.is_empty()
+        && let Some(fid) = idx.find_exact_file_id(norm_clean)?
+    {
+        return Ok(vec![fid]);
+    }
+    if !looks_like_file_path(raw) {
+        return Ok(Vec::new());
+    }
+    let wd_pfx = wd_prefix_slash(ws_root, work_dir);
+    let (mut matched, mut fallback) = (Vec::new(), Vec::new());
+    for (fid, df) in idx.all_files()?.iter().enumerate() {
+        let rel = idx.str_span(df.path)?;
+        if !norm_clean.is_empty() && rel_has_path_suffix(rel, norm_clean) {
+            if wd_pfx.as_deref().is_some_and(|pfx| rel.starts_with(pfx)) {
+                matched.push(fid as u32);
+            } else {
+                fallback.push(fid as u32);
+            }
+        }
+    }
+    if !matched.is_empty() || !fallback.is_empty() {
+        return Ok(if matched.is_empty() { fallback } else { matched });
+    }
+    // Directory prefix resolution (e.g. `src/scan`, `src/`, or `scan/` from inside `src/`).
+    if Lang::from_path(Path::new(norm_clean)).is_none() {
+        let mut dir_hits = Vec::new();
+        if let Some(wdc) = wd_clean {
+            let pfx = format!("{wdc}/");
+            for (fid, df) in idx.all_files()?.iter().enumerate() {
+                if idx.str_span(df.path)?.starts_with(&pfx) {
+                    dir_hits.push(fid as u32);
+                }
+            }
+            if !dir_hits.is_empty() {
+                return Ok(dir_hits);
+            }
+        }
+        if !norm_clean.is_empty() {
+            for (fid, df) in idx.all_files()?.iter().enumerate() {
+                if path_matches_filter(idx.str_span(df.path)?, norm_clean) {
+                    dir_hits.push(fid as u32);
+                }
+            }
+            return Ok(dir_hits);
+        }
+    }
+    Ok(Vec::new())
+}
+
+fn seed_exported_syms_of_file(
+    idx: &MappedIndex,
+    fid: u32,
+    seed_files: &mut Vec<u32>,
+    seed_sym_names: &mut Vec<String>,
+) -> Result<(), IndexCorruptError> {
+    seed_files.push(fid);
+    let df = idx.file(fid)?;
+    for s in idx.file_syms(&df)? {
+        if (s.flags & SYM_FLAG_EXPORTED) != 0 {
+            let (sc, nm) = (idx.str_span(s.scope)?, idx.str_span(s.name)?);
+            seed_sym_names.push(if sc.is_empty() { nm.to_string() } else { format!("{sc}::{nm}") });
+        }
+    }
+    Ok(())
+}
+
+pub fn run_impact(
+    ws: &WorkspaceInfo,
+    idx: &MappedIndex,
+    opts: &ImpactOpts,
+    tty: bool,
+) -> Result<(String, bool), IndexCorruptError> {
+    run_impact_in_dir(ws, idx, opts, None, tty)
+}
+
+pub fn run_impact_in_dir(
+    ws: &WorkspaceInfo,
+    idx: &MappedIndex,
+    opts: &ImpactOpts,
+    work_dir: Option<&Path>,
+    tty: bool,
+) -> Result<(String, bool), IndexCorruptError> {
+    run_impact_in_dir_budget(ws, idx, opts, work_dir, None, tty)
+}
+
+pub(crate) fn run_impact_in_dir_budget(
+    ws: &WorkspaceInfo,
+    idx: &MappedIndex,
+    opts: &ImpactOpts,
+    work_dir: Option<&Path>,
+    token_budget: Option<usize>,
+    tty: bool,
+) -> Result<(String, bool), IndexCorruptError> {
+    let mut seed_files: Vec<u32> = Vec::new();
+    let mut seed_sym_names: Vec<String> = Vec::new();
+
+    if opts.git_diff {
+        for drel in &git_dirty_paths(ws) {
+            if let Some(fid) = idx.find_exact_file_id(drel)? {
+                seed_exported_syms_of_file(idx, fid, &mut seed_files, &mut seed_sym_names)?;
+            }
+        }
+    }
+
+    if let Some(raw_tgt) = &opts.target {
+        let norm_tgt = normalize_query_for_ws(&ws.root, idx, work_dir, raw_tgt);
+        let tgt = norm_tgt.as_str();
+        let matched_fids = resolve_query_file_ids(&ws.root, idx, work_dir, tgt)?;
+        if !matched_fids.is_empty() {
+            for fid in matched_fids {
+                seed_exported_syms_of_file(idx, fid, &mut seed_files, &mut seed_sym_names)?;
+            }
+        } else {
+            let defs = find_ranked_defs(idx, tgt)?;
+            if !defs.is_empty() {
+                let has_real_def = defs.iter().any(|d| (d.sym.flags & SYM_FLAG_REEXPORT) == 0);
+                for d in &defs {
+                    if !has_real_def || (d.sym.flags & SYM_FLAG_REEXPORT) == 0 {
+                        seed_files.push(d.sym.file_id);
+                    }
+                }
+                let (_, q_opt, bname) = parse_qualified_or_path_query(tgt);
+                let canon_name = strip_raw_ident(idx.str_span(defs[0].sym.name)?);
+                let use_name = if canon_name.is_empty() { bname } else { canon_name };
+                seed_sym_names.push(if let Some(q) = q_opt {
+                    format!("{q}::{use_name}")
+                } else {
+                    use_name.to_string()
+                });
+            } else {
+                let (_, q_opt, bname) = parse_qualified_or_path_query(tgt);
+                if q_opt.is_none() {
+                    let mut probe = Vec::new();
+                    idx.lookup_refs_by_name(bname, &mut probe)?;
+                    if !probe.is_empty() {
+                        seed_sym_names.push(bname.to_string());
+                    } else if !tgt.contains(':') {
+                        let dir_fids =
+                            resolve_query_file_ids(&ws.root, idx, work_dir, &format!("{tgt}/"))?;
+                        for fid in dir_fids {
+                            seed_exported_syms_of_file(
+                                idx,
+                                fid,
+                                &mut seed_files,
+                                &mut seed_sym_names,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    seed_files.sort_unstable();
+    seed_files.dedup();
+    seed_sym_names.sort_unstable();
+    seed_sym_names.dedup();
+
+    if seed_files.is_empty() && seed_sym_names.is_empty() {
+        const EMPTY_JSON: &str =
+            "{\"impacted_callers\":[],\"impacted_files\":[],\"reexports\":[],\"tests\":[]}\n";
+        if opts.git_diff && opts.target.is_none() {
+            let out = if opts.json {
+                EMPTY_JSON.to_string()
+            } else {
+                "No uncommitted git changes found.\n".to_string()
+            };
+            return Ok((out, true));
+        }
+        return Ok((if opts.json { EMPTY_JSON.to_string() } else { String::new() }, false));
+    }
+
+    // 1. Transitive caller BFS up to `opts.max_depth` (scope-aware so `Foo::new` never fans into `Bar::new`!)
+    let mut visited_syms: HashSet<(String, String)> = seed_sym_names
+        .iter()
+        .map(|s| {
+            let (q, b) = split_qualified_query(s);
+            (q.unwrap_or("").to_string(), b.to_string())
+        })
+        .collect();
+    let mut sym_q: VecDeque<(String, String, usize)> =
+        visited_syms.iter().map(|(sc, nm)| (sc.clone(), nm.clone(), 1)).collect();
+    let mut caller_hits: Vec<(usize, String, u32, String, bool)> = Vec::new();
+    let mut reexport_hits: Vec<(String, u32, String)> = Vec::new();
+    let mut reexport_files: Vec<(u32, usize)> = Vec::new();
+    let mut sym_lookup_cache: HashMap<String, (Vec<u32>, Vec<String>)> = HashMap::new();
+    let mut def_ids = Vec::with_capacity(8);
+
+    while let Some((req_scope, sym_name, depth)) = sym_q.pop_front() {
+        if depth > opts.max_depth {
+            continue;
+        }
+        if !sym_lookup_cache.contains_key(&sym_name) {
+            let mut rids = Vec::with_capacity(32);
+            idx.lookup_refs_by_name(&sym_name, &mut rids)?;
+            def_ids.clear();
+            idx.lookup_syms_by_name(&sym_name, &mut def_ids)?;
+            let mut scs: Vec<String> = Vec::with_capacity(def_ids.len());
+            for &dsid in &def_ids {
+                let ds = idx.sym(dsid)?;
+                if (ds.flags & SYM_FLAG_PROTOTYPE) == 0 {
+                    let dsc = idx.str_span(ds.scope)?;
+                    if !scs.iter().any(|x| x == dsc) {
+                        scs.push(dsc.to_string());
+                    }
+                }
+            }
+            sym_lookup_cache.insert(sym_name.clone(), (rids, scs));
+        }
+        let (rids, known_scopes) = sym_lookup_cache.get(&sym_name).unwrap();
+        let has_other_scope = !req_scope.is_empty() && known_scopes.iter().any(|s| s != &req_scope);
+        let is_ambiguous_method = !req_scope.is_empty()
+            && (has_other_scope
+                || matches!(sym_name.as_str(), "new" | "default" | "from" | "into" | "clone"));
+        for &rid in rids {
+            let r = idx.rref(rid)?;
+            let r_qual = idx.str_span(r.qualifier())?;
+            if !req_scope.is_empty() {
+                if matches!(r.ref_kind(), RefKind::Call | RefKind::TypeRef)
+                    && is_conflicting_call_qualifier(
+                        &sym_name,
+                        &req_scope,
+                        r_qual,
+                        r.flags(),
+                        known_scopes,
+                    )
+                {
+                    continue;
+                }
+                if r_qual.is_empty() && is_ambiguous_method {
+                    let same_scope = r.enclosing_sym != u32::MAX
+                        && idx.str_span(idx.sym(r.enclosing_sym)?.scope)? == req_scope;
+                    if !same_scope {
+                        continue;
+                    }
+                }
+            }
+            let f = idx.file(r.file_id)?;
+            let path = idx.str_span(f.path)?.to_string();
+            if r.ref_kind() == RefKind::ReExport {
+                reexport_hits.push((path, r.line(), sym_name.clone()));
+                reexport_files.push((r.file_id, depth));
+                continue;
+            }
+            let is_test = (r.flags() & REF_FLAG_TEST) != 0 || (f.flags & FILE_FLAG_TEST) != 0;
+            let (enc_scope, enc_name, disp_enc) = if r.enclosing_sym != u32::MAX {
+                let es = idx.sym(r.enclosing_sym)?;
+                let sc = idx.str_span(es.scope)?.to_string();
+                let nm = idx.str_span(es.name)?.to_string();
+                let d = if sc.is_empty() { nm.clone() } else { format!("{sc}.{nm}") };
+                (sc, nm, d)
+            } else {
+                (String::new(), "<module>".to_string(), "<module>".to_string())
+            };
+            caller_hits.push((depth, path, r.line(), disp_enc, is_test));
+            if !is_test
+                && enc_name != "<module>"
+                && depth < opts.max_depth
+                && visited_syms.insert((enc_scope.clone(), enc_name.clone()))
+            {
+                sym_q.push_back((enc_scope, enc_name, depth + 1));
+            }
+        }
+    }
+
+    // 2. Transitive reverse-importer file BFS up to `opts.max_depth` via O(log E) binary search
+    let mut file_depth: HashMap<u32, usize> = HashMap::new();
+    let mut fq: VecDeque<(u32, usize)> = VecDeque::new();
+    for &sf in &seed_files {
+        file_depth.insert(sf, 0);
+        fq.push_back((sf, 0));
+    }
+    for &(rfid, re_d) in &reexport_files {
+        if file_depth.get(&rfid).is_none_or(|&prev_d| re_d < prev_d) {
+            file_depth.insert(rfid, re_d);
+            if re_d < opts.max_depth {
+                fq.push_back((rfid, re_d));
+            }
+        }
+    }
+    while let Some((fid, d)) = fq.pop_front() {
+        if d >= opts.max_depth || file_depth.get(&fid).is_some_and(|&cur_d| d > cur_d) {
+            continue;
+        }
+        let next_d = d + 1;
+        for edge in idx.reverse_importers_of(fid)? {
+            if file_depth.get(&edge.from_file).is_none_or(|&prev_d| next_d < prev_d) {
+                file_depth.insert(edge.from_file, next_d);
+                fq.push_back((edge.from_file, next_d));
+            }
+        }
+    }
+
+    let mut prod_files: Vec<(usize, &str)> = Vec::new();
+    let mut test_files: HashSet<String> = HashSet::new();
+    for (&fid, &d) in &file_depth {
+        if d == 0 {
+            continue;
+        }
+        let df = idx.file(fid)?;
+        let p = idx.str_span(df.path)?;
+        if (df.flags & FILE_FLAG_TEST) != 0 {
+            test_files.insert(p.to_string());
+        } else {
+            prod_files.push((d, p));
+        }
+    }
+    for (_, p, _, _, is_test) in &caller_hits {
+        if *is_test {
+            test_files.insert(p.clone());
+        }
+    }
+    prod_files.sort_unstable();
+    let mut sorted_tests: Vec<String> = test_files.into_iter().collect();
+    sorted_tests.sort_unstable();
+
+    caller_hits.sort_unstable_by(|a, b| {
+        a.1.cmp(&b.1)
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    caller_hits.dedup_by(|a, b| a.1 == b.1 && a.2 == b.2 && a.3 == b.3);
+    caller_hits.sort_unstable_by(|a, b| {
+        a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2))
+    });
+    reexport_hits.sort_unstable();
+    reexport_hits.dedup();
+    caller_hits.retain(|c| !c.4);
+
+    let mut omitted_impact = 0usize;
+    if let Some(b) = token_budget {
+        let mut rem_items = if b == 0 { 0usize } else { (b / 10).max(1) };
+        let take_cap = |len: usize, rem: &mut usize| -> usize {
+            let n = len.min(*rem);
+            *rem -= n;
+            n
+        };
+        let total_before =
+            caller_hits.len() + reexport_hits.len() + prod_files.len() + sorted_tests.len();
+        let nc = take_cap(caller_hits.len(), &mut rem_items);
+        caller_hits.truncate(nc);
+        let nr = take_cap(reexport_hits.len(), &mut rem_items);
+        reexport_hits.truncate(nr);
+        let nf = take_cap(prod_files.len(), &mut rem_items);
+        prod_files.truncate(nf);
+        let nt = take_cap(sorted_tests.len(), &mut rem_items);
+        sorted_tests.truncate(nt);
+        omitted_impact = total_before.saturating_sub(nc + nr + nf + nt);
+    }
+
+    if opts.json {
+        let mut out = String::with_capacity(512);
+        out.push_str("{\"impacted_callers\":[");
+        for (i, (hop, p, ln, fn_n, _)) in caller_hits.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            jput!(
+                &mut out,
+                ["{{\"hop\":{hop},\"path\":"],
+                (p),
+                [",\"line\":{ln},\"symbol\":"],
+                (fn_n),
+                "}"
+            );
+        }
+        out.push_str("],\"impacted_files\":[");
+        for (i, (hop, p)) in prod_files.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            jput!(&mut out, ["{{\"hop\":{hop},\"path\":"], (p), "}");
+        }
+        out.push_str("],\"reexports\":[");
+        for (i, (p, ln, sym)) in reexport_hits.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            jput!(&mut out, "{\"path\":", (p), [",\"line\":{ln},\"symbol\":"], (sym), "}");
+        }
+        out.push_str("],\"tests\":[");
+        for (i, tp) in sorted_tests.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            push_json_str(&mut out, tp);
+        }
+        out.push_str("]}\n");
+        return Ok((out, true));
+    }
+
+    let mut out = String::with_capacity(512);
+    if !caller_hits.is_empty() {
+        let _ = writeln!(out, "Transitive Callers ({}):", caller_hits.len());
+        for (hop, p, ln, fn_n, _) in &caller_hits {
+            let _ = writeln!(out, "  [hop {hop}] {}:{ln}\t{}", disp(p, tty), disp(fn_n, tty));
+        }
+    }
+    if !reexport_hits.is_empty() {
+        let _ = writeln!(out, "Affected Re-exports ({}):", reexport_hits.len());
+        for (p, ln, sym) in &reexport_hits {
+            let _ = writeln!(out, "  {}:{ln}\texports {}", disp(p, tty), disp(sym, tty));
+        }
+    }
+    if !prod_files.is_empty() {
+        let _ = writeln!(out, "Downstream Dependent Files ({}):", prod_files.len());
+        for (hop, p) in &prod_files {
+            let _ = writeln!(out, "  [hop {hop}] {}", disp(p, tty));
+        }
+    }
+    if !sorted_tests.is_empty() {
+        let _ = writeln!(out, "Downstream Tests ({}):", sorted_tests.len());
+        for tp in &sorted_tests {
+            let _ = writeln!(out, "  {}", disp(tp, tty));
+        }
+    }
+    if omitted_impact > 0 {
+        let _ = writeln!(out, "  ... {omitted_impact} more impact entries omitted (--budget)");
+    }
+    if out.is_empty() {
+        out.push_str("No downstream callers or importers found (leaf target).\n");
+    }
+    Ok((out, true))
+}
+
+// ==================== 5. SLICE ====================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SliceLineSel {
+    Single(u32),
+    Range(u32, u32),
+    ZeroInvalid,
+}
+
+#[inline]
+fn strip_line_prefix(s: &str) -> &str {
+    if s.starts_with(['L', 'l']) && s.as_bytes().get(1).is_some_and(u8::is_ascii_digit) {
+        &s[1..]
+    } else {
+        s
+    }
+}
+
+#[inline]
+fn parse_line_endpoint_ignoring_col(s: &str) -> Option<u32> {
+    let t = strip_line_prefix(s.trim());
+    if let Ok(n) = t.parse::<u32>() {
+        return Some(n);
+    }
+    let (ln_s, col_s) = t.split_once(':')?;
+    let ln = strip_line_prefix(ln_s).parse::<u32>().ok()?;
+    let _col = col_s.parse::<u32>().ok()?;
+    Some(ln)
+}
+
+pub(crate) fn parse_line_selector(sel: &str) -> Option<SliceLineSel> {
+    let t = sel.trim().trim_end_matches(':');
+    if let Ok(n) = strip_line_prefix(t).parse::<u32>() {
+        return Some(if n == 0 { SliceLineSel::ZeroInvalid } else { SliceLineSel::Single(n) });
+    }
+    if let Some((a, b)) = t
+        .split_once("..=")
+        .or_else(|| t.split_once(".."))
+        .or_else(|| t.split_once('-'))
+        .or_else(|| t.split_once(','))
+        && let (Some(la), Some(lb)) =
+            (parse_line_endpoint_ignoring_col(a), parse_line_endpoint_ignoring_col(b))
+    {
+        return Some(if la == 0 || lb == 0 {
+            SliceLineSel::ZeroInvalid
+        } else {
+            SliceLineSel::Range(la, lb.max(la))
+        });
+    }
+    if let Some((a, b)) = t.split_once('+')
+        && let (Ok(la), Ok(cnt)) =
+            (strip_line_prefix(a).parse::<u32>(), strip_line_prefix(b).parse::<u32>())
+    {
+        return Some(if la == 0 {
+            SliceLineSel::ZeroInvalid
+        } else {
+            SliceLineSel::Range(la, la.saturating_add(cnt))
+        });
+    }
+    if let Some((a, b)) = t.split_once(':') {
+        let b_head = b.split(':').next().unwrap_or(b);
+        if let (Ok(la), Ok(lb)) =
+            (strip_line_prefix(a).parse::<u32>(), strip_line_prefix(b_head).parse::<u32>())
+        {
+            return Some(if la == 0 {
+                SliceLineSel::ZeroInvalid
+            } else if lb == 0 || lb < la {
+                // `file:42:0` (0-indexed LSP column) or `file:120:15` (`line:col` where `col < line`)
+                SliceLineSel::Single(la)
+            } else {
+                SliceLineSel::Range(la, lb)
+            });
+        }
+    }
+    None
+}
+
+pub fn parse_slice_spec(spec: &str) -> Option<(&str, &str)> {
+    // Split at the FIRST `:` after any Windows drive prefix (`C:\foo\bar.rs:Sym`), so
+    // `src/lib.rs:Type::method` and `src/lib.rs::Type::method` preserve `Type::method` intact!
+    // Also supports GitHub/editor `file#L10-L20`, `<citing_code>` `start:end:file`, and `file(42,10)`.
+    let b = spec.as_bytes();
+    let start = if b.len() >= 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && matches!(b[2], b'/' | b'\\')
+    {
+        3
+    } else {
+        0
+    };
+    if let Some(rel_colon) = spec[start..].find(':') {
+        let colon_pos = start + rel_colon;
+        let file_part = &spec[..colon_pos];
+        let sel = spec[colon_pos + 1..].trim_start_matches(':');
+        // Support `<citing_code>` `startLine:endLine:filepath` & `line:filepath` syntax!
+        if start == 0 && strip_line_prefix(file_part).parse::<u32>().is_ok() {
+            if let Some(c2) = sel.find(':') {
+                let mid = &sel[..c2];
+                let tail_file = &sel[c2 + 1..];
+                if strip_line_prefix(mid).parse::<u32>().is_ok() && looks_like_file_path(tail_file)
+                {
+                    let rng_end = colon_pos + 1 + c2;
+                    return Some((tail_file, &spec[..rng_end]));
+                }
+            }
+            if looks_like_file_path(sel) {
+                return Some((sel, file_part));
+            }
+        }
+        return (!file_part.is_empty() && !sel.is_empty()).then_some((file_part, sel));
+    }
+    // Support `path/to/file.py(42)` and `path/to/file.cs(42,10)` stack-trace / MSBuild selectors!
+    if spec.ends_with(')')
+        && let Some(lp) = spec.rfind('(')
+        && lp > start
+    {
+        let file_part = &spec[..lp];
+        let inner = &spec[lp + 1..spec.len() - 1];
+        let line_tok = inner.split(',').next().unwrap_or(inner).trim();
+        if (looks_like_file_path(file_part) || file_part.contains('.'))
+            && strip_line_prefix(line_tok).parse::<u32>().is_ok()
+        {
+            return Some((file_part, line_tok));
+        }
+    }
+    let last_sep_end = spec[start..].rfind(['/', '\\']).map_or(start, |p| start + p + 1);
+    let hash_pos = spec.rfind('#')?;
+    if hash_pos <= last_sep_end {
+        return None;
+    }
+    let file_part = &spec[..hash_pos];
+    let sel = &spec[hash_pos + 1..];
+    if file_part.is_empty()
+        || sel.is_empty()
+        || file_part == "r"
+        || (!looks_like_file_path(file_part)
+            && !file_part.contains('.')
+            && parse_line_selector(sel).is_none())
+    {
+        return None;
+    }
+    Some((file_part, sel))
+}
+
+fn slice_miss(json: bool, kind: SliceMissKind) -> (String, bool, Option<SliceMissKind>) {
+    (if json { "{\"found\":false}\n".to_string() } else { String::new() }, false, Some(kind))
+}
+
+fn resolve_existing_rel_path(
+    ws_root: &Path,
+    rh: &sys::RootDirHandle,
+    work_dir: Option<&Path>,
+    raw: &str,
+) -> Option<String> {
+    let (norm, wd_cand) = normalize_user_rel_path(ws_root, work_dir, raw);
+    if let Some(wdc) = wd_cand
+        && !wdc.is_empty()
+        && !sys::is_invalid_rel_path(&wdc)
+        && rh.stat_rel_nofollow(&wdc).is_ok_and(|m| m.is_reg && !m.is_symlink)
+    {
+        return Some(wdc);
+    }
+    if !norm.is_empty()
+        && !sys::is_invalid_rel_path(&norm)
+        && rh.stat_rel_nofollow(&norm).is_ok_and(|m| m.is_reg && !m.is_symlink)
+    {
+        return Some(norm);
+    }
+    None
+}
+
+fn resolve_existing_dir_rel_path(
+    ws_root: &Path,
+    rh: &sys::RootDirHandle,
+    work_dir: Option<&Path>,
+    raw: &str,
+) -> Option<String> {
+    let (norm, wd_cand) = normalize_user_rel_path(ws_root, work_dir, raw);
+    for cand in [wd_cand.as_deref(), Some(norm.as_str())] {
+        let Some(c) = cand.map(|s| s.trim_matches('/')).filter(|s| !s.is_empty()) else { continue };
+        if !sys::is_invalid_rel_path(c)
+            && rh.stat_rel_nofollow(c).is_ok_and(|m| m.is_dir && !m.is_symlink)
+        {
+            return Some(c.to_string());
+        }
+    }
+    None
+}
+
+fn find_best_sym_across_fids(
+    idx: &MappedIndex,
+    fids: &[u32],
+    selector: &str,
+    exact_case: bool,
+) -> Result<Option<(u32, usize)>, IndexCorruptError> {
+    let (q_scope, q_name) = split_qualified_query(selector);
+    let mut best: Option<(u32, usize, i32)> = None;
+    for &fid in fids {
+        let df = idx.file(fid)?;
+        let rel_path = idx.str_span(df.path)?;
+        let syms = idx.file_syms(&df)?;
+        for (si, s) in syms.iter().enumerate() {
+            let s_name = strip_raw_ident(idx.str_span(s.name)?);
+            let name_ok =
+                if exact_case { s_name == q_name } else { s_name.eq_ignore_ascii_case(q_name) };
+            if !name_ok {
+                continue;
+            }
+            let mut scope_bonus = 0i32;
+            if let Some(qs) = q_scope {
+                let sc = strip_raw_ident(idx.str_span(s.scope)?);
+                if sc == qs {
+                    scope_bonus = 1000;
+                } else if sc.eq_ignore_ascii_case(qs)
+                    || (sc.is_empty() && path_seg_match(rel_path, qs))
+                {
+                    scope_bonus = 400;
+                } else {
+                    continue;
+                }
+            }
+            let mut score = s.rank_score as i32 + scope_bonus;
+            if (s.flags & SYM_FLAG_PROTOTYPE) == 0 {
+                score += 10_000;
+            }
+            if (s.flags & SYM_FLAG_REEXPORT) == 0 {
+                score += 5_000;
+            }
+            if (s.flags & SYM_FLAG_TEST) == 0 {
+                score += 250;
+            }
+            if best.is_none_or(|(_, _, bs)| score > bs) {
+                best = Some((fid, si, score));
+            }
+        }
+    }
+    Ok(best.map(|(fid, si, _)| (fid, si)))
+}
+
+pub fn run_slice(
+    ws: &WorkspaceInfo,
+    idx: &MappedIndex,
+    spec: &str,
+    json: bool,
+    tty: bool,
+) -> Result<(String, bool), IndexCorruptError> {
+    run_slice_in_dir(ws, idx, spec, None, json, tty)
+}
+
+pub fn run_slice_in_dir(
+    ws: &WorkspaceInfo,
+    idx: &MappedIndex,
+    spec: &str,
+    work_dir: Option<&Path>,
+    json: bool,
+    tty: bool,
+) -> Result<(String, bool), IndexCorruptError> {
+    run_slice_in_dir_padded(ws, idx, spec, work_dir, 0, 0, json, tty)
+}
+
+fn file_references_sym(
+    idx: &MappedIndex,
+    fids: &[u32],
+    selector: &str,
+) -> Result<bool, IndexCorruptError> {
+    let (_, q_name) = split_qualified_query(selector);
+    if q_name.is_empty() {
+        return Ok(false);
+    }
+    for &fid in fids {
+        let df = idx.file(fid)?;
+        for r in idx.file_refs(&df)? {
+            if strip_raw_ident(idx.str_span(r.name())?) == q_name {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Checks whether any file in `fids` directly imports `def_fid` (or imports a 1-hop barrel file
+/// that re-exports `def_fid`), so `zmap slice routes.py:InvoiceRequest` resolves even when
+/// `InvoiceRequest` is only imported at the top of `routes.py`!
+fn file_imports_def_file(
+    idx: &MappedIndex,
+    fids: &[u32],
+    def_fid: u32,
+) -> Result<bool, IndexCorruptError> {
+    let edges = idx.reverse_importers_of(def_fid)?;
+    if edges.iter().any(|e| fids.contains(&e.from_file)) {
+        return Ok(true);
+    }
+    if edges.len() <= 32 {
+        for e in edges {
+            let hop2 = idx.reverse_importers_of(e.from_file)?;
+            if hop2.iter().any(|e2| fids.contains(&e2.from_file)) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Scans an existing non-indexed (e.g. gitignored or generated) workspace source file on the fly
+/// in `<0.1 ms` so `zmap slice scratch_eval.py:run_trial` resolves exact symbol spans!
+fn try_slice_non_indexed_symbol(
+    rh: &sys::RootDirHandle,
+    rel_path: &str,
+    selector: &str,
+) -> Option<(u32, u32)> {
+    let lang = Lang::from_path_bytes(rel_path.as_bytes())?;
+    let (q_scope, q_name) = split_qualified_query(selector);
+    if q_name.is_empty() {
+        return None;
+    }
+    let mut src_buf = Vec::new();
+    if rh.read_rel_bounded_into(rel_path, MAX_SOURCE_FILE_BYTES, &mut src_buf).is_err()
+        || src_buf.is_empty()
+    {
+        return None;
+    }
+    let mut scratch = ScannerScratch::new();
+    let mut unit = ParsedUnit::default();
+    if !scan_source(&src_buf, lang, rel_path, &mut scratch, &mut unit) {
+        return None;
+    }
+    for exact in [true, false] {
+        let mut best: Option<(u32, u32, i32)> = None;
+        for s in &unit.syms {
+            let nm = strip_raw_ident(unit.str_at(s.name));
+            let ok = if exact { nm == q_name } else { nm.eq_ignore_ascii_case(q_name) };
+            if !ok {
+                continue;
+            }
+            let mut bonus = 0i32;
+            if let Some(qs) = q_scope {
+                let sc = strip_raw_ident(unit.str_at(s.scope));
+                if sc == qs {
+                    bonus = 1000;
+                } else if sc.eq_ignore_ascii_case(qs)
+                    || (sc.is_empty() && path_seg_match(rel_path, qs))
+                {
+                    bonus = 400;
+                } else {
+                    continue;
+                }
+            }
+            let score = bonus + if (s.flags & SYM_FLAG_PROTOTYPE) == 0 { 5000 } else { 0 };
+            if best.is_none_or(|(_, _, bs)| score > bs) {
+                best = Some((s.attr_start_line, s.end_line, score));
+            }
+        }
+        if let Some((s_ln, e_ln, _)) = best {
+            return Some((s_ln, e_ln));
+        }
+    }
+    None
+}
+
+fn try_resolve_member_slice(
+    rh: &sys::RootDirHandle,
+    idx: &MappedIndex,
+    fids_opt: Option<&[u32]>,
+    query: &str,
+) -> Result<Option<(u32, usize, u32, u32)>, IndexCorruptError> {
+    let (path_opt, Some(ty_name), member) = parse_qualified_or_path_query(query) else {
+        return Ok(None);
+    };
+    if member.is_empty() {
+        return Ok(None);
+    }
+    let ty_q =
+        if let Some(pf) = path_opt { format!("{pf}:{ty_name}") } else { ty_name.to_string() };
+    let mut ty_defs = find_ranked_defs_ext(idx, &ty_q, false)?;
+    if ty_defs.is_empty() {
+        ty_defs = find_ranked_defs_ext(idx, &ty_q, true)?;
+    }
+    let mut src_buf = Vec::new();
+    let mut line_offs = Vec::new();
+    for d in ty_defs {
+        if let Some(fids) = fids_opt
+            && !fids.contains(&d.sym.file_id)
+        {
+            continue;
+        }
+        if !matches!(
+            d.sym.sym_kind(),
+            SymKind::Struct
+                | SymKind::Class
+                | SymKind::Interface
+                | SymKind::Trait
+                | SymKind::Enum
+                | SymKind::Union
+                | SymKind::Contract
+                | SymKind::Table
+        ) {
+            continue;
+        }
+        let rel = idx.str_span(d.file.path)?;
+        if rh.read_rel_bounded_into(rel, MAX_SOURCE_FILE_BYTES, &mut src_buf).is_err()
+            || src_buf.is_empty()
+        {
+            continue;
+        }
+        build_line_offsets(&src_buf, active_tier(), &mut line_offs);
+        if line_offs.is_empty() {
+            continue;
+        }
+        let actual_lines = if src_buf.ends_with(b"\n") && line_offs.len() > 1 {
+            (line_offs.len() - 1) as u32
+        } else {
+            line_offs.len() as u32
+        };
+        if let Some((fld_ln, _)) = find_member_line_in_type_span(
+            &src_buf,
+            &line_offs,
+            d.sym.decl_line,
+            d.sym.end_line,
+            actual_lines,
+            member,
+        ) {
+            let (s_ln, e_ln) = if d.sym.end_line.saturating_sub(d.sym.attr_start_line) > 60 {
+                (
+                    fld_ln.saturating_sub(12).max(d.sym.attr_start_line),
+                    fld_ln.saturating_add(18).min(d.sym.end_line),
+                )
+            } else {
+                (d.sym.attr_start_line, d.sym.end_line)
+            };
+            let local_si = (d.sym_id - d.file.sym_start) as usize;
+            return Ok(Some((d.sym.file_id, local_si, s_ln, e_ln)));
+        }
+    }
+    Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_slice_in_dir_padded(
+    ws: &WorkspaceInfo,
+    idx: &MappedIndex,
+    spec: &str,
+    work_dir: Option<&Path>,
+    pad_before: u32,
+    pad_after: u32,
+    json: bool,
+    tty: bool,
+) -> Result<(String, bool), IndexCorruptError> {
+    run_slice_in_dir_budget(ws, idx, spec, work_dir, pad_before, pad_after, None, json, tty)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_slice_in_dir_budget(
+    ws: &WorkspaceInfo,
+    idx: &MappedIndex,
+    spec: &str,
+    work_dir: Option<&Path>,
+    pad_before: u32,
+    pad_after: u32,
+    token_budget: Option<usize>,
+    json: bool,
+    tty: bool,
+) -> Result<(String, bool), IndexCorruptError> {
+    run_slice_in_dir_budget_with_miss(
+        ws,
+        idx,
+        spec,
+        work_dir,
+        pad_before,
+        pad_after,
+        token_budget,
+        json,
+        tty,
+    )
+    .map(|(s, ok, _)| (s, ok))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_slice_in_dir_budget_with_miss(
+    ws: &WorkspaceInfo,
+    idx: &MappedIndex,
+    spec: &str,
+    work_dir: Option<&Path>,
+    pad_before: u32,
+    pad_after: u32,
+    token_budget: Option<usize>,
+    json: bool,
+    tty: bool,
+) -> Result<(String, bool, Option<SliceMissKind>), IndexCorruptError> {
+    let rh = sys::RootDirHandle::open(&ws.root);
+    let parsed_spec = parse_slice_spec(spec);
+
+    enum ResolvedSlice<'a> {
+        Indexed {
+            df: DiskFile,
+            rel_path: &'a str,
+            syms: &'a [DiskSym],
+            matched_sym_idx: Option<usize>,
+            start_ln: u32,
+            end_ln: u32,
+            explicit_line_req: Option<u32>,
+        },
+        NonIndexed {
+            rel_path: String,
+            start_ln: u32,
+            end_ln: u32,
+            explicit_line_req: Option<u32>,
+        },
+    }
+
+    let mut target_slice: Option<ResolvedSlice<'_>> = None;
+
+    if let Some((raw_file, selector)) = parsed_spec {
+        let fids = resolve_query_file_ids(&ws.root, idx, work_dir, raw_file)?;
+        if !fids.is_empty() {
+            let allow_line_sel = fids.len() == 1
+                || Lang::from_path(Path::new(raw_file.trim_end_matches('/'))).is_some();
+            match parse_line_selector(selector) {
+                Some(SliceLineSel::ZeroInvalid) => {
+                    return Ok(slice_miss(json, SliceMissKind::OutOfBoundsLine));
+                }
+                Some(_) if !allow_line_sel => {
+                    return Ok(slice_miss(json, SliceMissKind::OutOfBoundsLine));
+                }
+                Some(SliceLineSel::Single(line_no)) => {
+                    let df = idx.file(fids[0])?;
+                    let rel_path = idx.str_span(df.path)?;
+                    let syms = idx.file_syms(&df)?;
+                    let mut best: Option<(usize, u32)> = None;
+                    for (si, s) in syms.iter().enumerate() {
+                        if line_no >= s.attr_start_line && line_no <= s.end_line {
+                            let span = s.end_line.saturating_sub(s.attr_start_line);
+                            if best.is_none_or(|(_, bspan)| span <= bspan) {
+                                best = Some((si, span));
+                            }
+                        }
+                    }
+                    let (matched_sym_idx, start_ln, end_ln) = if let Some((si, _)) = best {
+                        (Some(si), syms[si].attr_start_line, syms[si].end_line)
+                    } else {
+                        (None, line_no.saturating_sub(5).max(1), line_no.saturating_add(20))
+                    };
+                    target_slice = Some(ResolvedSlice::Indexed {
+                        df,
+                        rel_path,
+                        syms,
+                        matched_sym_idx,
+                        start_ln,
+                        end_ln,
+                        explicit_line_req: Some(line_no),
+                    });
+                }
+                Some(SliceLineSel::Range(la, lb)) => {
+                    let df = idx.file(fids[0])?;
+                    let rel_path = idx.str_span(df.path)?;
+                    let syms = idx.file_syms(&df)?;
+                    target_slice = Some(ResolvedSlice::Indexed {
+                        df,
+                        rel_path,
+                        syms,
+                        matched_sym_idx: None,
+                        start_ln: la,
+                        end_ln: lb,
+                        explicit_line_req: Some(la),
+                    });
+                }
+                None => {
+                    let found = match find_best_sym_across_fids(idx, &fids, selector, true)? {
+                        Some(hit) => Some(hit),
+                        None => find_best_sym_across_fids(idx, &fids, selector, false)?,
+                    };
+                    if let Some((fid, si)) = found {
+                        let df = idx.file(fid)?;
+                        let rel_path = idx.str_span(df.path)?;
+                        let syms = idx.file_syms(&df)?;
+                        target_slice = Some(ResolvedSlice::Indexed {
+                            df,
+                            rel_path,
+                            syms,
+                            matched_sym_idx: Some(si),
+                            start_ln: syms[si].attr_start_line,
+                            end_ln: syms[si].end_line,
+                            explicit_line_req: None,
+                        });
+                    } else if let Some((fid, si, s_ln, e_ln)) =
+                        try_resolve_member_slice(&rh, idx, Some(&fids), selector)?
+                    {
+                        let df = idx.file(fid)?;
+                        let rel_path = idx.str_span(df.path)?;
+                        let syms = idx.file_syms(&df)?;
+                        target_slice = Some(ResolvedSlice::Indexed {
+                            df,
+                            rel_path,
+                            syms,
+                            matched_sym_idx: (si < syms.len()).then_some(si),
+                            start_ln: s_ln,
+                            end_ln: e_ln,
+                            explicit_line_req: None,
+                        });
+                    } else if let Some(dm) = find_ranked_defs(idx, selector)?.into_iter().next()
+                        && (file_references_sym(idx, &fids, selector)?
+                            || file_imports_def_file(idx, &fids, dm.sym.file_id)?)
+                    {
+                        let df = dm.file;
+                        let rel_path = idx.str_span(df.path)?;
+                        let syms = idx.file_syms(&df)?;
+                        let local_si = (dm.sym_id - df.sym_start) as usize;
+                        target_slice = Some(ResolvedSlice::Indexed {
+                            df,
+                            rel_path,
+                            syms,
+                            matched_sym_idx: (local_si < syms.len()).then_some(local_si),
+                            start_ln: dm.sym.attr_start_line,
+                            end_ln: dm.sym.end_line,
+                            explicit_line_req: None,
+                        });
+                    } else {
+                        return Ok(slice_miss(json, SliceMissKind::MissingSymInFile));
+                    }
+                }
+            }
+        } else if let Some(non_idx_rel) =
+            resolve_existing_rel_path(&ws.root, &rh, work_dir, raw_file)
+        {
+            match parse_line_selector(selector) {
+                Some(SliceLineSel::Range(la, lb)) => {
+                    target_slice = Some(ResolvedSlice::NonIndexed {
+                        rel_path: non_idx_rel,
+                        start_ln: la,
+                        end_ln: lb,
+                        explicit_line_req: Some(la),
+                    });
+                }
+                Some(SliceLineSel::Single(line_no)) => {
+                    target_slice = Some(ResolvedSlice::NonIndexed {
+                        rel_path: non_idx_rel,
+                        start_ln: line_no.saturating_sub(5).max(1),
+                        end_ln: line_no.saturating_add(20),
+                        explicit_line_req: Some(line_no),
+                    });
+                }
+                Some(SliceLineSel::ZeroInvalid) => {
+                    return Ok(slice_miss(json, SliceMissKind::OutOfBoundsLine));
+                }
+                None => {
+                    if let Some((s_ln, e_ln)) =
+                        try_slice_non_indexed_symbol(&rh, &non_idx_rel, selector)
+                    {
+                        target_slice = Some(ResolvedSlice::NonIndexed {
+                            rel_path: non_idx_rel,
+                            start_ln: s_ln,
+                            end_ln: e_ln,
+                            explicit_line_req: None,
+                        });
+                    } else {
+                        return Ok(slice_miss(json, SliceMissKind::MissingSymInFile));
+                    }
+                }
+            }
+        } else if looks_like_file_path(raw_file) || parse_line_selector(selector).is_some() {
+            return Ok(slice_miss(json, SliceMissKind::MissingFile));
+        }
+    }
+
+    let make_bare_file_slice =
+        |existing_rel: String| -> Result<ResolvedSlice<'_>, IndexCorruptError> {
+            if let Some(fid) = idx.find_exact_file_id(&existing_rel)? {
+                let df = idx.file(fid)?;
+                let rel_path = idx.str_span(df.path)?;
+                let syms = idx.file_syms(&df)?;
+                Ok(ResolvedSlice::Indexed {
+                    df,
+                    rel_path,
+                    syms,
+                    matched_sym_idx: None,
+                    start_ln: 1,
+                    end_ln: 200,
+                    explicit_line_req: None,
+                })
+            } else {
+                Ok(ResolvedSlice::NonIndexed {
+                    rel_path: existing_rel,
+                    start_ln: 1,
+                    end_ln: 200,
+                    explicit_line_req: None,
+                })
+            }
+        };
+
+    if target_slice.is_none() {
+        let explicit_path_hint = looks_like_file_path(spec) || spec.contains('.');
+        let known_src_ext = Lang::from_path_bytes(spec.as_bytes()).is_some();
+        if parsed_spec.is_none()
+            && explicit_path_hint
+            && let Some(existing_rel) = resolve_existing_rel_path(&ws.root, &rh, work_dir, spec)
+        {
+            target_slice = Some(make_bare_file_slice(existing_rel)?);
+        } else if parsed_spec.is_none()
+            && let Some(dir_rel) = resolve_existing_dir_rel_path(&ws.root, &rh, work_dir, spec)
+        {
+            // When an agent runs `zmap slice <dir>`, check barrel entry files first (`mod.rs`,
+            // `lib.rs`, `index.tsx`, `index.ts`, `index.js`, `__init__.py`) or emit a compact
+            // directory outline in text mode so directory targets succeed cleanly!
+            const BARRELS: [&str; 6] =
+                ["mod.rs", "lib.rs", "index.tsx", "index.ts", "index.js", "__init__.py"];
+            let mut barrel_fid = None;
+            for b in BARRELS {
+                let cand = format!("{dir_rel}/{b}");
+                if let Some(fid) = idx.find_exact_file_id(&cand)? {
+                    barrel_fid = Some(fid);
+                    break;
+                }
+            }
+            if !json && index_has_scope_prefix(idx, &dir_rel)? {
+                let (out_txt, _) = run_outline_ext(
+                    ws,
+                    idx,
+                    &OutlineOpts {
+                        scope_rel: dir_rel,
+                        max_depth: None,
+                        exported_only: false,
+                        token_budget: Some(token_budget.unwrap_or(1_200)),
+                        json: false,
+                    },
+                    false,
+                    u64::MAX,
+                    None,
+                    tty,
+                )?;
+                if !out_txt.is_empty() {
+                    return Ok((out_txt, true, None));
+                }
+            }
+            if let Some(fid) = barrel_fid {
+                let df = idx.file(fid)?;
+                let rel_path = idx.str_span(df.path)?;
+                let syms = idx.file_syms(&df)?;
+                target_slice = Some(ResolvedSlice::Indexed {
+                    df,
+                    rel_path,
+                    syms,
+                    matched_sym_idx: None,
+                    start_ln: 1,
+                    end_ln: 200,
+                    explicit_line_req: None,
+                });
+            }
+        } else if parsed_spec.is_none()
+            && (looks_like_file_path(spec) || known_src_ext)
+            && let Some(&fid) = resolve_query_file_ids(&ws.root, idx, work_dir, spec)?.first()
+        {
+            let df = idx.file(fid)?;
+            let rel_path = idx.str_span(df.path)?;
+            let syms = idx.file_syms(&df)?;
+            target_slice = Some(ResolvedSlice::Indexed {
+                df,
+                rel_path,
+                syms,
+                matched_sym_idx: None,
+                start_ln: 1,
+                end_ln: 200,
+                explicit_line_req: None,
+            });
+        }
+
+        if target_slice.is_none() {
+            if let Some(dm) = find_ranked_defs(idx, spec)?.into_iter().next() {
+                let df = dm.file;
+                let rel_path = idx.str_span(df.path)?;
+                let syms = idx.file_syms(&df)?;
+                let local_si = (dm.sym_id - df.sym_start) as usize;
+                target_slice = Some(ResolvedSlice::Indexed {
+                    df,
+                    rel_path,
+                    syms,
+                    matched_sym_idx: (local_si < syms.len()).then_some(local_si),
+                    start_ln: dm.sym.attr_start_line,
+                    end_ln: dm.sym.end_line,
+                    explicit_line_req: None,
+                });
+            } else if let Some((fid, si, s_ln, e_ln)) =
+                try_resolve_member_slice(&rh, idx, None, spec)?
+            {
+                let df = idx.file(fid)?;
+                let rel_path = idx.str_span(df.path)?;
+                let syms = idx.file_syms(&df)?;
+                target_slice = Some(ResolvedSlice::Indexed {
+                    df,
+                    rel_path,
+                    syms,
+                    matched_sym_idx: (si < syms.len()).then_some(si),
+                    start_ln: s_ln,
+                    end_ln: e_ln,
+                    explicit_line_req: None,
+                });
+            } else if parsed_spec.is_none()
+                && let Some(existing_rel) = resolve_existing_rel_path(&ws.root, &rh, work_dir, spec)
+            {
+                target_slice = Some(make_bare_file_slice(existing_rel)?);
+            } else if parsed_spec.is_none()
+                && let Some(&fid) = resolve_query_file_ids(&ws.root, idx, work_dir, spec)?.first()
+            {
+                let df = idx.file(fid)?;
+                let rel_path = idx.str_span(df.path)?;
+                let syms = idx.file_syms(&df)?;
+                target_slice = Some(ResolvedSlice::Indexed {
+                    df,
+                    rel_path,
+                    syms,
+                    matched_sym_idx: None,
+                    start_ln: 1,
+                    end_ln: 200,
+                    explicit_line_req: None,
+                });
+            } else {
+                let kind = if looks_like_file_path(spec) {
+                    SliceMissKind::MissingFile
+                } else {
+                    SliceMissKind::BareSym
+                };
+                return Ok(slice_miss(json, kind));
+            }
+        }
+    }
+
+    let Some(resolved) = target_slice else {
+        return Ok(slice_miss(json, SliceMissKind::BareSym));
+    };
+
+    let (rel_path_ref, start_ln, end_ln, explicit_line_req, is_non_indexed) = match &resolved {
+        ResolvedSlice::Indexed { rel_path, start_ln, end_ln, explicit_line_req, .. } => {
+            (*rel_path, *start_ln, *end_ln, *explicit_line_req, false)
+        }
+        ResolvedSlice::NonIndexed { rel_path, start_ln, end_ln, explicit_line_req } => {
+            (rel_path.as_str(), *start_ln, *end_ln, *explicit_line_req, true)
+        }
+    };
+
+    let mut src_buf = Vec::new();
+    if rh.read_rel_bounded_into(rel_path_ref, MAX_SOURCE_FILE_BYTES, &mut src_buf).is_err()
+        || src_buf.is_empty()
+        || (is_non_indexed && src_buf[..src_buf.len().min(8192)].contains(&0))
+    {
+        return Ok(slice_miss(json, SliceMissKind::MissingFile));
+    }
+    let mut line_offs = Vec::new();
+    build_line_offsets(&src_buf, active_tier(), &mut line_offs);
+    if line_offs.is_empty() {
+        return Ok(slice_miss(json, SliceMissKind::MissingFile));
+    }
+    let actual_lines = if src_buf.ends_with(b"\n") && line_offs.len() > 1 {
+        (line_offs.len() - 1) as u32
+    } else {
+        line_offs.len() as u32
+    };
+    if explicit_line_req.is_some_and(|req| req > actual_lines) {
+        return Ok(slice_miss(json, SliceMissKind::OutOfBoundsLine));
+    }
+    let s_ln = start_ln.saturating_sub(pad_before).max(1).clamp(1, actual_lines);
+    let mut e_ln = end_ln.saturating_add(pad_after).clamp(s_ln, actual_lines);
+    let mut omitted_slice_lines = 0usize;
+    if let Some(b) = token_budget
+        && b > 0
+    {
+        let total_lns = (e_ln - s_ln + 1) as usize;
+        let mut used = (rel_path_ref.len() / 3).max(4);
+        let mut keep = 0usize;
+        for ln in s_ln..=e_ln {
+            let bs = line_offs[(ln - 1) as usize] as usize;
+            let be = line_offs.get(ln as usize).map_or(src_buf.len(), |&o| o as usize);
+            let lt = ((be.saturating_sub(bs) + 8) * 2).div_ceil(7).max(2);
+            if keep > 0 && used + lt > b {
+                break;
+            }
+            used += lt;
+            keep += 1;
+        }
+        if keep > 0 && keep < total_lns {
+            omitted_slice_lines = total_lns - keep;
+            e_ln = s_ln + (keep as u32) - 1;
+        }
+    }
+    let byte_s = line_offs[(s_ln - 1) as usize] as usize;
+    let byte_e = line_offs.get(e_ln as usize).map_or(src_buf.len(), |&off| off as usize);
+    let raw_slice = String::from_utf8_lossy(&src_buf[byte_s..byte_e]);
+
+    let mut helper_stubs: Vec<(u32, SymKind, &str)> = Vec::new();
+    if omitted_slice_lines == 0
+        && let ResolvedSlice::Indexed { df, syms, matched_sym_idx: Some(si), .. } = &resolved
+    {
+        let global_sid = df.sym_start + (*si as u32);
+        let mut called_names: HashSet<&str> = HashSet::new();
+        for r in idx.file_refs(df)? {
+            if r.enclosing_sym == global_sid {
+                called_names.insert(idx.str_span(r.name())?);
+            }
+        }
+        for (oi, os) in syms.iter().enumerate() {
+            if oi != *si
+                && !(os.decl_line >= s_ln && os.end_line <= e_ln)
+                && called_names.contains(idx.str_span(os.name)?)
+            {
+                helper_stubs.push((os.decl_line, os.sym_kind(), idx.str_span(os.sig)?));
+            }
+        }
+    }
+
+    if json {
+        let mut out = String::with_capacity(raw_slice.len() + 256);
+        jput!(
+            &mut out,
+            "{\"path\":",
+            (rel_path_ref),
+            [",\"start_line\":{s_ln},\"end_line\":{e_ln},\"code\":"],
+            (raw_slice.as_ref()),
+            ",\"helper_stubs\":["
+        );
+        for (i, (ln, k, sig)) in helper_stubs.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            jput!(&mut out, ["{{\"line\":{ln},\"kind\":\"{}\",\"sig\":", k.label()], (sig), "}");
+        }
+        out.push_str("]}\n");
+        return Ok((out, true, None));
+    }
+
+    let mut out = String::with_capacity(raw_slice.len() + 256);
+    let _ = writeln!(out, "// {}:{}-{}", disp(rel_path_ref, tty), s_ln, e_ln);
+    for (idx_ln, line_str) in raw_slice.lines().enumerate() {
+        let ln_no = s_ln + (idx_ln as u32);
+        let _ = writeln!(out, "{ln_no:>4} | {}", disp(line_str, tty));
+    }
+    if omitted_slice_lines > 0 {
+        let _ = writeln!(out, "// ... {omitted_slice_lines} more lines omitted (--budget)");
+    }
+    if !helper_stubs.is_empty() {
+        out.push_str("\n// Same-file referenced helper signatures:\n");
+        for (ln, _, sig) in &helper_stubs {
+            let _ = writeln!(out, "//   line {ln}: {}", disp(sig, tty));
+        }
+    }
+    Ok((out, true, None))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_files(
+    ws: &WorkspaceInfo,
+    idx: &MappedIndex,
+    work_dir: Option<&Path>,
+    raw_scopes: &[String],
+    no_tests: bool,
+    lang_mask: u64,
+    ignore_case: bool,
+    limit: Option<usize>,
+    token_budget: Option<usize>,
+    json: bool,
+    tty: bool,
+) -> Result<(String, usize), IndexCorruptError> {
+    let mut norm_filters: Vec<String> = Vec::with_capacity(raw_scopes.len());
+    for rs in raw_scopes {
+        let t = rs.trim();
+        if t.is_empty() || t == "." || t == "./" {
+            continue;
+        }
+        let (norm, wd_cand) = normalize_user_rel_path(&ws.root, work_dir, t);
+        let chosen = if Path::new(t).is_absolute() || work_dir.is_some_and(|wd| wd.join(t).exists())
+        {
+            wd_cand.unwrap_or(norm)
+        } else {
+            norm
+        };
+        let clean = chosen.trim_matches('/').to_string();
+        if !clean.is_empty() {
+            norm_filters.push(if ignore_case { clean.to_ascii_lowercase() } else { clean });
+        }
+    }
+
+    let mut rows: Vec<(&str, DiskFile, u64)> = Vec::new();
+    let mut scoped_bytes = 0usize;
+    for df in idx.all_files()? {
+        if !file_matches_lang(df, lang_mask) || (no_tests && (df.flags & FILE_FLAG_TEST) != 0) {
+            continue;
+        }
+        let rel = idx.str_span(df.path)?;
+        if !norm_filters.is_empty() {
+            let matched = norm_filters.iter().any(|flt| {
+                if ignore_case {
+                    rel.to_ascii_lowercase().contains(flt.as_str())
+                } else {
+                    rel == flt.as_str()
+                        || rel.strip_prefix(flt.as_str()).is_some_and(|r| r.starts_with('/'))
+                        || path_matches_filter(rel, flt)
+                        || rel.contains(flt.as_str())
+                }
+            });
+            if !matched {
+                continue;
+            }
+        }
+        scoped_bytes = scoped_bytes.saturating_add(df.size as usize);
+        let diff_mult: u64 = if (df.flags & FILE_FLAG_DIRTY) != 0 { 300 } else { 100 };
+        let test_div: u64 = if (df.flags & FILE_FLAG_TEST) != 0 { 4 } else { 1 };
+        let prio = ((df.pagerank_milli as u64).max(50) * diff_mult) / test_div;
+        rows.push((rel, *df, prio));
+    }
+
+    rows.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(b.0)));
+    if let Some(lim) = limit {
+        rows.truncate(lim);
+    }
+    let mut omitted_files = 0usize;
+    if let Some(b) = token_budget {
+        let cap = if b == 0 { 0 } else { (b / 10).max(1) };
+        if rows.len() > cap {
+            omitted_files = rows.len() - cap;
+            rows.truncate(cap);
+        }
+    }
+
+    if json {
+        let mut out = String::with_capacity(rows.len() * 96 + 32);
+        out.push_str("{\"files\":[");
+        for (i, (rel, df, _)) in rows.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            jput!(
+                &mut out,
+                "{\"path\":",
+                (rel),
+                [
+                    ",\"lang\":\"{}\",\"symbols\":{},\"lines\":{},\"bytes\":{},\"pagerank\":{},\"dirty\":{},\"test\":{}}}",
+                    df.lang_enum().label(),
+                    df.sym_count,
+                    df.line_count,
+                    df.size,
+                    df.pagerank_milli,
+                    (df.flags & FILE_FLAG_DIRTY) != 0,
+                    (df.flags & FILE_FLAG_TEST) != 0
+                ]
+            );
+        }
+        out.push_str("]}\n");
+        return Ok((out, scoped_bytes));
+    }
+
+    let mut out = String::with_capacity(rows.len() * 64 + 16);
+    for (rel, df, _) in &rows {
+        let _ = writeln!(
+            out,
+            "{}\t({} syms, {} lines, {})",
+            disp(rel, tty),
+            df.sym_count,
+            df.line_count,
+            df.lang_enum().label()
+        );
+    }
+    if omitted_files > 0 {
+        let _ = writeln!(out, "// ... {omitted_files} more files omitted (--budget)");
+    }
+    Ok((out, scoped_bytes))
+}

@@ -14,13 +14,33 @@ pub(crate) enum CliErrCategory {
     Arg,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SliceMissKind {
+    MissingFile,
+    MissingSymInFile,
+    BareSym,
+    OutOfBoundsLine,
+}
+
+impl SliceMissKind {
+    #[inline]
+    pub(crate) const fn hint_tag(self) -> &'static str {
+        match self {
+            Self::MissingFile => "slice-missing-file",
+            Self::MissingSymInFile => "slice-missing-sym",
+            Self::BareSym => "slice-bare-sym",
+            Self::OutOfBoundsLine => "slice-oob-line",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum TelemetryKind {
     Outline,
     Def { found: bool, qualified: bool },
     Refs { found: bool, qualified: bool },
     Impact { found: bool },
-    Slice { found: bool },
+    Slice { found: bool, miss: Option<SliceMissKind> },
     CliError { cat: CliErrCategory },
     ShimCtags,
     ShimCtagsFallback,
@@ -83,7 +103,11 @@ pub struct StatsLedger {
     pub miss_refs: u64,
     pub miss_impact: u64,
     pub miss_slice: u64,
+    pub miss_slice_file: u64,
+    pub miss_slice_sym: u64,
+    pub miss_slice_line: u64,
     pub miss_qualified: u64,
+    pub last_miss_hint: String,
     pub shim_ctags: u64,
     pub shim_ctags_fb: u64,
     pub shim_readtags: u64,
@@ -173,6 +197,16 @@ pub(crate) fn sanitize_cli_err_hint(raw_hint: &str) -> String {
     }
 }
 
+fn sanitize_miss_hint(raw_hint: &str) -> String {
+    match raw_hint {
+        "def-bare" | "def-qual" | "refs-bare" | "refs-qual" | "impact-miss"
+        | "slice-missing-file" | "slice-missing-sym" | "slice-bare-sym" | "slice-oob-line" => {
+            raw_hint.to_string()
+        }
+        _ => String::new(),
+    }
+}
+
 fn format_ledger_json_inner(l: &StatsLedger, pad_to: Option<usize>) -> String {
     let direct_q = l.total_queries.saturating_sub(l.shim_queries);
     let safe_hint = if l.last_cli_err_hint.is_empty() {
@@ -180,10 +214,11 @@ fn format_ledger_json_inner(l: &StatsLedger, pad_to: Option<usize>) -> String {
     } else {
         sanitize_cli_err_hint(&l.last_cli_err_hint)
     };
-    let mut s = String::with_capacity(pad_to.unwrap_or(800));
+    let safe_miss = sanitize_miss_hint(&l.last_miss_hint);
+    let mut s = String::with_capacity(pad_to.unwrap_or(960));
     let _ = write!(
         s,
-        "{{\"telemetry_enabled\":{},\"total_queries\":{},\"direct_queries\":{},\"shim_queries\":{},\"warm_hits\":{},\"cold_builds\":{},\"worktree_pool_hits\":{},\"est_tokens_emitted\":{},\"est_tokens_saved\":{},\"total_elapsed_us\":{},\"direct_elapsed_us\":{},\"shim_elapsed_us\":{},\"cold_build_elapsed_us\":{},\"max_elapsed_us\":{},\"cmd_outline\":{},\"cmd_def\":{},\"cmd_refs\":{},\"cmd_impact\":{},\"cmd_slice\":{},\"cli_errors\":{},\"cli_err_subcmd\":{},\"cli_err_flag\":{},\"cli_err_arg\":{},\"last_cli_err_hint\":\"{}\",\"miss_def\":{},\"miss_refs\":{},\"miss_impact\":{},\"miss_slice\":{},\"miss_qualified\":{},\"shim_ctags\":{},\"shim_ctags_fb\":{},\"shim_readtags\":{},\"ag_narrowed_idx\":{},\"ag_narrowed_zrg\":{},\"ag_empty\":{},\"ag_small_files\":{},\"ag_fb_subcmd\":{},\"ag_fb_rewrite_cfg\":{},\"ag_fb_dollar_nolang\":{},\"ag_fb_over_cap\":{},\"ag_fb_no_anchor\":{},\"ag_fb_flag\":{}}}",
+        "{{\"telemetry_enabled\":{},\"total_queries\":{},\"direct_queries\":{},\"shim_queries\":{},\"warm_hits\":{},\"cold_builds\":{},\"worktree_pool_hits\":{},\"est_tokens_emitted\":{},\"est_tokens_saved\":{},\"total_elapsed_us\":{},\"direct_elapsed_us\":{},\"shim_elapsed_us\":{},\"cold_build_elapsed_us\":{},\"max_elapsed_us\":{},\"cmd_outline\":{},\"cmd_def\":{},\"cmd_refs\":{},\"cmd_impact\":{},\"cmd_slice\":{},\"cli_errors\":{},\"cli_err_subcmd\":{},\"cli_err_flag\":{},\"cli_err_arg\":{},\"last_cli_err_hint\":\"{}\",\"miss_def\":{},\"miss_refs\":{},\"miss_impact\":{},\"miss_slice\":{},\"miss_slice_file\":{},\"miss_slice_sym\":{},\"miss_slice_line\":{},\"miss_qualified\":{},\"last_miss_hint\":\"{}\",\"shim_ctags\":{},\"shim_ctags_fb\":{},\"shim_readtags\":{},\"ag_narrowed_idx\":{},\"ag_narrowed_zrg\":{},\"ag_empty\":{},\"ag_small_files\":{},\"ag_fb_subcmd\":{},\"ag_fb_rewrite_cfg\":{},\"ag_fb_dollar_nolang\":{},\"ag_fb_over_cap\":{},\"ag_fb_no_anchor\":{},\"ag_fb_flag\":{}}}",
         l.telemetry_enabled,
         l.total_queries,
         direct_q,
@@ -212,7 +247,11 @@ fn format_ledger_json_inner(l: &StatsLedger, pad_to: Option<usize>) -> String {
         l.miss_refs,
         l.miss_impact,
         l.miss_slice,
+        l.miss_slice_file,
+        l.miss_slice_sym,
+        l.miss_slice_line,
         l.miss_qualified,
+        safe_miss,
         l.shim_ctags,
         l.shim_ctags_fb,
         l.shim_readtags,
@@ -270,7 +309,11 @@ fn parse_ledger_bytes(raw: &[u8]) -> StatsLedger {
         miss_refs: parse_u64_field(raw, b"miss_refs"),
         miss_impact: parse_u64_field(raw, b"miss_impact"),
         miss_slice: parse_u64_field(raw, b"miss_slice"),
+        miss_slice_file: parse_u64_field(raw, b"miss_slice_file"),
+        miss_slice_sym: parse_u64_field(raw, b"miss_slice_sym"),
+        miss_slice_line: parse_u64_field(raw, b"miss_slice_line"),
         miss_qualified: parse_u64_field(raw, b"miss_qualified"),
+        last_miss_hint: sanitize_miss_hint(&parse_str_field(raw, b"last_miss_hint")),
         shim_ctags: parse_u64_field(raw, b"shim_ctags"),
         shim_ctags_fb: parse_u64_field(raw, b"shim_ctags_fb"),
         shim_readtags: parse_u64_field(raw, b"shim_readtags"),
@@ -488,6 +531,7 @@ fn maybe_record_query_inner(
                     if qualified {
                         l.miss_qualified = l.miss_qualified.saturating_add(1);
                     }
+                    l.last_miss_hint = if qualified { "def-qual" } else { "def-bare" }.to_string();
                 }
             }
             TelemetryKind::Refs { found, qualified } => {
@@ -497,18 +541,37 @@ fn maybe_record_query_inner(
                     if qualified {
                         l.miss_qualified = l.miss_qualified.saturating_add(1);
                     }
+                    l.last_miss_hint =
+                        if qualified { "refs-qual" } else { "refs-bare" }.to_string();
                 }
             }
             TelemetryKind::Impact { found } => {
                 l.cmd_impact = l.cmd_impact.saturating_add(1);
                 if !found {
                     l.miss_impact = l.miss_impact.saturating_add(1);
+                    l.last_miss_hint = "impact-miss".to_string();
                 }
             }
-            TelemetryKind::Slice { found } => {
+            TelemetryKind::Slice { found, miss } => {
                 l.cmd_slice = l.cmd_slice.saturating_add(1);
                 if !found {
                     l.miss_slice = l.miss_slice.saturating_add(1);
+                    if let Some(mk) = miss {
+                        match mk {
+                            SliceMissKind::MissingFile => {
+                                l.miss_slice_file = l.miss_slice_file.saturating_add(1);
+                            }
+                            SliceMissKind::MissingSymInFile | SliceMissKind::BareSym => {
+                                l.miss_slice_sym = l.miss_slice_sym.saturating_add(1);
+                            }
+                            SliceMissKind::OutOfBoundsLine => {
+                                l.miss_slice_line = l.miss_slice_line.saturating_add(1);
+                            }
+                        }
+                        l.last_miss_hint = mk.hint_tag().to_string();
+                    } else {
+                        l.last_miss_hint = "slice-bare-sym".to_string();
+                    }
                 }
             }
             TelemetryKind::CliError { .. } => {}

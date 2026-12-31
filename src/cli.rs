@@ -12,9 +12,10 @@ use crate::{
         rebuild_after_corruption,
     },
     query::{
-        ImpactOpts, OutlineExtra, OutlineOpts, RefsOpts, parse_kind_mask, parse_lang_mask,
-        resolve_outline_scopes, run_def_filtered_budget, run_files, run_impact_in_dir_budget,
-        run_outline_with_extra, run_refs_with_site_filter_budget, run_slice_in_dir_budget,
+        ImpactOpts, OutlineExtra, OutlineOpts, RefsOpts, looks_like_file_path, parse_kind_mask,
+        parse_lang_mask, parse_slice_spec, resolve_outline_scopes, run_def_filtered_budget,
+        run_files, run_impact_in_dir_budget, run_outline_with_extra,
+        run_refs_with_site_filter_budget_ext, run_slice_in_dir_budget_with_miss,
         try_find_enclosing_field_def,
     },
     self_update::{maybe_spawn_background_autoupdate, run_autoupdate_cli, run_update_cli},
@@ -109,9 +110,9 @@ where
 enum DirectCmd {
     Outline,
     Def { qualified: bool },
-    Refs { qualified: bool },
+    Refs { qualified: bool, sym_known: bool },
     Impact,
-    Slice,
+    Slice { miss: Option<crate::stats::SliceMissKind> },
 }
 
 fn finish_query(
@@ -127,9 +128,11 @@ fn finish_query(
             let tkind = match cmd {
                 DirectCmd::Outline => TelemetryKind::Outline,
                 DirectCmd::Def { qualified } => TelemetryKind::Def { found, qualified },
-                DirectCmd::Refs { qualified } => TelemetryKind::Refs { found, qualified },
+                DirectCmd::Refs { qualified, sym_known } => {
+                    TelemetryKind::Refs { found: found || sym_known, qualified }
+                }
                 DirectCmd::Impact => TelemetryKind::Impact { found },
-                DirectCmd::Slice => TelemetryKind::Slice { found },
+                DirectCmd::Slice { miss } => TelemetryKind::Slice { found, miss },
             };
             maybe_record_query(
                 &opened.cache_dir,
@@ -875,8 +878,21 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
         } else {
             l.cli_errors.to_string()
         };
+        let slice_miss_disp = if l.miss_slice > 0 {
+            format!(
+                "{} [file={}, sym={}, line={}]",
+                l.miss_slice, l.miss_slice_file, l.miss_slice_sym, l.miss_slice_line
+            )
+        } else {
+            "0".to_string()
+        };
+        let last_miss_disp = if l.last_miss_hint.is_empty() {
+            String::new()
+        } else {
+            format!(", last_miss={}", l.last_miss_hint)
+        };
         return write_stdout(&format!(
-            "ZenMap Local Stats (telemetry: {}):\n  Queries      : {} ({} direct, {} wrapper; {} warm, {} cold builds, {} worktree pool hits)\n  Direct mix   : outline={}, def={} (miss={}), refs={} (miss={}), impact={} (miss={}), slice={} (miss={}), cli_err={}, qual_miss={}\n  Wrapper mix  : ast-grep fast={} (idx={}, zrg={}, empty={}, <=2f={}), ast-grep passthrough={} (subcmd={}, rw/cfg={}, $={}, >cap={}, no_anc={}, flag={}), ctags={} (fb={}), readtags={}\n  Tokens saved : ~{} est. tokens ({} emitted)\n  Total time   : {:.2} ms (direct {:.2} ms, wrapper {:.2} ms, cold {:.2} ms, max {:.2} ms)\n",
+            "ZenMap Local Stats (telemetry: {}):\n  Queries      : {} ({} direct, {} wrapper; {} warm, {} cold builds, {} worktree pool hits)\n  Direct mix   : outline={}, def={} (miss={}), refs={} (miss={}), impact={} (miss={}), slice={} (miss={}), cli_err={}, qual_miss={}{}\n  Wrapper mix  : ast-grep fast={} (idx={}, zrg={}, empty={}, <=2f={}), ast-grep passthrough={} (subcmd={}, rw/cfg={}, $={}, >cap={}, no_anc={}, flag={}), ctags={} (fb={}), readtags={}\n  Tokens saved : ~{} est. tokens ({} emitted)\n  Total time   : {:.2} ms (direct {:.2} ms, wrapper {:.2} ms, cold {:.2} ms, max {:.2} ms)\n",
             if l.telemetry_enabled { "on" } else { "off" },
             l.total_queries,
             direct_q,
@@ -892,9 +908,10 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
             l.cmd_impact,
             l.miss_impact,
             l.cmd_slice,
-            l.miss_slice,
+            slice_miss_disp,
             cli_err_disp,
             l.miss_qualified,
+            last_miss_disp,
             ag_fast,
             l.ag_narrowed_idx,
             l.ag_narrowed_zrg,
@@ -1649,7 +1666,9 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                         || sym.contains('/')
                 });
             let est_raw = 32_768usize.saturating_mul(syms.len()).min(131_072);
+            let mut refs_sym_known = false;
             let res = execute_with_recovery(&target_dir, force_rebuild, |ws, idx| {
+                refs_sym_known = false;
                 if syms.len() == 1 {
                     let opts = RefsOpts {
                         symbol: crate::query::normalize_query_for_ws(
@@ -1663,7 +1682,7 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                         no_tests,
                         json,
                     };
-                    return run_refs_with_site_filter_budget(
+                    let (s, ok, kn) = run_refs_with_site_filter_budget_ext(
                         idx,
                         &opts,
                         site_filter.as_deref(),
@@ -1672,7 +1691,9 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                         limit,
                         token_budget,
                         tty,
-                    );
+                    )?;
+                    refs_sym_known = kn;
+                    return Ok((s, ok));
                 }
                 let mut any_found = false;
                 if json {
@@ -1693,7 +1714,7 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                             no_tests,
                             json: true,
                         };
-                        let (s, ok) = run_refs_with_site_filter_budget(
+                        let (s, ok, kn) = run_refs_with_site_filter_budget_ext(
                             idx,
                             &opts,
                             site_filter.as_deref(),
@@ -1703,6 +1724,7 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                             token_budget,
                             tty,
                         )?;
+                        refs_sym_known |= kn;
                         any_found |= ok;
                         merged.push_str(s.trim_end());
                     }
@@ -1723,7 +1745,7 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                             no_tests,
                             json: false,
                         };
-                        let (s, ok) = run_refs_with_site_filter_budget(
+                        let (s, ok, kn) = run_refs_with_site_filter_budget_ext(
                             idx,
                             &opts,
                             site_filter.as_deref(),
@@ -1733,7 +1755,8 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                             token_budget,
                             tty,
                         )?;
-                        if ok && !s.is_empty() {
+                        refs_sym_known |= kn;
+                        if !s.is_empty() {
                             if !combined.is_empty() {
                                 combined.push('\n');
                             }
@@ -1741,13 +1764,19 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                             combined.push_str(&sys::sanitize_tty_str(sym, tty));
                             combined.push_str(" ===\n");
                             combined.push_str(&s);
-                            any_found = true;
                         }
+                        any_found |= ok;
                     }
                     Ok((combined, any_found))
                 }
             });
-            finish_query(res, est_raw, false, t0, DirectCmd::Refs { qualified })
+            finish_query(
+                res,
+                est_raw,
+                false,
+                t0,
+                DirectCmd::Refs { qualified, sym_known: refs_sym_known },
+            )
         }
         "impact" | "blast" | "deps" | "dependents" => {
             let mut target: Option<String> = None;
@@ -2011,12 +2040,12 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                 {
                     Some(format!("{}:{}-{}", pos_args[0], pos_args[1], pos_args[2]))
                 } else if pos_args.len() == 2
-                    && !pos_args[1].contains(':')
-                    && !pos_args[1].contains('#')
                     && !pos_args[1].contains('/')
                     && !pos_args[1].contains('\\')
                     && !work_dir.join(pos_args[1]).exists()
                     && crate::model::Lang::from_path_bytes(pos_args[1].as_bytes()).is_none()
+                    && !parse_slice_spec(pos_args[1])
+                        .is_some_and(|(fp, _)| looks_like_file_path(fp) || fp.contains('.'))
                 {
                     Some(format!("{}:{}", pos_args[0], pos_args[1]))
                 } else {
@@ -2096,9 +2125,11 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                 }
             }
             let est_raw = 24_576usize.saturating_mul(specs.len()).min(131_072);
+            let mut slice_miss_kind: Option<crate::stats::SliceMissKind> = None;
             let res = execute_with_recovery(&target_dir, force_rebuild, |ws, idx| {
+                slice_miss_kind = None;
                 if specs.len() == 1 {
-                    return run_slice_in_dir_budget(
+                    let (s, ok, mk) = run_slice_in_dir_budget_with_miss(
                         ws,
                         idx,
                         specs[0],
@@ -2108,7 +2139,9 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                         token_budget,
                         json,
                         tty,
-                    );
+                    )?;
+                    slice_miss_kind = mk;
+                    return Ok((s, ok));
                 }
                 let mut any_found = false;
                 if json {
@@ -2117,7 +2150,7 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                         if i > 0 {
                             merged.push(',');
                         }
-                        let (s, ok) = run_slice_in_dir_budget(
+                        let (s, ok, mk) = run_slice_in_dir_budget_with_miss(
                             ws,
                             idx,
                             sp,
@@ -2128,6 +2161,9 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                             true,
                             tty,
                         )?;
+                        if mk.is_some() && slice_miss_kind.is_none() {
+                            slice_miss_kind = mk;
+                        }
                         any_found |= ok;
                         merged.push_str(s.trim_end());
                     }
@@ -2136,7 +2172,7 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                 } else {
                     let mut combined = String::new();
                     for &sp in specs {
-                        let (s, ok) = run_slice_in_dir_budget(
+                        let (s, ok, mk) = run_slice_in_dir_budget_with_miss(
                             ws,
                             idx,
                             sp,
@@ -2147,6 +2183,9 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                             false,
                             tty,
                         )?;
+                        if mk.is_some() && slice_miss_kind.is_none() {
+                            slice_miss_kind = mk;
+                        }
                         if ok && !s.is_empty() {
                             if !combined.is_empty() && !combined.ends_with("\n\n") {
                                 combined.push('\n');
@@ -2158,7 +2197,7 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                     Ok((combined, any_found))
                 }
             });
-            finish_query(res, est_raw, false, t0, DirectCmd::Slice)
+            finish_query(res, est_raw, false, t0, DirectCmd::Slice { miss: slice_miss_kind })
         }
         "files" | "ls" | "list-files" => {
             let mut scope_args: Vec<String> = Vec::new();

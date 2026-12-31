@@ -929,3 +929,175 @@ fn v016_telemetry_driven_budgets_enums_refs_slices_and_ast_grep_scan() {
     let st = fs::read_to_string(cache.join("stats.json")).unwrap();
     assert!(st.contains("\"cli_errors\":0,"), "unexpected cli_errors in ledger: {st}");
 }
+
+#[test]
+fn v017_worktree_cache_typeref_and_slice_ergonomics() {
+    let dir = TestScratchDir::new("v017_telemetry");
+    let ws = dir.path().join("ws");
+    let cache = dir.path().join("cache");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::write(ws.join(".gitignore"), "ignored_eval.py\n").unwrap();
+
+    fs::write(
+        ws.join("src/schemas.py"),
+        "class InvoicePayload:\n    amount_cents: int\n\nclass InvoiceReceipt:\n    ok: bool\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("src/api.py"),
+        "from .schemas import InvoicePayload, InvoiceReceipt\n\nclass OrderBundle:\n    invoice: InvoicePayload\n\nasync def settle_invoice(payload: InvoicePayload) -> InvoiceReceipt:\n    return None\n\ndef unused_leaf_fn() -> int:\n    return 7\n\ndef helper_for_tests() -> int:\n    return 9\n\ndef test_calls_helper() -> None:\n    helper_for_tests()\n",
+    )
+    .unwrap();
+    fs::write(ws.join("src/reexport_only.py"), "from .schemas import InvoicePayload\nx = 1\n")
+        .unwrap();
+    fs::write(
+        ws.join("ignored_eval.py"),
+        "def eval_entry(seed: int) -> int:\n    return seed + 1\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("src/ui.tsx"),
+        "export interface BadgeSpec {\n  label: string;\n}\nexport interface CardProps {\n  badge: BadgeSpec;\n}\nexport type AnyBanner = BadgeSpec | Error;\nexport const renderHero = (spec: BadgeSpec): void => {};\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("src/engine.rs"),
+        "pub struct RuntimeConfig {\n    pub workers: usize,\n}\npub struct EngineFault {\n    pub code: u32,\n}\npub struct EngineState {\n    pub cfg: RuntimeConfig,\n}\npub enum EventMsg {\n    Failed { fault: EngineFault },\n}\nimpl EngineState {\n    pub fn new(cfg: RuntimeConfig) -> Result<Self, EngineFault> {\n        Ok(Self { cfg })\n    }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("src/svc.go"),
+        "package svc\ntype ConnPool struct { Max int }\ntype Service struct { Pool *ConnPool }\nfunc OpenService(Req *ConnPool) *Service { return nil }\n",
+    )
+    .unwrap();
+
+    let _ = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .current_dir(&ws)
+        .args(["--telemetry", "on"])
+        .output()
+        .unwrap();
+
+    // 1. Polyglot signature, field, & annotation TypeRefs (FastAPI/Pydantic, TS interface/type/arrow, Rust struct/enum-payload, Go)
+    for (sym, expected_callers) in [
+        ("InvoicePayload", &["OrderBundle", "settle_invoice"][..]),
+        ("BadgeSpec", &["CardProps", "AnyBanner", "renderHero"][..]),
+        ("RuntimeConfig", &["EngineState", "new"][..]),
+        ("EngineFault", &["EventMsg", "new"][..]),
+        ("ConnPool", &["Service", "OpenService"][..]),
+    ] {
+        let out = Command::new(zmap_bin())
+            .env("ZMAP_CACHE_DIR", &cache)
+            .current_dir(&ws)
+            .args(["refs", sym, "--callers"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "refs {sym} failed: {:?}", out);
+        let s = String::from_utf8_lossy(&out.stdout);
+        for exp in expected_callers {
+            assert!(s.contains(exp), "refs {sym} missing caller {exp}; got:\n{s}");
+        }
+    }
+
+    // 2. Authoritative leaf proof for `refs --callers` & `--no-tests` vs true unknown miss
+    let leaf = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .current_dir(&ws)
+        .args(["refs", "unused_leaf_fn", "--callers"])
+        .output()
+        .unwrap();
+    assert_eq!(leaf.status.code(), Some(1), "0 callers keeps standard Unix exit 1");
+    assert!(String::from_utf8_lossy(&leaf.stdout).contains("No callers found for unused_leaf_fn"));
+
+    let hidden = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .current_dir(&ws)
+        .args(["refs", "helper_for_tests", "--callers", "--no-tests"])
+        .output()
+        .unwrap();
+    assert_eq!(hidden.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&hidden.stdout).contains("hidden by --no-tests"));
+
+    let st_after_leaf = fs::read_to_string(cache.join("stats.json")).unwrap();
+    assert!(
+        st_after_leaf.contains("\"miss_refs\":0,"),
+        "defined leaf symbol must not pollute miss_refs: {st_after_leaf}"
+    );
+
+    let unknown = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .current_dir(&ws)
+        .args(["refs", "totally_unknown_symbol_xyz", "--callers"])
+        .output()
+        .unwrap();
+    assert_eq!(unknown.status.code(), Some(1));
+    assert!(unknown.stdout.is_empty());
+
+    // 3. `slice` LSP `line:0`, `line:col-line:col`, `file(line,col)`, space-separated `Type::method`,
+    // direct-import cross-file `slice`, gitignored AST `slice`, and directory `slice`!
+    for args in [
+        &["slice", "src/api.py:6:0"][..],
+        &["slice", "src/api.py:3:1-7:10"][..],
+        &["slice", "src/api.py(6,4)"][..],
+        &["slice", "src/engine.rs", "EngineState::new"][..],
+        &["slice", "src/reexport_only.py:InvoicePayload"][..],
+        &["slice", "ignored_eval.py:eval_entry"][..],
+        &["slice", "src"][..],
+    ] {
+        let sl = Command::new(zmap_bin())
+            .env("ZMAP_CACHE_DIR", &cache)
+            .current_dir(&ws)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            sl.status.success() && !sl.stdout.is_empty(),
+            "slice {:?} failed: stdout={} stderr={}",
+            args,
+            String::from_utf8_lossy(&sl.stdout),
+            String::from_utf8_lossy(&sl.stderr)
+        );
+    }
+
+    // 4. Obsolete-version `.zmi` & `.zmp` sweep during `prune_cache_dir(PruneExpired)`!
+    let obs_zmi = cache.join("ws_deadbeef0000000000000001.zmi");
+    let obs_zmp = cache.join("wtpool_deadbeef0000000000000001.zmp");
+    let mut fake_zmi = vec![0u8; 4096 + 224];
+    fake_zmi[0..8].copy_from_slice(b"ZMAPIDX1");
+    fake_zmi[4096..4104].copy_from_slice(b"ZMAPIDX1");
+    fake_zmi[4104..4108].copy_from_slice(&4u32.to_le_bytes()); // old INDEX_VERSION = 4
+    fs::write(&obs_zmi, &fake_zmi).unwrap();
+    let mut fake_zmp = vec![0u8; 64];
+    fake_zmp[0..8].copy_from_slice(b"ZMAPWTP9"); // old POOL_MAGIC
+    fs::write(&obs_zmp, &fake_zmp).unwrap();
+    // Backdate mtimes by 30 seconds so `stem_age > 5` triggers obsolete-schema sweep.
+    let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(30);
+    fs::File::options()
+        .write(true)
+        .open(&obs_zmi)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(old_time))
+        .unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&obs_zmp)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(old_time))
+        .unwrap();
+
+    let sum = zenmap::index::prune_cache_dir(&cache, zenmap::index::CachePruneMode::PruneExpired)
+        .unwrap();
+    assert!(sum.removed_files >= 2, "expected obsolete .zmi + .zmp to be swept: {sum:?}");
+    assert!(!obs_zmi.exists() && !obs_zmp.exists());
+
+    // 5. Verify zero-PII `last_miss_hint` telemetry
+    let _ = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .current_dir(&ws)
+        .args(["slice", "src/missing_secret_file.py:10"])
+        .output()
+        .unwrap();
+    let st = fs::read_to_string(cache.join("stats.json")).unwrap();
+    assert!(st.contains("\"last_miss_hint\":\"slice-missing-file\""), "ledger: {st}");
+    assert!(!st.contains("missing_secret_file"), "PII leaked into stats.json: {st}");
+}

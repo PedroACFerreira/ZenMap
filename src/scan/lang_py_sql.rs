@@ -370,6 +370,7 @@ pub(in crate::scan) fn extract_python(
     let toks = &ctx.lex.toks;
     let n = toks.len();
     let mut scopes = ScopeStack::new();
+    let mut class_sym_ids: Vec<(usize, u32)> = Vec::new();
     let mut meta = PendingMeta::default();
     let mut locals = LocalSet::new();
     let mut top_locals = LocalSet::new();
@@ -379,8 +380,12 @@ pub(in crate::scan) fn extract_python(
         while scopes.last().is_some_and(|s| i >= s.close_tok) {
             scopes.pop();
         }
+        while class_sym_ids.last().is_some_and(|&(ct, _)| i >= ct) {
+            class_sym_ids.pop();
+        }
         let cur_class =
             scopes.iter().rev().find(|s| s.is_type_body).map(|s| s.name).unwrap_or_default();
+        let cur_class_sym_id = class_sym_ids.last().map_or(u32::MAX, |&(_, sid)| sid);
         let t = toks[i];
 
         match t.kind {
@@ -522,6 +527,14 @@ pub(in crate::scan) fn extract_python(
                         end_ln,
                         is_test,
                     );
+                    ctx.emit_pascal_type_refs(
+                        def_idx + 2,
+                        colon_idx.unwrap_or(q),
+                        sym_id,
+                        fname,
+                        false,
+                        is_test,
+                    );
                     if let Some((ob, cb)) = body {
                         locals.clear();
                         if let Some((op, cp)) = params {
@@ -596,7 +609,7 @@ pub(in crate::scan) fn extract_python(
                             inspect_py_suite(&mut ctx, q, decl_ln);
                         let sp =
                             if indented { ctx.out.push_bytes(cname) } else { Span32::default() };
-                        ctx.emit_sym(
+                        let class_sym_id = ctx.emit_sym(
                             cname,
                             cur_class,
                             t.off,
@@ -619,6 +632,7 @@ pub(in crate::scan) fn extract_python(
                                 is_type_body: true,
                                 members_exported: is_enum_c,
                             });
+                            class_sym_ids.push((cb, class_sym_id));
                             i = ob + 1;
                         } else {
                             i = (cb + 1).min(n);
@@ -650,7 +664,7 @@ pub(in crate::scan) fn extract_python(
                         let sig_end = toks[sig_last].off + toks[sig_last].len as u32;
                         let is_priv = tname.starts_with(b"_")
                             && !(tname.starts_with(b"__") && tname.ends_with(b"__"));
-                        ctx.emit_sym(
+                        let alias_sym_id = ctx.emit_sym(
                             tname,
                             cur_class,
                             t.off,
@@ -662,6 +676,14 @@ pub(in crate::scan) fn extract_python(
                             attr_ln,
                             decl_ln,
                             end_ln,
+                            false,
+                        );
+                        ctx.emit_pascal_type_refs(
+                            eq_p + 1,
+                            stmt_end,
+                            alias_sym_id,
+                            tname,
+                            false,
                             false,
                         );
                         if scopes.is_empty() {
@@ -766,7 +788,7 @@ pub(in crate::scan) fn extract_python(
                             let rhs_start = eq_opt.map_or(ann_end, |e| e + 1);
                             let (stmt_end, end_ln) =
                                 skip_py_logical_stmt(&mut ctx, rhs_start, decl_ln);
-                            if let Some(sym_kind) = emit_kind {
+                            let field_sym_id = if let Some(sym_kind) = emit_kind {
                                 let sig_last =
                                     eq_opt.map_or(ann_end.saturating_sub(1), |e| e - 1).max(i);
                                 let sig_end = toks[sig_last].off + toks[sig_last].len as u32;
@@ -787,9 +809,34 @@ pub(in crate::scan) fn extract_python(
                                     decl_ln,
                                     end_ln,
                                     false,
+                                )
+                            } else {
+                                if !in_class_body {
+                                    top_locals.push(fnv1a_64(kw));
+                                }
+                                if in_class_body { cur_class_sym_id } else { u32::MAX }
+                            };
+                            if is_colon && ann_end > i + 2 {
+                                ctx.emit_pascal_type_refs(
+                                    i + 2,
+                                    ann_end,
+                                    field_sym_id,
+                                    kw,
+                                    false,
+                                    scopes.last().is_some_and(|s| s.is_test_mod),
                                 );
-                            } else if !in_class_body {
-                                top_locals.push(fnv1a_64(kw));
+                            }
+                            if emit_kind == Some(SymKind::TypeAlias)
+                                && let Some(eq_i) = eq_opt
+                            {
+                                ctx.emit_pascal_type_refs(
+                                    eq_i + 1,
+                                    stmt_end,
+                                    field_sym_id,
+                                    kw,
+                                    false,
+                                    false,
+                                );
                             }
                             if in_class_body {
                                 locals.clear();

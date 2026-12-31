@@ -2,7 +2,7 @@
 
 use std::{
     fs::File,
-    io::{self, BufWriter, Write},
+    io::{self, BufWriter, Read, Seek, SeekFrom, Write},
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -16,7 +16,7 @@ use crate::{
 };
 
 pub const INDEX_MAGIC: &[u8; 8] = b"ZMAPIDX1";
-pub const INDEX_VERSION: u32 = 5;
+pub const INDEX_VERSION: u32 = 6;
 pub const PAGE_SIZE: usize = 4096;
 
 #[cfg(target_endian = "little")]
@@ -229,6 +229,23 @@ pub struct IndexTrailer {
 }
 
 pub const TRAILER_BYTES: usize = 224;
+
+/// Zero-mmap 16-byte trailer header probe used by `prune_cache_dir` to sweep obsolete `.zmi`
+/// artifacts left behind by earlier `INDEX_VERSION` or architecture builds.
+pub fn is_current_zmi_file(path: &Path) -> bool {
+    let Ok((mut f, meta)) = sys::open_private_cache_readonly(path) else { return false };
+    if meta.size < (PAGE_SIZE + TRAILER_BYTES) as u64 {
+        return false;
+    }
+    let tr_off = meta.size - (TRAILER_BYTES as u64);
+    let mut hdr = [0u8; 16];
+    if f.seek(SeekFrom::Start(tr_off)).is_err() || f.read_exact(&mut hdr).is_err() {
+        return false;
+    }
+    &hdr[0..8] == INDEX_MAGIC
+        && sys::le_u32(&hdr, 8) == INDEX_VERSION
+        && sys::le_u32(&hdr, 12) == ARCH_TAG
+}
 
 pub fn encode_trailer(t: &IndexTrailer, key: &AuthKey) -> [u8; TRAILER_BYTES] {
     let mut b = [0u8; TRAILER_BYTES];

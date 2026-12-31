@@ -854,7 +854,7 @@ pub(in crate::scan) fn extract_ts_js(ctx: &mut ExtractCtx<'_>) {
                             let cb = ctx.lex.close_of(q).unwrap_or(q);
                             let end_ln = ctx.line(toks[cb].off);
                             let sp = ctx.out.push_bytes(cname);
-                            ctx.emit_sym(
+                            let ty_sym_id = ctx.emit_sym(
                                 cname, cur_scope, sig_start, sig_end, meta.doc, meta.route, kind,
                                 flags, attr_ln, decl_ln, end_ln, false,
                             );
@@ -876,6 +876,15 @@ pub(in crate::scan) fn extract_ts_js(ctx: &mut ExtractCtx<'_>) {
                                         cb,
                                         false,
                                         SYM_FLAG_EXPORTED,
+                                        false,
+                                    );
+                                } else if kind == SymKind::Interface {
+                                    ctx.emit_pascal_type_refs(
+                                        q + 1,
+                                        cb,
+                                        ty_sym_id,
+                                        cname,
+                                        false,
                                         false,
                                     );
                                 }
@@ -916,7 +925,7 @@ pub(in crate::scan) fn extract_ts_js(ctx: &mut ExtractCtx<'_>) {
                         let end_ln = ctx.line(toks[end_tok].off);
                         let sig_last = eq_pos.map(|e| e - 1).unwrap_or(p + 1);
                         let sig_end = toks[sig_last].off + toks[sig_last].len as u32;
-                        ctx.emit_sym(
+                        let alias_sym_id = ctx.emit_sym(
                             tname,
                             cur_scope,
                             sig_start,
@@ -930,6 +939,16 @@ pub(in crate::scan) fn extract_ts_js(ctx: &mut ExtractCtx<'_>) {
                             end_ln,
                             false,
                         );
+                        if let Some(eq_i) = eq_pos {
+                            ctx.emit_pascal_type_refs(
+                                eq_i + 1,
+                                (end_tok + 1).min(n),
+                                alias_sym_id,
+                                tname,
+                                false,
+                                false,
+                            );
+                        }
                         meta.clear();
                         i = if q < n && toks[q].kind == TKind::Semi { q + 1 } else { q.max(p + 2) };
                     }
@@ -1026,6 +1045,14 @@ pub(in crate::scan) fn extract_ts_js(ctx: &mut ExtractCtx<'_>) {
                                             d_attr_ln,
                                             d_ln,
                                             end_ln,
+                                            false,
+                                        );
+                                        ctx.emit_pascal_type_refs(
+                                            d + 1,
+                                            fa,
+                                            sym_id,
+                                            vname,
+                                            false,
                                             false,
                                         );
                                         locals.clear();

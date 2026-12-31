@@ -4,7 +4,7 @@
 //! references, and imports with zero source reads and minimal RSS.
 
 use std::{
-    io::{self, BufWriter, Write},
+    io::{self, BufWriter, Read, Write},
     path::Path,
 };
 
@@ -19,9 +19,19 @@ use crate::{
     sys,
 };
 
-pub const POOL_MAGIC: &[u8; 8] = b"ZMAPWTP9";
-pub const POOL_DOMAIN_TAG: u64 = 0x5754_504F_4F4C_303A;
-pub const POOL_DIR_DOMAIN_TAG: u64 = 0x5754_5044_4952_303A;
+pub const POOL_MAGIC: &[u8; 8] = b"ZMAPWTPA";
+pub const POOL_DOMAIN_TAG: u64 = 0x5754_504F_4F4C_303B;
+pub const POOL_DIR_DOMAIN_TAG: u64 = 0x5754_5044_4952_303B;
+
+/// Zero-mmap 8-byte magic probe used by `prune_cache_dir` to sweep obsolete `.zmp` pool files.
+pub fn is_current_zmp_file(path: &Path) -> bool {
+    let Ok((mut f, meta)) = sys::open_private_cache_readonly(path) else { return false };
+    if meta.size < 40 {
+        return false;
+    }
+    let mut hdr = [0u8; 8];
+    f.read_exact(&mut hdr).is_ok() && &hdr == POOL_MAGIC
+}
 pub const KEY_GIT_OID: u8 = 1;
 pub const KEY_CONTENT_FP: u8 = 2;
 const DIR_ENTRY_BYTES: usize = 43;

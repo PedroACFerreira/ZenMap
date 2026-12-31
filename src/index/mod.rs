@@ -29,7 +29,8 @@ use crate::{
 };
 
 pub const MAX_CACHE_TOTAL_BYTES: u64 = 512 << 20; // 512 MiB
-pub const MAX_SCRATCH_CACHE_BYTES: u64 = 64 << 20; // 64 MiB cap for ephemeral `*_tmp_*` worktrees
+pub const MAX_SCRATCH_CACHE_BYTES: u64 = 256 << 20; // 256 MiB cap so concurrent large linked worktrees never ping-pong evict
+pub const ACTIVE_SCRATCH_GRACE_SECS: u64 = 300; // 5-minute active worktree grace before scratch-cap eviction
 pub const NORMAL_TTL_SECS: u64 = 14 * 86_400; // 14 days
 pub const SCRATCH_TTL_SECS: u64 = 2 * 3_600; // 2 hours
 
@@ -592,7 +593,7 @@ pub fn is_index_fresh(
                 && m.is_dir
                 && ino_ok
                 && racy_tag < crate::git::RACY_TAG_STAT_ONLY
-                && dir_drift_budget.fetch_add(1, Ordering::Relaxed) < 32
+                && dir_drift_budget.fetch_add(1, Ordering::Relaxed) < 256
                 && let Ok(rel_dir) = std::str::from_utf8(&str_arena[off..end_str])
                 && crate::git::compute_dir_listing_tag(&root_h, &ws.root, rel_dir, &m).ok()
                     == Some(racy_tag)
@@ -600,7 +601,7 @@ pub fn is_index_fresh(
                 *max_sec = (*max_sec).max(m.mtime_sec);
                 if m.mtime_sec < now_sec_snap.saturating_sub(2)
                     && let Ok(mut hd) = healed_dirs.lock()
-                    && hd.len() < 32
+                    && hd.len() < 256
                 {
                     hd.push((i, m.mtime_sec, m.mtime_nsec, m.ctime_hash()));
                 }
@@ -1188,7 +1189,27 @@ fn prune_cache_dir_excluding(
 
         if let Some(stem_mt) = max_data_mt {
             let stem_age = now.saturating_sub(stem_mt);
-            if !is_protected && (mode == CachePruneMode::ClearAll || stem_age > ttl) {
+            let is_obsolete_schema = !is_protected
+                && mode != CachePruneMode::ClearAll
+                && stem_age > 5
+                && group.iter().any(|(_, is_lock, p, _, _)| {
+                    if *is_lock {
+                        return false;
+                    }
+                    let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+                        return false;
+                    };
+                    if fname.ends_with(".zmi") {
+                        !format::is_current_zmi_file(p)
+                    } else if fname.ends_with(".zmp") {
+                        !pool::is_current_zmp_file(p)
+                    } else {
+                        false
+                    }
+                });
+            if !is_protected
+                && (mode == CachePruneMode::ClearAll || stem_age > ttl || is_obsolete_schema)
+            {
                 let mut lock_blocked = false;
                 for (_, is_lock, p, sz, _) in group {
                     if *is_lock {
@@ -1257,10 +1278,12 @@ fn prune_cache_dir_excluding(
             b_tmp.cmp(&a_tmp).then_with(|| a.0.cmp(&b.0)).then_with(|| a.1.cmp(&b.1))
         });
         let mut live_scratch = scratch_bytes;
-        for (_, stem, items) in lru_groups {
+        for (stem_mt, stem, items) in lru_groups {
             let is_tmp = stem.contains("_tmp_");
             let over_total = summary.total_bytes > MAX_CACHE_TOTAL_BYTES;
-            let over_scratch = is_tmp && live_scratch > MAX_SCRATCH_CACHE_BYTES;
+            let over_scratch = is_tmp
+                && live_scratch > MAX_SCRATCH_CACHE_BYTES
+                && now.saturating_sub(stem_mt) > ACTIVE_SCRATCH_GRACE_SECS;
             if !over_total && !over_scratch {
                 if !is_tmp {
                     break;
