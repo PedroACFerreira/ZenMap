@@ -1796,9 +1796,19 @@ fn run_ast_grep(raw_args: &[String]) -> i32 {
     let Ok(cwd) = std::env::current_dir() else {
         return fallback_or_err(ShimKind::AstGrep, raw_args);
     };
-    if sys::is_umbrella_dir(&cwd)
+    let index_base = if let Some(tp0) = target_paths.first() {
+        let p = Path::new(tp0);
+        let joined = if p.is_absolute() { p.to_path_buf() } else { cwd.join(p) };
+        if joined.is_file() { joined.parent().unwrap_or(&cwd).to_path_buf() } else { joined }
+    } else {
+        cwd.clone()
+    };
+    if (target_paths.is_empty() && sys::is_umbrella_dir(&cwd))
+        || sys::is_umbrella_dir(&index_base)
         || cwd.join("sgconfig.yml").exists()
         || cwd.join("sgconfig.yaml").exists()
+        || index_base.join("sgconfig.yml").exists()
+        || index_base.join("sgconfig.yaml").exists()
     {
         let rc = fallback_or_err(ShimKind::AstGrep, raw_args);
         maybe_record_shim_query(
@@ -1885,8 +1895,16 @@ fn run_ast_grep(raw_args: &[String]) -> i32 {
         && let Some(ref l) = lang
         && let Some((langs, decl_id)) = decl_ident_from_pattern(l, &pat)
         && let Ok(cwd_canon) = fs::canonicalize(&cwd)
-        && let Ok(opened) = open_or_build_index(&cwd, false)
-        && cwd_canon.starts_with(&opened.ws.root)
+        && let Ok(opened) = open_or_build_index(&index_base, false)
+        && (if target_paths.is_empty() {
+            cwd_canon.starts_with(&opened.ws.root)
+        } else {
+            target_paths.iter().all(|tp| {
+                let p = Path::new(tp);
+                let j = if p.is_absolute() { p.to_path_buf() } else { cwd.join(p) };
+                fs::canonicalize(j).is_ok_and(|c| c.starts_with(&opened.ws.root))
+            })
+        })
         && !opened.ws.root.join("sgconfig.yml").exists()
         && !opened.ws.root.join("sgconfig.yaml").exists()
     {
@@ -1897,7 +1915,14 @@ fn run_ast_grep(raw_args: &[String]) -> i32 {
         let scope_prefixes: Option<Vec<PathBuf>> = if target_paths.is_empty() {
             Some(vec![cwd_canon.clone()])
         } else {
-            target_paths.iter().map(|tp| fs::canonicalize(cwd.join(tp)).ok()).collect()
+            target_paths
+                .iter()
+                .map(|tp| {
+                    let p = Path::new(tp);
+                    fs::canonicalize(if p.is_absolute() { p.to_path_buf() } else { cwd.join(p) })
+                        .ok()
+                })
+                .collect()
         };
         let mut sym_ids = Vec::new();
         if let Some(prefixes) = scope_prefixes
@@ -2032,8 +2057,16 @@ fn run_ast_grep(raw_args: &[String]) -> i32 {
         );
         if supported
             && let Ok(cwd_canon) = fs::canonicalize(&cwd)
-            && let Ok(opened) = open_or_build_index(&cwd, false)
-            && cwd_canon.starts_with(&opened.ws.root)
+            && let Ok(opened) = open_or_build_index(&index_base, false)
+            && (if target_paths.is_empty() {
+                cwd_canon.starts_with(&opened.ws.root)
+            } else {
+                target_paths.iter().all(|tp| {
+                    let p = Path::new(tp);
+                    let j = if p.is_absolute() { p.to_path_buf() } else { cwd.join(p) };
+                    fs::canonicalize(j).is_ok_and(|c| c.starts_with(&opened.ws.root))
+                })
+            })
             && !opened.ws.root.join("sgconfig.yml").exists()
             && !opened.ws.root.join("sgconfig.yaml").exists()
             && !opened.ws.root.join("vendor").exists()
@@ -2046,7 +2079,18 @@ fn run_ast_grep(raw_args: &[String]) -> i32 {
             let scope_prefixes: Option<Vec<PathBuf>> = if target_paths.is_empty() {
                 Some(vec![cwd_canon.clone()])
             } else {
-                target_paths.iter().map(|tp| fs::canonicalize(cwd.join(tp)).ok()).collect()
+                target_paths
+                    .iter()
+                    .map(|tp| {
+                        let p = Path::new(tp);
+                        fs::canonicalize(if p.is_absolute() {
+                            p.to_path_buf()
+                        } else {
+                            cwd.join(p)
+                        })
+                        .ok()
+                    })
+                    .collect()
             };
             if let Some(prefixes) = scope_prefixes {
                 let root_h = RootDirHandle::open(&opened.ws.root);

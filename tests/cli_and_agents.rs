@@ -563,3 +563,122 @@ fn v014_non_watched_dir_edits_stay_warm_and_cli_ergonomics() {
         .unwrap();
     assert!(q_new.status.success());
 }
+
+#[test]
+fn v015_non_git_multipath_subdir_filters_and_dir_impact() {
+    let dir = TestScratchDir::new("v015_scoping");
+    let cache = dir.path().join("cache");
+    let non_git = dir.path().join("non_git_proj");
+    fs::create_dir_all(non_git.join("src/sub")).unwrap();
+    fs::create_dir_all(non_git.join("tests")).unwrap();
+    fs::write(non_git.join("src/sub/core.rs"), "pub fn compute_core(x: i32) -> i32 { x + 1 }\n")
+        .unwrap();
+    fs::write(
+        non_git.join("src/caller.rs"),
+        "use crate::sub::core::compute_core;\npub fn invoke_a() -> i32 { compute_core(1) }\n",
+    )
+    .unwrap();
+    fs::write(non_git.join("tests/it.rs"), "pub fn test_it() -> i32 { compute_core(2) }\n")
+        .unwrap();
+
+    let _ = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .args(["--telemetry", "on"])
+        .output()
+        .unwrap();
+
+    // 1. Multi-path outline on non-git workspace must succeed and share single root index
+    let mp = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .current_dir(&non_git)
+        .args(["outline", "src/caller.rs", "tests/it.rs"])
+        .output()
+        .unwrap();
+    assert!(mp.status.success(), "stderr: {}", String::from_utf8_lossy(&mp.stderr));
+    let mp_out = String::from_utf8_lossy(&mp.stdout);
+    assert!(mp_out.contains("invoke_a") && mp_out.contains("test_it"), "out:\n{mp_out}");
+
+    // 2. Subsequent subpath `outline`, `files`, `def`, `callers`, `slice`, and `impact` stay warm (`cold_builds == 1`)!
+    let sub_o = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .current_dir(&non_git)
+        .args(["outline", "src/sub/core.rs"])
+        .output()
+        .unwrap();
+    assert!(sub_o.status.success());
+
+    let sub_ls = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .current_dir(&non_git)
+        .args(["files", "src"])
+        .output()
+        .unwrap();
+    assert!(sub_ls.status.success());
+    let ls_out = String::from_utf8_lossy(&sub_ls.stdout);
+    assert!(ls_out.contains("src/sub/core.rs") && !ls_out.contains("tests/it.rs"), "ls:\n{ls_out}");
+
+    // 3. `-f <subdir>` and trailing `<subdir>` on `def` must filter strictly
+    let def_miss = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .current_dir(&non_git)
+        .args(["def", "-f", "tests", "compute_core"])
+        .output()
+        .unwrap();
+    assert_eq!(def_miss.status.code(), Some(1), "compute_core is not defined in tests/");
+
+    let def_trail_miss = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .current_dir(&non_git)
+        .args(["def", "compute_core", "tests"])
+        .output()
+        .unwrap();
+    assert_eq!(def_trail_miss.status.code(), Some(1));
+
+    let def_hit = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .current_dir(&non_git)
+        .args(["def", "compute_core", "src/sub"])
+        .output()
+        .unwrap();
+    assert!(def_hit.status.success());
+
+    // 4. `callers -f <file>` and trailing `<file>` filter reference sites
+    let cal_scoped = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .current_dir(&non_git)
+        .args(["callers", "-f", "src/caller.rs", "compute_core"])
+        .output()
+        .unwrap();
+    assert!(cal_scoped.status.success());
+    let cal_out = String::from_utf8_lossy(&cal_scoped.stdout);
+    assert!(
+        cal_out.contains("src/caller.rs") && !cal_out.contains("tests/it.rs"),
+        "cal:\n{cal_out}"
+    );
+
+    // 5. Directory-scoped `slice src/sub:compute_core` and directory blast-radius `impact src/sub`
+    let sl_dir = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .current_dir(&non_git)
+        .args(["slice", "src/sub:compute_core"])
+        .output()
+        .unwrap();
+    assert!(sl_dir.status.success());
+    assert!(String::from_utf8_lossy(&sl_dir.stdout).contains("pub fn compute_core"));
+
+    let imp_dir = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .current_dir(&non_git)
+        .args(["impact", "src/sub"])
+        .output()
+        .unwrap();
+    assert!(imp_dir.status.success());
+    let imp_out = String::from_utf8_lossy(&imp_dir.stdout);
+    assert!(imp_out.contains("invoke_a"), "dir impact missed caller: {imp_out}");
+
+    let stats_json = fs::read_to_string(cache.join("stats.json")).unwrap();
+    assert!(
+        stats_json.contains("\"cold_builds\":1,"),
+        "expected exactly 1 cold build across all subpath queries on non-git workspace: {stats_json}"
+    );
+}

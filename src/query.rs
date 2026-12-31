@@ -1053,10 +1053,33 @@ pub(crate) fn run_refs_filtered(
     limit: Option<usize>,
     tty: bool,
 ) -> Result<(String, bool), IndexCorruptError> {
+    run_refs_with_site_filter(idx, opts, None, lang_mask, ignore_case, limit, tty)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_refs_with_site_filter(
+    idx: &MappedIndex,
+    opts: &RefsOpts,
+    site_filter: Option<&str>,
+    lang_mask: u64,
+    ignore_case: bool,
+    limit: Option<usize>,
+    tty: bool,
+) -> Result<(String, bool), IndexCorruptError> {
     let (path_opt, qual_opt, base_name) = parse_qualified_or_path_query(&opts.symbol);
     let mut defs = find_ranked_defs_ext(idx, &opts.symbol, ignore_case)?;
     if lang_mask != u64::MAX {
         defs.retain(|d| file_matches_lang(&d.file, lang_mask));
+    }
+    let filter_ref_sites_by_path: Option<&str> = if let Some(sf) = site_filter {
+        Some(sf)
+    } else if defs.is_empty() {
+        path_opt
+    } else {
+        None
+    };
+    if let Some(sf) = site_filter {
+        defs.retain(|d| idx.str_span(d.file.path).is_ok_and(|p| path_matches_filter(p, sf)));
     }
     let path_exists_when_empty = if let Some(pf) = path_opt
         && defs.is_empty()
@@ -1160,6 +1183,11 @@ pub(crate) fn run_refs_filtered(
             continue;
         }
         let path = idx.str_span(rf.path)?;
+        if let Some(sf) = filter_ref_sites_by_path
+            && !path_matches_filter(path, sf)
+        {
+            continue;
+        }
         let (enclosing_scope, enclosing) = if r.enclosing_sym != u32::MAX {
             let es = idx.sym(r.enclosing_sym)?;
             (idx.str_span(es.scope)?, idx.str_span(es.name)?)
@@ -1436,16 +1464,38 @@ pub(crate) fn normalize_query_for_ws(
     if let Some((fpart, rhs)) = parse_slice_spec(q)
         && looks_like_file_path(fpart)
     {
+        let is_dir_hint = fpart.ends_with('/') || fpart.ends_with('\\');
         let (norm, wd_cand) = normalize_user_rel_path(ws_root, work_dir, fpart);
-        if let Some(ref wdc) = wd_cand
-            && !wdc.is_empty()
-            && idx.find_exact_file_id(wdc).ok().flatten().is_some()
+        if let Some(ref wdc) = wd_cand {
+            let wdc_clean = wdc.trim_matches('/');
+            if !wdc_clean.is_empty() {
+                if idx.find_exact_file_id(wdc_clean).ok().flatten().is_some() {
+                    return format!("{wdc_clean}:{rhs}");
+                }
+                if let Ok(files) = idx.all_files() {
+                    let pfx = format!("{wdc_clean}/");
+                    if files
+                        .iter()
+                        .any(|df| idx.str_span(df.path).is_ok_and(|p| p.starts_with(&pfx)))
+                    {
+                        return format!("{wdc_clean}/:{rhs}");
+                    }
+                }
+            } else if work_dir.is_some_and(|wd| wd.join(fpart).exists()) {
+                return rhs.to_string();
+            }
+        }
+        let norm_clean = norm.trim_matches('/');
+        if norm_clean.is_empty() {
+            return rhs.to_string();
+        }
+        if is_dir_hint
+            && !norm_clean.contains('/')
+            && crate::model::Lang::from_path(Path::new(norm_clean)).is_none()
         {
-            return format!("{wdc}:{rhs}");
+            return format!("{norm_clean}/:{rhs}");
         }
-        if !norm.is_empty() {
-            return format!("{norm}:{rhs}");
-        }
+        return format!("{norm_clean}:{rhs}");
     }
     q.to_string()
 }
@@ -1461,12 +1511,16 @@ fn resolve_query_file_ids(
     raw: &str,
 ) -> Result<Vec<u32>, IndexCorruptError> {
     let (norm, wd_cand) = normalize_user_rel_path(ws_root, work_dir, raw);
-    if let Some(ref wdc) = wd_cand
+    let norm_clean = norm.trim_matches('/');
+    let wd_clean = wd_cand.as_deref().map(|s| s.trim_matches('/')).filter(|s| !s.is_empty());
+    if let Some(wdc) = wd_clean
         && let Some(fid) = idx.find_exact_file_id(wdc)?
     {
         return Ok(vec![fid]);
     }
-    if let Some(fid) = idx.find_exact_file_id(&norm)? {
+    if !norm_clean.is_empty()
+        && let Some(fid) = idx.find_exact_file_id(norm_clean)?
+    {
         return Ok(vec![fid]);
     }
     if !looks_like_file_path(raw) {
@@ -1476,7 +1530,7 @@ fn resolve_query_file_ids(
     let (mut matched, mut fallback) = (Vec::new(), Vec::new());
     for (fid, df) in idx.all_files()?.iter().enumerate() {
         let rel = idx.str_span(df.path)?;
-        if rel_has_path_suffix(rel, &norm) {
+        if !norm_clean.is_empty() && rel_has_path_suffix(rel, norm_clean) {
             if wd_pfx.as_deref().is_some_and(|pfx| rel.starts_with(pfx)) {
                 matched.push(fid as u32);
             } else {
@@ -1484,7 +1538,33 @@ fn resolve_query_file_ids(
             }
         }
     }
-    Ok(if matched.is_empty() { fallback } else { matched })
+    if !matched.is_empty() || !fallback.is_empty() {
+        return Ok(if matched.is_empty() { fallback } else { matched });
+    }
+    // Directory prefix resolution (e.g. `src/scan`, `src/`, or `scan/` from inside `src/`).
+    if crate::model::Lang::from_path(Path::new(norm_clean)).is_none() {
+        let mut dir_hits = Vec::new();
+        if let Some(wdc) = wd_clean {
+            let pfx = format!("{wdc}/");
+            for (fid, df) in idx.all_files()?.iter().enumerate() {
+                if idx.str_span(df.path)?.starts_with(&pfx) {
+                    dir_hits.push(fid as u32);
+                }
+            }
+            if !dir_hits.is_empty() {
+                return Ok(dir_hits);
+            }
+        }
+        if !norm_clean.is_empty() {
+            for (fid, df) in idx.all_files()?.iter().enumerate() {
+                if path_matches_filter(idx.str_span(df.path)?, norm_clean) {
+                    dir_hits.push(fid as u32);
+                }
+            }
+            return Ok(dir_hits);
+        }
+    }
+    Ok(Vec::new())
 }
 
 fn seed_exported_syms_of_file(
@@ -1563,6 +1643,17 @@ pub fn run_impact_in_dir(
                     idx.lookup_refs_by_name(bname, &mut probe)?;
                     if !probe.is_empty() {
                         seed_sym_names.push(bname.to_string());
+                    } else if !tgt.contains(':') {
+                        let dir_fids =
+                            resolve_query_file_ids(&ws.root, idx, work_dir, &format!("{tgt}/"))?;
+                        for fid in dir_fids {
+                            seed_exported_syms_of_file(
+                                idx,
+                                fid,
+                                &mut seed_files,
+                                &mut seed_sym_names,
+                            )?;
+                        }
                     }
                 }
             }
@@ -2063,8 +2154,12 @@ pub(crate) fn run_slice_in_dir_padded(
     if let Some((raw_file, selector)) = parsed_spec {
         let fids = resolve_query_file_ids(&ws.root, idx, work_dir, raw_file)?;
         if !fids.is_empty() {
+            let allow_line_sel = fids.len() == 1
+                || crate::model::Lang::from_path(Path::new(raw_file.trim_end_matches('/')))
+                    .is_some();
             match parse_line_selector(selector) {
                 Some(SliceLineSel::ZeroInvalid) => return Ok(slice_miss(json)),
+                Some(_) if !allow_line_sel => return Ok(slice_miss(json)),
                 Some(SliceLineSel::Single(line_no)) => {
                     let df = idx.file(fids[0])?;
                     let rel_path = idx.str_span(df.path)?;
@@ -2358,7 +2453,12 @@ pub(crate) fn run_files(
             continue;
         }
         let (norm, wd_cand) = normalize_user_rel_path(&ws.root, work_dir, t);
-        let chosen = wd_cand.unwrap_or(norm);
+        let chosen = if Path::new(t).is_absolute() || work_dir.is_some_and(|wd| wd.join(t).exists())
+        {
+            wd_cand.unwrap_or(norm)
+        } else {
+            norm
+        };
         let clean = chosen.trim_matches('/').to_string();
         if !clean.is_empty() {
             norm_filters.push(if ignore_case { clean.to_ascii_lowercase() } else { clean });

@@ -4,6 +4,12 @@ All notable changes to `ZenMap` (`zmap`) are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.5] - 2026-12-31
+
+### Fixed
+
+- **Unified workspace & subpath scoping across Git and non-Git workspaces:** Fixed multi-path `zmap outline src/a.rs tests/b.rs` and subpath `outline`/`files`/`def`/`refs`/`slice` on non-Git folders so subdirectories reuse the warm parent workspace index (`0` false cold rebuilds) instead of splitting into per-subdirectory caches; fixed `-f <subdir>` / `--path <subdir>` and trailing `<subdir_or_file>` positional filters across `def`, `refs` (site-scoped caller/impl filtering), `impact`, and `slice`; added directory-prefix blast-radius seeding (`zmap impact src/scan`) and directory-scoped symbol slicing (`zmap slice src/scan:sym`); and updated standalone Tier 1/Tier 3 `ast-grep` wrapper resolution to honor external `target_paths` even when `cwd` is outside the target repository or in `$HOME`.
+
 ## [0.1.4] - 2026-12-31
 
 ### Changed

@@ -14,7 +14,7 @@ use crate::{
     query::{
         ImpactOpts, OutlineExtra, OutlineOpts, RefsOpts, parse_kind_mask, parse_lang_mask,
         resolve_outline_scopes, run_def_filtered, run_files, run_impact_in_dir,
-        run_outline_with_extra, run_refs_filtered, run_slice_in_dir_padded,
+        run_outline_with_extra, run_refs_with_site_filter, run_slice_in_dir_padded,
     },
     self_update::{maybe_spawn_background_autoupdate, run_autoupdate_cli, run_update_cli},
     shim::run_shim,
@@ -391,10 +391,89 @@ fn qualify_with_scope_and_file(raw_sym: &str, scope: Option<&str>, file: Option<
     }
 }
 
+fn resolve_target_and_subpath(work_dir: &Path, raw_path: &str) -> (PathBuf, Option<String>) {
+    let p_in = Path::new(raw_path);
+    let cand = if p_in.is_absolute() { p_in.to_path_buf() } else { work_dir.join(p_in) };
+    let Ok(canon_cand) = std::fs::canonicalize(&cand) else {
+        let sub = raw_path.replace('\\', "/");
+        return (work_dir.to_path_buf(), (!sub.is_empty()).then_some(sub));
+    };
+    let cand_is_dir = canon_cand.is_dir();
+    let cand_dir = if cand_is_dir {
+        canon_cand.clone()
+    } else {
+        canon_cand.parent().unwrap_or(&canon_cand).to_path_buf()
+    };
+
+    let wd_canon = std::fs::canonicalize(work_dir).unwrap_or_else(|_| work_dir.to_path_buf());
+    let wd_umbrella = sys::is_umbrella_dir(&wd_canon);
+    let wd_ws = (!wd_umbrella).then(|| crate::git::discover_workspace(&wd_canon).ok()).flatten();
+    let cand_ws = crate::git::discover_workspace(&cand_dir).ok();
+
+    let use_work_dir = match (&wd_ws, &cand_ws) {
+        (Some(w), Some(c)) if w.git_dir.is_some() && c.git_dir.is_some() => w.root == c.root,
+        (Some(w), Some(c)) if w.git_dir.is_none() && c.git_dir.is_none() => {
+            cand_dir.starts_with(&w.root)
+        }
+        _ => false,
+    };
+
+    let (chosen_target, chosen_root) = if use_work_dir {
+        let root = wd_ws.map_or_else(|| wd_canon.clone(), |w| w.root);
+        (work_dir.to_path_buf(), root)
+    } else {
+        let root = cand_ws.map_or_else(|| cand_dir.clone(), |c| c.root);
+        (cand_dir, root)
+    };
+
+    let sub_opt = if let Ok(rel) = canon_cand.strip_prefix(&chosen_root) {
+        let s = rel.to_string_lossy().replace('\\', "/");
+        let trimmed = s.trim_matches('/');
+        if trimmed.is_empty() {
+            None
+        } else if cand_is_dir {
+            Some(format!("{trimmed}/"))
+        } else {
+            Some(trimmed.to_string())
+        }
+    } else {
+        None
+    };
+    (chosen_target, sub_opt)
+}
+
+fn split_trailing_path_arg<'a>(
+    work_dir: &Path,
+    pos_args: &'a [&'a str],
+) -> (&'a [&'a str], Option<&'a str>, Option<PathBuf>) {
+    if pos_args.len() >= 2
+        && let Some(&last) = pos_args.last()
+        && !last.contains(':')
+        && !last.contains('#')
+    {
+        let p = Path::new(last);
+        let cand = if p.is_absolute() { p.to_path_buf() } else { work_dir.join(p) };
+        if cand.is_dir()
+            || (cand.is_file()
+                && (last.contains('/')
+                    || last.contains('\\')
+                    || crate::model::Lang::from_path(p).is_some()))
+        {
+            return (&pos_args[..pos_args.len() - 1], Some(last), None);
+        }
+        if pos_args.len() == 2
+            && (last.contains('/') || last.contains('\\') || last.starts_with('.'))
+            && !cand.exists()
+        {
+            return (&pos_args[..pos_args.len() - 1], None, Some(cand));
+        }
+    }
+    (pos_args, None, None)
+}
+
 fn dir_from_abs_file_spec(work_dir: &Path, spec: &str) -> Option<PathBuf> {
     let (fpart, _) = crate::query::parse_slice_spec(spec)?;
-    let p = Path::new(fpart);
-    (p.is_absolute() && p.is_file()).then(|| p.parent().unwrap_or(work_dir).to_path_buf())
+    Path::new(fpart).is_absolute().then(|| resolve_target_and_subpath(work_dir, fpart).0)
 }
 
 fn try_parse_context_opt(
@@ -1079,10 +1158,9 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
             }
 
             let target = if let Some(first_sc) = scope_args.first()
-                && work_dir.join(first_sc).exists()
+                && (Path::new(first_sc).exists() || work_dir.join(first_sc).exists())
             {
-                let p = work_dir.join(first_sc);
-                if p.is_file() { p.parent().unwrap_or(&work_dir).to_path_buf() } else { p }
+                resolve_target_and_subpath(&work_dir, first_sc).0
             } else {
                 work_dir.clone()
             };
@@ -1251,38 +1329,28 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                 eprintln!("zmap def: missing <symbol> argument");
                 return 2;
             }
-            let (raw_syms, mut target_dir): (&[&str], PathBuf) = if pos_args.len() >= 2
-                && let Some(&last) = pos_args.last()
-                && (work_dir.join(last).is_dir()
-                    || (pos_args.len() == 2
-                        && !last.contains(':')
-                        && !last.contains('#')
-                        && (last.contains('/') || last.contains('\\') || last.starts_with('.'))
-                        && !work_dir.join(last).is_file()))
-            {
-                (&pos_args[..pos_args.len() - 1], work_dir.join(last))
-            } else {
-                (&pos_args[..], work_dir.clone())
-            };
-            let file_filter = if let Some(ref fp) = file_opt {
-                let cand = work_dir.join(fp);
-                if cand.is_dir() {
-                    target_dir = cand;
-                    None
-                } else {
-                    if Path::new(fp).is_absolute() && Path::new(fp).is_file() {
-                        target_dir = Path::new(fp).parent().unwrap_or(&work_dir).to_path_buf();
-                    }
-                    Some(fp.as_str())
-                }
-            } else {
-                None
-            };
+            let (raw_syms, trailing_path, missing_dir) =
+                split_trailing_path_arg(&work_dir, &pos_args);
+            let mut target_dir = missing_dir.unwrap_or_else(|| work_dir.clone());
+            let mut sub_file_filter: Option<String> = None;
+            if let Some(tp) = trailing_path {
+                let (td, sf) = resolve_target_and_subpath(&work_dir, tp);
+                target_dir = td;
+                sub_file_filter = sf;
+            }
+            if let Some(ref fp) = file_opt {
+                let (td, sf) = resolve_target_and_subpath(&work_dir, fp);
+                target_dir = td;
+                sub_file_filter = sf;
+            }
             let owned_syms: Vec<String> = raw_syms
                 .iter()
-                .map(|&s| qualify_with_scope_and_file(s, scope_opt.as_deref(), file_filter))
+                .map(|&s| {
+                    qualify_with_scope_and_file(s, scope_opt.as_deref(), sub_file_filter.as_deref())
+                })
                 .collect();
             if file_opt.is_none()
+                && trailing_path.is_none()
                 && let Some(d) =
                     owned_syms.first().and_then(|s| dir_from_abs_file_spec(&work_dir, s))
             {
@@ -1497,38 +1565,26 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                 eprintln!("zmap refs: missing <symbol> argument");
                 return 2;
             }
-            let (raw_syms, mut target_dir): (&[&str], PathBuf) = if pos_args.len() >= 2
-                && let Some(&last) = pos_args.last()
-                && (work_dir.join(last).is_dir()
-                    || (pos_args.len() == 2
-                        && !last.contains(':')
-                        && !last.contains('#')
-                        && (last.contains('/') || last.contains('\\') || last.starts_with('.'))
-                        && !work_dir.join(last).is_file()))
-            {
-                (&pos_args[..pos_args.len() - 1], work_dir.join(last))
-            } else {
-                (&pos_args[..], work_dir.clone())
-            };
-            let file_filter = if let Some(ref fp) = file_opt {
-                let cand = work_dir.join(fp);
-                if cand.is_dir() {
-                    target_dir = cand;
-                    None
-                } else {
-                    if Path::new(fp).is_absolute() && Path::new(fp).is_file() {
-                        target_dir = Path::new(fp).parent().unwrap_or(&work_dir).to_path_buf();
-                    }
-                    Some(fp.as_str())
-                }
-            } else {
-                None
-            };
+            let (raw_syms, trailing_path, missing_dir) =
+                split_trailing_path_arg(&work_dir, &pos_args);
+            let mut target_dir = missing_dir.unwrap_or_else(|| work_dir.clone());
+            let mut site_filter: Option<String> = None;
+            if let Some(tp) = trailing_path {
+                let (td, sf) = resolve_target_and_subpath(&work_dir, tp);
+                target_dir = td;
+                site_filter = sf;
+            }
+            if let Some(ref fp) = file_opt {
+                let (td, sf) = resolve_target_and_subpath(&work_dir, fp);
+                target_dir = td;
+                site_filter = sf;
+            }
             let owned_syms: Vec<String> = raw_syms
                 .iter()
-                .map(|&s| qualify_with_scope_and_file(s, scope_opt.as_deref(), file_filter))
+                .map(|&s| qualify_with_scope_and_file(s, scope_opt.as_deref(), None))
                 .collect();
             if file_opt.is_none()
+                && trailing_path.is_none()
                 && let Some(d) =
                     owned_syms.first().and_then(|s| dir_from_abs_file_spec(&work_dir, s))
             {
@@ -1536,9 +1592,13 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
             }
             let syms_refs: Vec<&str> = owned_syms.iter().map(String::as_str).collect();
             let syms = syms_refs.as_slice();
-            let qualified = syms.iter().any(|sym| {
-                sym.contains("::") || sym.contains(':') || sym.contains('.') || sym.contains('/')
-            });
+            let qualified = site_filter.is_some()
+                || syms.iter().any(|sym| {
+                    sym.contains("::")
+                        || sym.contains(':')
+                        || sym.contains('.')
+                        || sym.contains('/')
+                });
             let est_raw = 32_768usize.saturating_mul(syms.len()).min(131_072);
             let res = execute_with_recovery(&target_dir, force_rebuild, |ws, idx| {
                 if syms.len() == 1 {
@@ -1554,7 +1614,15 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                         no_tests,
                         json,
                     };
-                    return run_refs_filtered(idx, &opts, lang_mask, ignore_case, limit, tty);
+                    return run_refs_with_site_filter(
+                        idx,
+                        &opts,
+                        site_filter.as_deref(),
+                        lang_mask,
+                        ignore_case,
+                        limit,
+                        tty,
+                    );
                 }
                 let mut any_found = false;
                 if json {
@@ -1575,8 +1643,15 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                             no_tests,
                             json: true,
                         };
-                        let (s, ok) =
-                            run_refs_filtered(idx, &opts, lang_mask, ignore_case, limit, tty)?;
+                        let (s, ok) = run_refs_with_site_filter(
+                            idx,
+                            &opts,
+                            site_filter.as_deref(),
+                            lang_mask,
+                            ignore_case,
+                            limit,
+                            tty,
+                        )?;
                         any_found |= ok;
                         merged.push_str(s.trim_end());
                     }
@@ -1597,8 +1672,15 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                             no_tests,
                             json: false,
                         };
-                        let (s, ok) =
-                            run_refs_filtered(idx, &opts, lang_mask, ignore_case, limit, tty)?;
+                        let (s, ok) = run_refs_with_site_filter(
+                            idx,
+                            &opts,
+                            site_filter.as_deref(),
+                            lang_mask,
+                            ignore_case,
+                            limit,
+                            tty,
+                        )?;
                         if ok && !s.is_empty() {
                             if !combined.is_empty() {
                                 combined.push('\n');
@@ -1694,51 +1776,68 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                         _ => {}
                     }
                 }
-                if git_diff && target.is_none() && work_dir.join(cur).is_dir() {
-                    extra_path = Some(work_dir.join(cur));
+                if git_diff
+                    && target.is_none()
+                    && (Path::new(cur).is_dir() || work_dir.join(cur).is_dir())
+                {
+                    extra_path = Some(PathBuf::from(cur));
                 } else if target.is_none() {
                     target = Some(cur.to_string());
                 } else if extra_path.is_none() {
-                    extra_path = Some(work_dir.join(cur));
+                    extra_path = Some(PathBuf::from(cur));
                 }
                 k += 1;
             }
             let max_depth = max_depth_opt.unwrap_or(4);
-            if target.is_none()
-                && let Some(ref fp) = file_opt
-            {
-                if git_diff && work_dir.join(fp).is_dir() {
-                    extra_path = Some(work_dir.join(fp));
+            let mut target_dir = work_dir.clone();
+            let mut sub_filter: Option<String> = None;
+            if let Some(ref ep) = extra_path {
+                let ep_str = ep.to_string_lossy();
+                let cand = if ep.is_absolute() { ep.clone() } else { work_dir.join(ep) };
+                if !cand.exists() {
+                    target_dir = cand;
                 } else {
-                    target = Some(fp.clone());
+                    let (td, sf) = resolve_target_and_subpath(&work_dir, &ep_str);
+                    target_dir = td;
+                    sub_filter = sf;
                 }
             }
-            let impact_file_filter = file_opt
-                .as_deref()
-                .filter(|fp| !work_dir.join(fp).is_dir() && target.as_deref() != Some(*fp));
+            if let Some(ref fp) = file_opt {
+                if git_diff
+                    && target.is_none()
+                    && (Path::new(fp).is_dir() || work_dir.join(fp).is_dir())
+                {
+                    target_dir = resolve_target_and_subpath(&work_dir, fp).0;
+                } else if target.is_none() {
+                    target = Some(fp.clone());
+                } else {
+                    let (td, sf) = resolve_target_and_subpath(&work_dir, fp);
+                    target_dir = td;
+                    sub_filter = sf;
+                }
+            }
             if let Some(t) = target.take() {
-                target =
-                    Some(qualify_with_scope_and_file(&t, scope_opt.as_deref(), impact_file_filter));
+                target = Some(qualify_with_scope_and_file(
+                    &t,
+                    scope_opt.as_deref(),
+                    sub_filter.as_deref(),
+                ));
             }
             if target.is_none() && !git_diff {
                 maybe_record_cli_error_detail(CliErrCategory::Arg, "missing-arg");
                 eprintln!("zmap impact: provide <symbol_or_file> or --git-diff");
                 return 2;
             }
-            let target_dir = if let Some(ep) = extra_path {
-                ep
-            } else if let Some(ref tgt) = target
-                && Path::new(tgt).is_absolute()
-                && Path::new(tgt).is_file()
+            if extra_path.is_none()
+                && file_opt.is_none()
+                && let Some(ref tgt) = target
             {
-                Path::new(tgt).parent().unwrap_or(&work_dir).to_path_buf()
-            } else if let Some(ref tgt) = target
-                && let Some(d) = dir_from_abs_file_spec(&work_dir, tgt)
-            {
-                d
-            } else {
-                work_dir.clone()
-            };
+                if Path::new(tgt).exists() || work_dir.join(tgt).exists() {
+                    target_dir = resolve_target_and_subpath(&work_dir, tgt).0;
+                } else if let Some(d) = dir_from_abs_file_spec(&work_dir, tgt) {
+                    target_dir = d;
+                }
+            }
             let opts = ImpactOpts { target, git_diff, max_depth, json };
             let res = execute_with_recovery(&target_dir, force_rebuild, |ws, idx| {
                 run_impact_in_dir(ws, idx, &opts, Some(&work_dir), tty)
@@ -1873,37 +1972,32 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                 None
             };
             let single_combined_arr: [&str; 1];
-            let (raw_specs, mut extra_path): (&[&str], Option<PathBuf>) = if let Some(ref cs) =
-                combined_space_spec
-            {
-                single_combined_arr = [cs.as_str()];
-                (&single_combined_arr[..], None)
-            } else if pos_args.len() >= 2
-                && let Some(&last) = pos_args.last()
-                && (work_dir.join(last).is_dir()
-                    || (pos_args.len() == 2
-                        && !last.contains(':')
-                        && !last.contains('#')
-                        && (last.contains('/') || last.contains('\\') || last.starts_with('.'))
-                        && !work_dir.join(last).is_file()))
-            {
-                (&pos_args[..pos_args.len() - 1], Some(work_dir.join(last)))
-            } else {
-                (&pos_args[..], None)
-            };
-            let file_filter = if let Some(ref fp) = file_opt {
-                let cand = work_dir.join(fp);
-                if cand.is_dir() && !raw_specs.is_empty() {
-                    extra_path = Some(cand);
-                    None
+            let (raw_specs, trailing_path, missing_dir): (&[&str], Option<&str>, Option<PathBuf>) =
+                if let Some(ref cs) = combined_space_spec {
+                    single_combined_arr = [cs.as_str()];
+                    (&single_combined_arr[..], None, None)
                 } else {
-                    Some(fp.as_str())
-                }
-            } else {
-                None
-            };
+                    split_trailing_path_arg(&work_dir, &pos_args)
+                };
+            let mut target_dir = missing_dir.unwrap_or_else(|| work_dir.clone());
+            let mut sub_file_filter: Option<String> = None;
+            if let Some(tp) = trailing_path {
+                let (td, sf) = resolve_target_and_subpath(&work_dir, tp);
+                target_dir = td;
+                sub_file_filter = sf;
+            }
+            if let Some(ref fp) = file_opt
+                && !raw_specs.is_empty()
+            {
+                let (td, sf) = resolve_target_and_subpath(&work_dir, fp);
+                target_dir = td;
+                sub_file_filter = sf;
+            }
             let owned_specs: Vec<String> = if raw_specs.is_empty() {
                 let fp = file_opt.as_deref().unwrap_or("");
+                if !fp.is_empty() {
+                    target_dir = resolve_target_and_subpath(&work_dir, fp).0;
+                }
                 if let Some(ref rng) = lines_opt {
                     vec![format!("{fp}:{rng}")]
                 } else {
@@ -1919,7 +2013,11 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                         {
                             format!("{sp}:{rng}")
                         } else {
-                            qualify_with_scope_and_file(sp, scope_opt.as_deref(), file_filter)
+                            qualify_with_scope_and_file(
+                                sp,
+                                scope_opt.as_deref(),
+                                sub_file_filter.as_deref(),
+                            )
                         };
                         if let Some(sc) = scope_opt.as_deref().filter(|s| !s.is_empty())
                             && let Some((fpart, sympart)) = crate::query::parse_slice_spec(&base)
@@ -1936,18 +2034,13 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
             };
             let specs_refs: Vec<&str> = owned_specs.iter().map(String::as_str).collect();
             let specs = specs_refs.as_slice();
-            let target_dir = if let Some(ep) = extra_path {
-                ep
-            } else if let Some((fpart, _)) = crate::query::parse_slice_spec(specs[0])
-                && Path::new(fpart).is_absolute()
-                && Path::new(fpart).is_file()
-            {
-                Path::new(fpart).parent().unwrap_or(&work_dir).to_path_buf()
-            } else if Path::new(specs[0]).is_absolute() && Path::new(specs[0]).is_file() {
-                Path::new(specs[0]).parent().unwrap_or(&work_dir).to_path_buf()
-            } else {
-                work_dir.clone()
-            };
+            if trailing_path.is_none() && file_opt.is_none() {
+                if let Some(d) = dir_from_abs_file_spec(&work_dir, specs[0]) {
+                    target_dir = d;
+                } else if Path::new(specs[0]).exists() || work_dir.join(specs[0]).exists() {
+                    target_dir = resolve_target_and_subpath(&work_dir, specs[0]).0;
+                }
+            }
             let est_raw = 24_576usize.saturating_mul(specs.len()).min(131_072);
             let res = execute_with_recovery(&target_dir, force_rebuild, |ws, idx| {
                 if specs.len() == 1 {
@@ -2068,8 +2161,10 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                 }
                 k += 1;
             }
-            let target = if scope_args.len() == 1 && work_dir.join(&scope_args[0]).is_dir() {
-                work_dir.join(&scope_args[0])
+            let target = if let Some(first_sc) = scope_args.first()
+                && (Path::new(first_sc).exists() || work_dir.join(first_sc).exists())
+            {
+                resolve_target_and_subpath(&work_dir, first_sc).0
             } else {
                 work_dir.clone()
             };
