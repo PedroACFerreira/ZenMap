@@ -1404,7 +1404,7 @@ fn v0110_warm_flag_and_slice_in_file_fallbacks() {
     .unwrap();
     fs::write(
         repo.join("src/ledger.rs"),
-        "pub struct StatsRow {\n    pub miss_slice_sym: u64,\n    pub warm_hits: u64,\n}\n\npub fn reset_row() -> StatsRow {\n    StatsRow { miss_slice_sym: 0, warm_hits: 0 }\n}\n",
+        "pub enum MissShape {\n    MissingFile,\n    MissingSymInFile,\n}\n\npub struct StatsRow {\n    pub miss_slice_sym: u64,\n    pub warm_hits: u64,\n}\n\npub fn reset_row() -> StatsRow {\n    StatsRow { miss_slice_sym: 0, warm_hits: 0 }\n}\n",
     )
     .unwrap();
 
@@ -1461,6 +1461,9 @@ fn v0110_warm_flag_and_slice_in_file_fallbacks() {
         // Non-indexed config section header (`Cargo.toml:dependencies`) & Markdown heading (`README.md:Quick Setup`)
         ("Cargo.toml:dependencies", "memmap2 = \"0.9\""),
         ("README.md:Quick Setup", "Run `zmap outline` first."),
+        // `git diff` `b/...` path prefix and wrong-directory guess on a unique workspace filename
+        ("b/src/ledger.rs:StatsRow", "pub struct StatsRow"),
+        ("wrong_dir/ledger.rs:StatsRow", "pub struct StatsRow"),
     ] {
         let out = Command::new(zmap_bin())
             .env("ZMAP_CACHE_DIR", &cache)
@@ -1477,6 +1480,39 @@ fn v0110_warm_flag_and_slice_in_file_fallbacks() {
         let txt = String::from_utf8_lossy(&out.stdout);
         assert!(txt.contains(expected), "slice {spec} missing {expected:?}, got:\n{txt}");
     }
+
+    // 2b. `def` resolves `_`/camelCase mismatches (`build_prompt` -> `_build_prompt`),
+    //     bare enum variants (`MissingSymInFile`), bare struct fields (`miss_slice_sym`),
+    //     and top-level module variables (`phase_prompts`), while ignoring indented locals!
+    for (sym, expected) in [
+        ("build_prompt", "_build_prompt"),
+        ("buildPrompt", "_build_prompt"),
+        ("MissingSymInFile", "MissShape.MissingSymInFile"),
+        ("miss_slice_sym", "StatsRow.pub miss_slice_sym: u64"),
+        ("phase_prompts", "phase_prompts = {"),
+    ] {
+        let out = Command::new(zmap_bin())
+            .env("ZMAP_CACHE_DIR", &cache)
+            .current_dir(&repo)
+            .args(["def", sym])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "def {sym} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let txt = String::from_utf8_lossy(&out.stdout);
+        assert!(txt.contains(expected), "def {sym} missing {expected:?}, got:\n{txt}");
+    }
+    let local_miss = Command::new(zmap_bin())
+        .env("ZMAP_CACHE_DIR", &cache)
+        .current_dir(&repo)
+        .args(["def", "custom_metric_tag"])
+        .output()
+        .unwrap();
+    assert_eq!(local_miss.status.code(), Some(1), "indented local var must not match bare def!");
 
     // 3. Genuinely nonexistent symbol in an indexed file MUST still exit 1, print available symbols, and record `miss_slice_sym`
     let miss = Command::new(zmap_bin())

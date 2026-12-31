@@ -400,6 +400,50 @@ pub(crate) fn resolve_query_file_ids(
     if !matched.is_empty() || !fallback.is_empty() {
         return Ok(if matched.is_empty() { fallback } else { matched });
     }
+    // Recover from `git diff` `a/...` / `b/...` prefixes and wrong-directory guesses on unique filenames!
+    if let Some(diff_rel) = norm_clean.strip_prefix("a/").or_else(|| norm_clean.strip_prefix("b/"))
+        && !diff_rel.is_empty()
+    {
+        if let Some(fid) = idx.find_exact_file_id(diff_rel)? {
+            return Ok(vec![fid]);
+        }
+        for (fid, df) in idx.all_files()?.iter().enumerate() {
+            if rel_has_path_suffix(idx.str_span(df.path)?, diff_rel) {
+                matched.push(fid as u32);
+            }
+        }
+        if !matched.is_empty() {
+            return Ok(matched);
+        }
+    }
+    if norm_clean.contains('/') && Lang::from_path_bytes(norm_clean.as_bytes()).is_some() {
+        let segs: Vec<&str> = norm_clean.split('/').filter(|s| !s.is_empty()).collect();
+        if segs.len() >= 2 {
+            let tail2 = format!("{}/{}", segs[segs.len() - 2], segs[segs.len() - 1]);
+            for (fid, df) in idx.all_files()?.iter().enumerate() {
+                if rel_has_path_suffix(idx.str_span(df.path)?, &tail2) {
+                    matched.push(fid as u32);
+                }
+            }
+            if !matched.is_empty() {
+                return Ok(matched);
+            }
+        }
+        if let Some(&base_name) = segs.last() {
+            let mut base_hits = Vec::new();
+            for (fid, df) in idx.all_files()?.iter().enumerate() {
+                if rel_has_path_suffix(idx.str_span(df.path)?, base_name) {
+                    base_hits.push(fid as u32);
+                    if base_hits.len() > 1 {
+                        break;
+                    }
+                }
+            }
+            if base_hits.len() == 1 {
+                return Ok(base_hits);
+            }
+        }
+    }
     // Directory prefix resolution (e.g. `src/scan`, `src/`, or `scan/` from inside `src/`).
     if Lang::from_path(Path::new(norm_clean)).is_none() {
         let mut dir_hits = Vec::new();
@@ -1107,7 +1151,7 @@ fn file_imports_def_file(
     Ok(false)
 }
 
-fn norm_ident_alnum_lower(s: &str) -> String {
+pub(super) fn norm_ident_alnum_lower(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() {
@@ -1506,6 +1550,30 @@ fn scan_syntactic_decl_end(
     } else {
         (decl_ln.saturating_sub(2).max(1), decl_ln.saturating_add(14).min(actual_lines))
     }
+}
+
+pub(super) fn find_top_level_unindexed_decl(
+    src_buf: &[u8],
+    line_offs: &[u32],
+    actual_lines: u32,
+    q_name: &str,
+) -> Option<(u32, u32, String)> {
+    if q_name.is_empty() || src_buf.is_empty() || line_offs.is_empty() {
+        return None;
+    }
+    for ln in 1..=actual_lines {
+        let raw = line_slice_utf8(src_buf, line_offs, ln);
+        if leading_indent_cols(raw) != 0 {
+            continue;
+        }
+        let trimmed = raw.trim();
+        if let Some(is_toml_sec) = line_declares_ident(trimmed, q_name, true) {
+            let (s_ln, e_ln) =
+                scan_syntactic_decl_end(src_buf, line_offs, ln, actual_lines, is_toml_sec);
+            return Some((ln, e_ln.max(s_ln).max(ln), trimmed.to_string()));
+        }
+    }
+    None
 }
 
 fn find_unindexed_decl_or_ident_span(

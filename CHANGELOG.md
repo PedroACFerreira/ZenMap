@@ -4,6 +4,12 @@ All notable changes to `ZenMap` (`zmap`) are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.12] - 2026-12-31
+
+### Changed
+
+- **Eliminated `def-bare` misses on `_`/casing, bare enum variants, bare fields, and module globals, plus `slice` `git diff` / wrong-dir path recovery (`+270` live queries):** Added zero-I/O `_` and `snake_case`/`camelCase` normalized `DiskSym` lookup in `find_ranked_defs_ext` (`def build_prompt` -> `def _build_prompt`), added bare enum-variant, bare struct/class-field, and top-level (`indent == 0`) module-variable definition resolution in `try_find_enclosing_field_def` (`def MissingSymInFile`, `def miss_slice_sym`, `def phase_prompts`) while keeping indented locals excluded, and recovered `git diff` `a/`/`b/` prefixes and wrong-directory prefixes on unique workspace filenames in `resolve_query_file_ids` (`slice b/src/ledger.rs:StatsRow`, `slice wrong_dir/ledger.rs:StatsRow`).
+
 ## [0.1.11] - 2026-12-31
 
 ### Changed

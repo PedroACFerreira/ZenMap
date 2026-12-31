@@ -31,7 +31,10 @@ pub(crate) use slice_impact::{
     run_impact_in_dir_budget, run_slice_in_dir_budget, run_slice_in_dir_budget_with_miss,
     run_slice_in_dir_padded,
 };
-use slice_impact::{resolve_existing_dir_rel_path, resolve_existing_rel_path};
+use slice_impact::{
+    find_top_level_unindexed_decl, norm_ident_alnum_lower, resolve_existing_dir_rel_path,
+    resolve_existing_rel_path,
+};
 
 #[derive(Clone, Debug)]
 pub struct OutlineOpts {
@@ -1366,6 +1369,19 @@ pub(crate) fn find_ranked_defs_ext(
                 ids.push(sid);
             }
         }
+        // Zero-I/O `_` / `snake_case` <-> `camelCase` fallback when exact + case-insensitive miss!
+        if ids.is_empty() {
+            let norm_q = norm_ident_alnum_lower(base_name);
+            if norm_q.len() >= 3 {
+                for sid in 0..total_syms {
+                    let s = idx.sym(sid)?;
+                    let s_name = strip_raw_ident(idx.str_span(s.name)?);
+                    if norm_ident_alnum_lower(s_name) == norm_q {
+                        ids.push(sid);
+                    }
+                }
+            }
+        }
     }
 
     let mut matches = Vec::with_capacity(ids.len());
@@ -1669,39 +1685,140 @@ pub(crate) fn try_find_enclosing_field_def(
     json: bool,
     tty: bool,
 ) -> Result<Option<(String, bool)>, IndexCorruptError> {
-    let (path_opt, Some(ty_name), member) = parse_qualified_or_path_query(symbol) else {
-        return Ok(None);
-    };
+    let (path_opt, ty_opt, member) = parse_qualified_or_path_query(symbol);
     if member.is_empty() {
         return Ok(None);
     }
-    let ty_query =
-        if let Some(pf) = path_opt { format!("{pf}:{ty_name}") } else { ty_name.to_string() };
-    let ty_defs = find_ranked_defs_ext(idx, &ty_query, ignore_case)?;
     let rh = sys::RootDirHandle::open(&ws.root);
     let mut src_buf = Vec::new();
     let mut line_offs = Vec::new();
-    for d in ty_defs {
-        if !file_matches_lang(&d.file, lang_mask)
-            || (no_tests
-                && ((d.sym.flags & SYM_FLAG_TEST) != 0 || (d.file.flags & FILE_FLAG_TEST) != 0))
-        {
-            continue;
+
+    if let Some(ty_name) = ty_opt {
+        let ty_query =
+            if let Some(pf) = path_opt { format!("{pf}:{ty_name}") } else { ty_name.to_string() };
+        let ty_defs = find_ranked_defs_ext(idx, &ty_query, ignore_case)?;
+        for d in ty_defs {
+            if !file_matches_lang(&d.file, lang_mask)
+                || (no_tests
+                    && ((d.sym.flags & SYM_FLAG_TEST) != 0 || (d.file.flags & FILE_FLAG_TEST) != 0))
+            {
+                continue;
+            }
+            if !matches!(
+                d.sym.sym_kind(),
+                SymKind::Struct
+                    | SymKind::Class
+                    | SymKind::Interface
+                    | SymKind::Trait
+                    | SymKind::Enum
+                    | SymKind::Union
+                    | SymKind::Contract
+                    | SymKind::Table
+            ) {
+                continue;
+            }
+            let rel = idx.str_span(d.file.path)?;
+            if rh.read_rel_bounded_into(rel, MAX_SOURCE_FILE_BYTES, &mut src_buf).is_err()
+                || src_buf.is_empty()
+            {
+                continue;
+            }
+            build_line_offsets(&src_buf, active_tier(), &mut line_offs);
+            if line_offs.is_empty() {
+                continue;
+            }
+            let actual_lines = if src_buf.ends_with(b"\n") && line_offs.len() > 1 {
+                (line_offs.len() - 1) as u32
+            } else {
+                line_offs.len() as u32
+            };
+            if let Some((fld_ln, fld_sig)) = find_member_line_in_type_span(
+                &src_buf,
+                &line_offs,
+                d.sym.decl_line,
+                d.sym.end_line,
+                actual_lines,
+                member,
+            ) {
+                let ty_canon = idx.str_span(d.sym.name)?;
+                let kind_lbl = if d.sym.sym_kind() == SymKind::Enum { "variant" } else { "field" };
+                if json {
+                    let mut out = String::with_capacity(192);
+                    jput!(
+                        &mut out,
+                        "{\"definitions\":[{\"path\":",
+                        (rel),
+                        [
+                            ",\"line\":{fld_ln},\"end_line\":{fld_ln},\"kind\":\"{kind_lbl}\",\"name\":"
+                        ],
+                        (member),
+                        [
+                            ",\"exported\":{},\"test\":{},\"reexport\":false,\"prototype\":false,\"scope\":",
+                            (d.sym.flags & SYM_FLAG_EXPORTED) != 0,
+                            (d.sym.flags & SYM_FLAG_TEST) != 0
+                        ],
+                        (ty_canon),
+                        ",\"sig\":",
+                        (&fld_sig),
+                        "}]}\n"
+                    );
+                    return Ok(Some((out, true)));
+                }
+                let out = format!(
+                    "{}:{fld_ln}-{fld_ln}\t[{kind_lbl}]\t{}.{}\n",
+                    disp(rel, tty),
+                    disp(ty_canon, tty),
+                    disp(&fld_sig, tty)
+                );
+                return Ok(Some((out, true)));
+            }
         }
-        if !matches!(
-            d.sym.sym_kind(),
-            SymKind::Struct
-                | SymKind::Class
-                | SymKind::Interface
-                | SymKind::Trait
-                | SymKind::Enum
-                | SymKind::Union
-                | SymKind::Contract
-                | SymKind::Table
-        ) {
-            continue;
+        return Ok(None);
+    }
+
+    // Unqualified (`def-bare`) fallback: resolve bare enum variants, struct/class fields,
+    // and top-level unindexed module variables/dicts/prompts (`phase_prompts = { ... }`).
+    if member.len() < 2 {
+        return Ok(None);
+    }
+    let all_files = idx.all_files()?;
+    let mut ref_fids = HashSet::new();
+    let mut ref_ids = Vec::new();
+    idx.lookup_refs_by_name(member, &mut ref_ids)?;
+    for rid in ref_ids {
+        let r = idx.rref(rid)?;
+        ref_fids.insert(r.file_id);
+    }
+    let mut cand_fids = Vec::with_capacity(all_files.len().min(96));
+    for pass in [true, false] {
+        for (fid_usize, df) in all_files.iter().enumerate() {
+            let fid = fid_usize as u32;
+            if (ref_fids.contains(&fid)) != pass {
+                continue;
+            }
+            if !file_matches_lang(df, lang_mask) || (no_tests && (df.flags & FILE_FLAG_TEST) != 0) {
+                continue;
+            }
+            let rel = idx.str_span(df.path)?;
+            if let Some(pf) = path_opt
+                && !path_matches_filter(rel, pf)
+            {
+                continue;
+            }
+            cand_fids.push(fid);
+            if cand_fids.len() >= 96 {
+                break;
+            }
         }
-        let rel = idx.str_span(d.file.path)?;
+        if cand_fids.len() >= 96 {
+            break;
+        }
+    }
+
+    let mut top_var_fallback: Option<(String, bool, u32, u32, String)> = None;
+    for fid in cand_fids {
+        let df = idx.file(fid)?;
+        let rel = idx.str_span(df.path)?;
         if rh.read_rel_bounded_into(rel, MAX_SOURCE_FILE_BYTES, &mut src_buf).is_err()
             || src_buf.is_empty()
         {
@@ -1716,44 +1833,94 @@ pub(crate) fn try_find_enclosing_field_def(
         } else {
             line_offs.len() as u32
         };
-        if let Some((fld_ln, fld_sig)) = find_member_line_in_type_span(
-            &src_buf,
-            &line_offs,
-            d.sym.decl_line,
-            d.sym.end_line,
-            actual_lines,
-            member,
-        ) {
-            let ty_canon = idx.str_span(d.sym.name)?;
-            if json {
-                let mut out = String::with_capacity(192);
-                jput!(
-                    &mut out,
-                    "{\"definitions\":[{\"path\":",
-                    (rel),
-                    [",\"line\":{fld_ln},\"end_line\":{fld_ln},\"kind\":\"field\",\"name\":"],
-                    (member),
-                    [
-                        ",\"exported\":{},\"test\":{},\"reexport\":false,\"prototype\":false,\"scope\":",
-                        (d.sym.flags & SYM_FLAG_EXPORTED) != 0,
-                        (d.sym.flags & SYM_FLAG_TEST) != 0
-                    ],
-                    (ty_canon),
-                    ",\"sig\":",
-                    (&fld_sig),
-                    "}]}\n"
+        for s in idx.file_syms(&df)? {
+            if no_tests && (s.flags & SYM_FLAG_TEST) != 0 {
+                continue;
+            }
+            if !matches!(
+                s.sym_kind(),
+                SymKind::Struct
+                    | SymKind::Class
+                    | SymKind::Interface
+                    | SymKind::Trait
+                    | SymKind::Enum
+                    | SymKind::Union
+                    | SymKind::Contract
+                    | SymKind::Table
+            ) {
+                continue;
+            }
+            if let Some((fld_ln, fld_sig)) = find_member_line_in_type_span(
+                &src_buf,
+                &line_offs,
+                s.decl_line,
+                s.end_line,
+                actual_lines,
+                member,
+            ) {
+                let ty_canon = idx.str_span(s.name)?;
+                let kind_lbl = if s.sym_kind() == SymKind::Enum { "variant" } else { "field" };
+                if json {
+                    let mut out = String::with_capacity(192);
+                    jput!(
+                        &mut out,
+                        "{\"definitions\":[{\"path\":",
+                        (rel),
+                        [
+                            ",\"line\":{fld_ln},\"end_line\":{fld_ln},\"kind\":\"{kind_lbl}\",\"name\":"
+                        ],
+                        (member),
+                        [
+                            ",\"exported\":{},\"test\":{},\"reexport\":false,\"prototype\":false,\"scope\":",
+                            (s.flags & SYM_FLAG_EXPORTED) != 0,
+                            (s.flags & SYM_FLAG_TEST) != 0
+                        ],
+                        (ty_canon),
+                        ",\"sig\":",
+                        (&fld_sig),
+                        "}]}\n"
+                    );
+                    return Ok(Some((out, true)));
+                }
+                let out = format!(
+                    "{}:{fld_ln}-{fld_ln}\t[{kind_lbl}]\t{}.{}\n",
+                    disp(rel, tty),
+                    disp(ty_canon, tty),
+                    disp(&fld_sig, tty)
                 );
                 return Ok(Some((out, true)));
             }
-            let out = format!(
-                "{}:{fld_ln}-{fld_ln}\t[field]\t{}.{}\n",
-                disp(rel, tty),
-                disp(ty_canon, tty),
-                disp(&fld_sig, tty)
+        }
+        if top_var_fallback.is_none()
+            && let Some((decl_ln, end_ln, sig_s)) =
+                find_top_level_unindexed_decl(&src_buf, &line_offs, actual_lines, member)
+        {
+            top_var_fallback =
+                Some((rel.to_string(), (df.flags & FILE_FLAG_TEST) != 0, decl_ln, end_ln, sig_s));
+        }
+    }
+
+    if let Some((rel, is_test, decl_ln, end_ln, sig_s)) = top_var_fallback {
+        if json {
+            let mut out = String::with_capacity(192);
+            jput!(
+                &mut out,
+                "{\"definitions\":[{\"path\":",
+                (&rel),
+                [",\"line\":{decl_ln},\"end_line\":{end_ln},\"kind\":\"var\",\"name\":"],
+                (member),
+                [
+                    ",\"exported\":true,\"test\":{is_test},\"reexport\":false,\"prototype\":false,\"sig\":"
+                ],
+                (&sig_s),
+                "}]}\n"
             );
             return Ok(Some((out, true)));
         }
+        let out = format!("{}:{decl_ln}-{end_ln}\t[var]\t{}\n", disp(&rel, tty), disp(&sig_s, tty));
+        return Ok(Some((out, true)));
     }
+
     Ok(None)
 }
 
