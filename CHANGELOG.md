@@ -4,6 +4,15 @@ All notable changes to `ZenMap` (`zmap`) are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.16] - 2027-01-02
+
+### Fixed & Improved
+
+- **`ast-grep` wrapper shim coverage, selectivity, and large-monorepo speed (`+326` live `ast-grep` shim queries in 15m):**
+  - **`ast-grep scan` multi-rule, YAML block-scalar, `any:` / `not:`, and JSON rule narrowing (`src/shim_ast.rs`):** Upgraded `extract_scan_rules` to accelerate multi-document `---` rule packs (`1..=16` rules), `rule.any` branches (unioning literal anchors when every branch yields a positive literal anchor), `not:` / `stopBy` / `constraints` predicates (skipping negated subtrees without polluting anchors), multiline `message: |` / `note: |` prose scalars, single-line JSON/flow `--inline-rules '{"id":...}'`, `<= 2` explicit file short-circuiting before rule fallback, and `ast-grep 0.51.4` `scan` CLI flags (`--files-with-matches`, `-A`/`-B`/`-C`, `--max-results`, `--min-severity`, `--error`/`--warning`/`--info`/`--hint`/`--off`), while accurately separating `ag_fb_rewrite_cfg` vs `ag_fb_no_anchor` vs `ag_fb_subcmd` telemetry.
+  - **Eliminated 3-char keyword anchor shadowing:** Expanded `AST_KEYWORDS` across all 10 languages (`let`, `def`, `pub`, `var`, `for`, `try`, `new`, `mod`, `use`, `and`, `not`, `set`, `end`, `int`, `map`, `nil`, etc., compile-time sortedness/ASCII verified + `O(log N)` binary search) so patterns like `let $X = cal($Y)` or `def get($X):` narrow on the selective identifier (`cal` / `get`) rather than matching every file in the repo.
+  - **`--json` path-collision & `ast-grep 0.51.4` normalization + giant `.zmi` bypass:** Guarded `--json <style>` against real paths named `stream`/`compact`/`pretty`, normalized legacy space-separated `--json style` to `--json=style` for `ast-grep 0.51.4`, skipped opening `> 8 MiB` `.zmi` monorepo indexes when `zrg`/`rg` is available (`5 ms` trigram narrowing vs `6,000`-directory freshness `stat`s), and split `src/shim.rs` (`47 KB`) + `src/shim_ast.rs` (`73 KB`) cleanly under the modularity ceiling.
+
 ## [0.1.15] - 2027-01-02
 
 ### Fixed & Improved

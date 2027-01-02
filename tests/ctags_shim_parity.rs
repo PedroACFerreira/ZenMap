@@ -551,6 +551,54 @@ fn ctags_etags_readtags_differential_parity_and_loop_safe_fallback() {
             .output()
             .unwrap();
 
+        // 3-char keywords (`let`, `def`, `pub`) never shadow 3-char real identifiers (`cal`)!
+        let kw_shadow = Command::new(bin_d.join("ast-grep"))
+            .current_dir(&repo)
+            .env("ZMAP_CACHE_DIR", &cache)
+            .env("HOME", &fake_home)
+            .env("ZMAP_NO_GREP_FOR_TEST", "1")
+            .args(["-l", "rust", "--json=compact", "-p", "let $X = cal($Y)"])
+            .output()
+            .unwrap();
+        assert_eq!(kw_shadow.status.code(), Some(1));
+        assert_eq!(String::from_utf8_lossy(&kw_shadow.stdout), "[]\n");
+
+        // Multi-doc `---` YAML + `message: |` prose + `any:` + `not:`/`stopBy` + `--files-with-matches`,
+        // plus flow-JSON `--inline-rules`!
+        let scan_multi = Command::new(bin_d.join("ast-grep"))
+            .current_dir(&repo)
+            .env("ZMAP_CACHE_DIR", &cache)
+            .env("HOME", &fake_home)
+            .args([
+                "scan",
+                "--files-with-matches",
+                "--inline-rules",
+                "id: r1\nlanguage: python\nmessage: |\n  Prose line without colon\nrule:\n  any:\n    - pattern: target_py_fn($$$)\n    - pattern: missing_branch_fn_999($$$)\n  not:\n    inside:\n      kind: class_definition\n      stopBy: end\n---\nid: r2\nlanguage: python\nrule:\n  pattern: also_missing_fn_999($$$)\n",
+            ])
+            .output()
+            .unwrap();
+        assert!(scan_multi.status.success());
+        let scan_multi_out = String::from_utf8_lossy(&scan_multi.stdout);
+        assert!(
+            scan_multi_out.contains("py_pkg/alpha.py") && !scan_multi_out.contains("beta.py"),
+            "expected multi-doc/any scan to narrow to alpha.py, got: {scan_multi_out}"
+        );
+
+        let scan_json_miss = Command::new(bin_d.join("ast-grep"))
+            .current_dir(&repo)
+            .env("ZMAP_CACHE_DIR", &cache)
+            .env("HOME", &fake_home)
+            .args([
+                "scan",
+                "--json=compact",
+                "--inline-rules",
+                "{\"id\":\"j1\",\"language\":\"python\",\"rule\":{\"pattern\":\"missing_json_fn_999($$$)\"}}",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(scan_json_miss.status.code(), Some(0));
+        assert_eq!(String::from_utf8_lossy(&scan_json_miss.stdout), "[]\n");
+
         let st_json = Command::new(zmap_bin())
             .env("ZMAP_CACHE_DIR", &cache)
             .args(["--stats", "--json"])
@@ -558,8 +606,10 @@ fn ctags_etags_readtags_differential_parity_and_loop_safe_fallback() {
             .unwrap();
         let st_str = String::from_utf8_lossy(&st_json.stdout);
         assert!(
-            st_str.contains("\"shim_queries\":11") && st_str.contains("\"ag_fb_no_anchor\":0"),
-            "expected 11 wrapper queries and 0 no-anchor fallbacks, got: {st_str}"
+            st_str.contains("\"shim_queries\":14")
+                && st_str.contains("\"ag_fb_no_anchor\":0")
+                && st_str.contains("\"ag_fb_subcmd\":0"),
+            "expected 14 wrapper queries and 0 no-anchor/subcmd fallbacks, got: {st_str}"
         );
 
         // `--unwire-agents` removes shims and restores original `ast-grep` byte-for-byte!
