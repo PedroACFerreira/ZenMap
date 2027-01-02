@@ -139,6 +139,7 @@ fn scan_py_body_calls(
     let toks = &ctx.lex.toks;
     let end = close_b.min(toks.len());
     let mut paren_depth = 0u32;
+    let mut pending_local: Option<u64> = None;
     let mut i = open_b + 1;
     while i < end {
         match toks[i].kind {
@@ -149,6 +150,13 @@ fn scan_py_body_calls(
             }
             TKind::RParen | TKind::RBrack => {
                 paren_depth = paren_depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            TKind::Newline | TKind::Semi if paren_depth == 0 => {
+                if let Some(pl) = pending_local.take() {
+                    locals.push(pl);
+                }
                 i += 1;
                 continue;
             }
@@ -204,7 +212,9 @@ fn scan_py_body_calls(
                 && toks[i + 1].kind == TKind::Eq
                 && (i == 0 || toks[i - 1].kind != TKind::Dot)
             {
-                locals.push(fnv1a_64(ident));
+                if let Some(pl) = pending_local.replace(fnv1a_64(ident)) {
+                    locals.push(pl);
+                }
                 i += 2;
                 continue;
             }
@@ -216,9 +226,9 @@ fn scan_py_body_calls(
                 && ctx.lex.close_of(i + 1).is_some_and(|rb| {
                     rb < end && rb + 1 < end && toks[rb + 1].kind == TKind::LParen
                 });
-            if (is_direct_call || is_generic_call) && !is_py_builtin_call(ident) {
-                let has_dot =
-                    i >= 2 && toks[i - 1].kind == TKind::Dot && toks[i - 2].kind != TKind::Dot;
+            let has_dot =
+                i >= 2 && toks[i - 1].kind == TKind::Dot && toks[i - 2].kind != TKind::Dot;
+            if (is_direct_call || is_generic_call) && (has_dot || !is_py_builtin_call(ident)) {
                 let (qual, is_attr) = if has_dot && toks[i - 2].kind == TKind::Ident {
                     let q = toks[i - 2].slice(ctx.src);
                     (if matches!(q, b"self" | b"cls") { b"" as &[u8] } else { q }, true)

@@ -625,4 +625,89 @@ fn round_two_telemetry_security_scanner_and_slice_regressions() {
             assert!(hlp.status.success(), "{name} standalone --help failed");
         }
     }
+
+    // 9. Grok 5 CLI, Shim, Cache, & Self-Update Security Regressions (`v0.1.15`)
+    {
+        // `zmap slice src/View.tsx:,` empty comma selector exits 2 cleanly without panicking!
+        let empty_sel = Command::new(zmap_bin())
+            .current_dir(&repo)
+            .env("ZMAP_CACHE_DIR", &cache)
+            .args(["slice", "src/View.tsx:,"])
+            .output()
+            .unwrap();
+        assert_eq!(empty_sel.status.code(), Some(2));
+
+        // `zmap refs -i` performs case-insensitive lookup (matching `def -i` / `rg -i`)!
+        let refs_icase = Command::new(zmap_bin())
+            .current_dir(&repo)
+            .env("ZMAP_CACHE_DIR", &cache)
+            .args(["refs", "-i", "onsave"])
+            .output()
+            .unwrap();
+        assert!(
+            refs_icase.status.success(),
+            "refs -i failed: {}",
+            String::from_utf8_lossy(&refs_icase.stderr)
+        );
+        assert!(String::from_utf8_lossy(&refs_icase.stdout).contains("onSave"));
+
+        // Unknown `-l bogus` exits 2 instead of silently scanning all languages!
+        let bad_lang = Command::new(zmap_bin())
+            .current_dir(&repo)
+            .env("ZMAP_CACHE_DIR", &cache)
+            .args(["def", "-l", "boguslang", "Panel"])
+            .output()
+            .unwrap();
+        assert_eq!(bad_lang.status.code(), Some(2));
+
+        // `XDG_CACHE_HOME=/.../zmap` must NOT double-nest `zmap/zmap/v1`!
+        let xdg_zmap = scratch.path().join("xdg_already_zmap").join("zmap");
+        fs::create_dir_all(&xdg_zmap).unwrap();
+        let xdg_run = Command::new(zmap_bin())
+            .current_dir(&repo)
+            .env_remove("ZMAP_CACHE_DIR")
+            .env("XDG_CACHE_HOME", &xdg_zmap)
+            .args(["def", "Panel"])
+            .output()
+            .unwrap();
+        assert!(xdg_run.status.success());
+        assert!(xdg_zmap.join("v1").is_dir(), "expected v1 directly under XDG_CACHE_HOME=.../zmap");
+        assert!(!xdg_zmap.join("zmap").exists(), "double-nested zmap/zmap/v1 created!");
+
+        // `ast-grep scan -r <rule.yml>` with YAML block scalar `pattern: |` narrows cleanly!
+        let sg_bin_dir = scratch.path().join("sg_block_bin");
+        fs::create_dir_all(&sg_bin_dir).unwrap();
+        let sg_shim = sg_bin_dir.join(format!("ast-grep{}", std::env::consts::EXE_SUFFIX));
+        fs::copy(zmap_bin(), &sg_shim).unwrap();
+        let rule_yml = scratch.path().join("block_rule.yml");
+        fs::write(
+            &rule_yml,
+            "id: test-block\nlanguage: tsx\nrule:\n  all:\n    - pattern: |\n        missing_block_scalar_fn_999($A)\n",
+        )
+        .unwrap();
+        let sg_scan_miss = Command::new(&sg_shim)
+            .current_dir(&repo)
+            .env("ZMAP_CACHE_DIR", &cache)
+            .args(["scan", "-r", rule_yml.to_str().unwrap(), "--json=compact"])
+            .output()
+            .unwrap();
+        assert_eq!(sg_scan_miss.status.code(), Some(0));
+        assert_eq!(String::from_utf8_lossy(&sg_scan_miss.stdout), "[]\n");
+
+        // `--quiet-auto` ignores untrusted `ZMAP_UPDATE_BASE_URL=file://...` override!
+        let qa_home = scratch.path().join("qa_home");
+        let qa_bin_dir = qa_home.join(".local/bin");
+        fs::create_dir_all(&qa_bin_dir).unwrap();
+        let qa_zmap = qa_bin_dir.join(format!("zmap{}", std::env::consts::EXE_SUFFIX));
+        fs::copy(zmap_bin(), &qa_zmap).unwrap();
+        let qa_out = Command::new(&qa_zmap)
+            .env("HOME", &qa_home)
+            .env("ZMAP_CACHE_DIR", scratch.path().join("qa_cache"))
+            .env("ZMAP_UPDATE_BASE_URL", "file:///nonexistent_hijack")
+            .env("ZMAP_UPDATE_LATEST_TAG", "v99.9.9")
+            .args(["--update", "--quiet-auto"])
+            .output()
+            .unwrap();
+        assert_eq!(qa_out.status.code(), Some(0));
+    }
 }

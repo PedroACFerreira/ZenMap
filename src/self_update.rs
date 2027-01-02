@@ -55,7 +55,10 @@ fn env_bool(key: &str) -> Option<bool> {
     parse_bool(&env::var_os(key)?.to_string_lossy())
 }
 
-fn github_repo_url() -> Result<String, String> {
+fn github_repo_url(allow_override: bool) -> Result<String, String> {
+    if !allow_override {
+        return Ok(REPO_URL.to_owned());
+    }
     let Some(raw) = env::var("ZMAP_GITHUB_REPO").ok().filter(|s| !s.trim().is_empty()) else {
         return Ok(REPO_URL.to_owned());
     };
@@ -269,7 +272,16 @@ pub(crate) fn maybe_spawn_background_autoupdate() {
         return;
     }
     let mut cmd = Command::new(exe);
-    for k in ["ZMAP_SHIM_PIDS", "ZMAP_SHIM_INOS", "ZMAP_SHIM_DEPTH"] {
+    for k in [
+        "ZMAP_SHIM_PIDS",
+        "ZMAP_SHIM_INOS",
+        "ZMAP_SHIM_DEPTH",
+        "ZMAP_GITHUB_REPO",
+        "ZMAP_UPDATE_BASE_URL",
+        "ZMAP_UPDATE_LATEST_TAG",
+        "ZMAP_UPDATE_TARGET",
+        "ZMAP_UPDATE_INSTALL_DIR",
+    ] {
         cmd.env_remove(k);
     }
     cmd.current_dir(&root)
@@ -410,7 +422,7 @@ fn current_target_triple(os: &str, arch: &str) -> String {
     }
 }
 
-fn release_targets() -> Result<Vec<&'static str>, String> {
+fn release_targets(allow_override: bool) -> Result<Vec<&'static str>, String> {
     let (os, mut arch) = (env::consts::OS, env::consts::ARCH);
     if (os, arch) == ("macos", "x86_64")
         && run(Command::new("/usr/sbin/sysctl").args(["-n", "hw.optional.arm64"]))
@@ -419,7 +431,8 @@ fn release_targets() -> Result<Vec<&'static str>, String> {
         arch = "aarch64";
     }
     let native = current_target_triple(os, arch);
-    let want = env::var("ZMAP_UPDATE_TARGET").unwrap_or(native);
+    let want =
+        if allow_override { env::var("ZMAP_UPDATE_TARGET").unwrap_or(native) } else { native };
     let hits: Vec<_> =
         RELEASE_TARGETS.split_ascii_whitespace().filter(|t| t.starts_with(want.trim())).collect();
     if hits.is_empty() || want.trim().is_empty() {
@@ -446,14 +459,21 @@ fn powershell(script: &str) -> Command {
     cmd
 }
 
-fn download(url: &str, dest: &Path) -> Result<(), String> {
+fn download(url: &str, dest: &Path, allow_file_url: bool) -> Result<(), String> {
     const TOOLS: [(bool, &str, &str); 4] = [
-        (true, CURL, "-fsSL --proto =https --tlsv1.2 --connect-timeout 10 --max-time 180 -o"),
-        (cfg!(unix), "wget", "-q --https-only -T 30 -O"),
+        (
+            true,
+            CURL,
+            "-q -fsSL --proto =https --proto-redir =https --tlsv1.2 --max-filesize 67108864 --connect-timeout 10 --max-time 180 -o",
+        ),
+        (cfg!(unix), "wget", "-q --https-only --max-redirect=5 --tries=2 -T 30 -O"),
         (cfg!(any(target_os = "freebsd", target_os = "dragonfly")), "fetch", "-q -T 30 -o"),
         (cfg!(target_os = "openbsd"), "ftp", "-V -o"),
     ];
     if let Some(local) = url.strip_prefix("file://") {
+        if !allow_file_url {
+            return Err("refusing file:// update URL in background auto-update".into());
+        }
         let local = if cfg!(windows) { local.trim_start_matches('/') } else { local };
         return fs::copy(local, dest).map(drop).map_err(|e| format!("cannot read {local}: {e}"));
     }
@@ -474,22 +494,34 @@ fn download(url: &str, dest: &Path) -> Result<(), String> {
     if fetched { Ok(()) } else { Err(format!("download failed: {url}")) }
 }
 
-fn latest_release_tag(repo: &str, staging: &Path) -> Result<String, String> {
-    if let Ok(tag) = env::var("ZMAP_UPDATE_LATEST_TAG") {
+fn latest_release_tag(repo: &str, staging: &Path, allow_override: bool) -> Result<String, String> {
+    if allow_override && let Ok(tag) = env::var("ZMAP_UPDATE_LATEST_TAG") {
         return Some(tag.trim().to_owned())
             .filter(|t| is_valid_release_tag(t))
             .ok_or_else(|| "ZMAP_UPDATE_LATEST_TAG is not a valid release tag".into());
     }
     let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let mut head = Command::new(CURL);
-    head.args(["-fsSLI", "--proto", "=https", "--tlsv1.2", "--max-time", "20", "-o", null]);
+    head.args([
+        "-q",
+        "-fsSLI",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--tlsv1.2",
+        "--max-time",
+        "20",
+        "-o",
+        null,
+    ]);
     head.args(["-w", "%{url_effective}"]).arg(format!("{repo}/releases/latest"));
     if let Some(tag) = run(&mut head).as_deref().and_then(extract_tag_from_url) {
         return Ok(tag.to_owned());
     }
     let api = repo.replace("https://github.com/", "https://api.github.com/repos/");
     let json = staging.join("latest.json");
-    download(&format!("{api}/releases/latest"), &json)?;
+    download(&format!("{api}/releases/latest"), &json, false)?;
     let body = fs::read(&json).map_err(|e| e.to_string())?;
     extract_json_tag_name(&String::from_utf8_lossy(&body))
         .map(str::to_owned)
@@ -616,6 +648,8 @@ fn stage_target(
     target: &str,
     sums: &str,
     staging: &Path,
+    expected_ver: Option<&str>,
+    allow_file_url: bool,
 ) -> Result<Result<PathBuf, String>, String> {
     let ext = if target.contains("windows") { "zip" } else { "tar.gz" };
     let name = format!("zmap-{target}.{ext}");
@@ -623,7 +657,7 @@ fn stage_target(
         return Ok(Err(format!("SHA256SUMS has no entry for {name}")));
     };
     let (archive, unpacked) = (staging.join(&name), staging.join(target));
-    download(&format!("{base}/{name}"), &archive)?;
+    download(&format!("{base}/{name}"), &archive, allow_file_url)?;
     let got = sha256_file_hex(&archive).map_err(|e| format!("cannot read {name}: {e}"))?;
     if got != want {
         return Err(format!("SHA-256 mismatch for {name}: expected {want}, got {got}"));
@@ -640,8 +674,17 @@ fn stage_target(
         .ok_or_else(|| format!("{name} has no {bin_name}"))?;
     let mut probe = Command::new(&bin);
     probe.env("ZMAP_AUTOUPDATE_CHILD", "1").arg("--version");
-    let runs = run(&mut probe).is_some_and(|s| s.starts_with("zmap "));
-    Ok(if runs { Ok(bin) } else { Err(format!("the {target} build does not run here")) })
+    let runs = run(&mut probe).is_some_and(|s| {
+        let trimmed = s.trim();
+        let Some(reported) = trimmed.strip_prefix("zmap ") else { return false };
+        let reported_ver = reported.split_ascii_whitespace().next().unwrap_or("");
+        expected_ver.is_none_or(|ev| reported_ver == ev)
+    });
+    Ok(if runs {
+        Ok(bin)
+    } else {
+        Err(format!("the {target} build does not run here or reported mismatched version"))
+    })
 }
 
 fn sweep_retired_binaries(dir: &Path) {
@@ -692,8 +735,8 @@ fn replace_binary(src: &Path, dir: &Path, name: &str, prefer_hardlink: bool) -> 
     })
 }
 
-fn install_dir(force: bool) -> Result<PathBuf, String> {
-    if let Some(dir) = env_path("ZMAP_UPDATE_INSTALL_DIR") {
+fn install_dir(force: bool, allow_override: bool) -> Result<PathBuf, String> {
+    if allow_override && let Some(dir) = env_path("ZMAP_UPDATE_INSTALL_DIR") {
         return if dir.is_absolute() { Ok(dir) } else { Err(format!("not absolute: {dir:?}")) };
     }
     let exe = env::current_exe().and_then(fs::canonicalize).map_err(|e| e.to_string())?;
@@ -731,7 +774,13 @@ fn refresh_already_wired_skills(new_bin: &Path) {
     }
 }
 
-fn perform_update(check_only: bool, force: bool, json: bool) -> Result<String, String> {
+fn perform_update(
+    check_only: bool,
+    force: bool,
+    quiet_auto: bool,
+    json: bool,
+) -> Result<String, String> {
+    let allow_override = !quiet_auto;
     let root = cache_root_dir().ok_or("cannot resolve a private cache directory")?;
     create_private_dir_all(&root)
         .map_err(|e| format!("cannot initialize {}: {e}", root.display()))?;
@@ -740,11 +789,13 @@ fn perform_update(check_only: bool, force: bool, json: bool) -> Result<String, S
     let _ = fs::remove_dir_all(&staging.0);
     create_private_dir_all(&staging.0)
         .map_err(|e| format!("cannot stage in {}: {e}", root.display()))?;
-    let repo = github_repo_url()?;
-    let tag = latest_release_tag(&repo, &staging.0)?;
+    let repo = github_repo_url(allow_override)?;
+    let tag = latest_release_tag(&repo, &staging.0, allow_override)?;
     let ver = tag.strip_prefix('v').unwrap_or(&tag);
     let newer = parse_semver(ver) > parse_semver(VERSION);
-    let _ = touch_stamp(&root);
+    if !check_only {
+        let _ = touch_stamp(&root);
+    }
     if !newer && (check_only || !force) {
         return Ok(if json {
             format!(
@@ -764,16 +815,17 @@ fn perform_update(check_only: bool, force: bool, json: bool) -> Result<String, S
         });
     }
 
-    let dir = install_dir(force)?;
-    let base = env::var("ZMAP_UPDATE_BASE_URL")
-        .unwrap_or_else(|_| format!("{repo}/releases/download/{tag}"));
+    let dir = install_dir(force, allow_override)?;
+    let custom_base = allow_override.then(|| env::var("ZMAP_UPDATE_BASE_URL").ok()).flatten();
+    let expected_ver = if custom_base.is_none() { Some(ver) } else { None };
+    let base = custom_base.unwrap_or_else(|| format!("{repo}/releases/download/{tag}"));
     let sums_file = staging.0.join("SHA256SUMS");
-    download(&format!("{base}/SHA256SUMS"), &sums_file)?;
+    download(&format!("{base}/SHA256SUMS"), &sums_file, allow_override)?;
     let sums = fs::read_to_string(&sums_file).map_err(|e| format!("bad SHA256SUMS: {e}"))?;
-    let (mut targets, mut reasons) = (release_targets()?.into_iter(), Vec::new());
+    let (mut targets, mut reasons) = (release_targets(allow_override)?.into_iter(), Vec::new());
     let new_bin = loop {
         let Some(target) = targets.next() else { return Err(reasons.join("; ")) };
-        match stage_target(&base, target, &sums, &staging.0)? {
+        match stage_target(&base, target, &sums, &staging.0, expected_ver, allow_override)? {
             Ok(bin) => break bin,
             Err(why) => reasons.push(why),
         }
@@ -817,7 +869,7 @@ pub(crate) fn run_update_cli(
     quiet: bool,
     json: bool,
 ) -> Result<String, (i32, String)> {
-    match perform_update(check, force, json) {
+    match perform_update(check, force, quiet, json) {
         _ if quiet => Ok(String::new()),
         res => res.map_err(|e| (1, format!("zmap update failed: {e}"))),
     }

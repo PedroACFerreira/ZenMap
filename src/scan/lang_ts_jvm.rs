@@ -756,6 +756,15 @@ pub(in crate::scan) fn extract_ts_js(ctx: &mut ExtractCtx<'_>) {
                     continue;
                 }
 
+                if toks[p].kind == TKind::Ident
+                    && toks[p].slice(ctx.src) == b"const"
+                    && p + 1 < n
+                    && toks[p + 1].kind == TKind::Ident
+                    && toks[p + 1].slice(ctx.src) == b"enum"
+                {
+                    p += 1;
+                }
+
                 let kw = toks[p].slice(ctx.src);
                 let decl_ln = ctx.line(toks[p].off);
                 let attr_ln = meta.attr_or(decl_ln);

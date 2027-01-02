@@ -153,6 +153,30 @@ fn apply_ctags_languages_arg(spec: &str, mask: &mut Option<u64>) {
     }
 }
 
+fn ctags_languages_all_supported(spec: &str) -> bool {
+    let mut saw = false;
+    for part in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        saw = true;
+        let clean = part.trim_start_matches(['+', '-']);
+        if ctags_lang_bits(clean) == 0 {
+            return false;
+        }
+    }
+    saw
+}
+
+fn ctags_fields_supported(spec: &str) -> bool {
+    !spec.is_empty()
+        && !spec.contains('*')
+        && spec.bytes().all(|b| matches!(b, b'+' | b'-' | b'n' | b'k' | b'K' | b's' | b'f' | b'z'))
+}
+
+fn ctags_extras_supported(spec: &str) -> bool {
+    !spec.is_empty()
+        && !spec.contains('*')
+        && spec.bytes().all(|b| matches!(b, b'+' | b'-' | b'q' | b'f'))
+}
+
 fn ctags_fallback(kind: ShimKind, raw_args: &[String], t0: Instant) -> i32 {
     let rc = fallback_or_err(kind, raw_args);
     maybe_record_shim_query(
@@ -181,11 +205,19 @@ fn run_ctags_or_etags(default_etags: bool, raw_args: &[String]) -> i32 {
     let mut lang_filter: Option<u64> = None;
     let mut paths: Vec<PathBuf> = Vec::new();
 
+    let mut end_opts = false;
     let mut i = 0usize;
     while i < raw_args.len() {
         let a = raw_args[i].as_str();
+        if end_opts {
+            paths.push(PathBuf::from(a));
+            i += 1;
+            continue;
+        }
         match a {
+            "--" => end_opts = true,
             "-R" | "--recurse" | "--recurse=yes" => recursive = true,
+            "--recurse=no" => recursive = false,
             "-e" | "--etags" => format = TagsFormat::Etags,
             "-x" => format = TagsFormat::Xref,
             "-n" | "--excmd=number" => ex_line_nums = true,
@@ -203,21 +235,52 @@ fn run_ctags_or_etags(default_etags: bool, raw_args: &[String]) -> i32 {
                 };
                 out_file = Some(v.clone());
             }
-            _ if a.starts_with("-f") && a.len() > 2 => out_file = Some(a[2..].to_string()),
-            "--sort=yes" => sort_tags = true,
+            _ if (a.starts_with("-f") || a.starts_with("-o")) && a.len() > 2 => {
+                out_file = Some(a[2..].to_string());
+            }
+            _ if a.starts_with("--output=") && a.len() > "--output=".len() => {
+                out_file = Some(a["--output=".len()..].to_string());
+            }
+            "--sort=yes" | "--sort=foldcase" => sort_tags = true,
             "--sort=no" | "-u" => sort_tags = false,
             "--totals" | "--totals=yes" | "--totals=no" => {}
-            _ if (a.starts_with("--fields=")
-                || a.starts_with("--extras=")
-                || a.starts_with("--languages="))
-                && has_real() =>
-            {
-                return ctags_fallback(fb_kind, raw_args, t0);
-            }
             _ if a.starts_with("--languages=") => {
-                apply_ctags_languages_arg(&a["--languages=".len()..], &mut lang_filter);
+                let spec = &a["--languages=".len()..];
+                if !ctags_languages_all_supported(spec) && has_real() {
+                    return ctags_fallback(fb_kind, raw_args, t0);
+                }
+                apply_ctags_languages_arg(spec, &mut lang_filter);
             }
-            _ if a.starts_with("--fields=") || a.starts_with("--extras=") => {}
+            _ if a.starts_with("--fields=") => {
+                if !ctags_fields_supported(&a["--fields=".len()..]) && has_real() {
+                    return ctags_fallback(fb_kind, raw_args, t0);
+                }
+            }
+            _ if a.starts_with("--extras=") => {
+                if !ctags_extras_supported(&a["--extras=".len()..]) && has_real() {
+                    return ctags_fallback(fb_kind, raw_args, t0);
+                }
+            }
+            _ if a.starts_with('-')
+                && !a.starts_with("--")
+                && a.len() > 2
+                && a[1..]
+                    .bytes()
+                    .all(|b| matches!(b, b'R' | b'e' | b'x' | b'n' | b'N' | b'a' | b'u')) =>
+            {
+                for b in a[1..].bytes() {
+                    match b {
+                        b'R' => recursive = true,
+                        b'e' => format = TagsFormat::Etags,
+                        b'x' => format = TagsFormat::Xref,
+                        b'n' => ex_line_nums = true,
+                        b'N' => ex_line_nums = false,
+                        b'a' => append = true,
+                        b'u' => sort_tags = false,
+                        _ => {}
+                    }
+                }
+            }
             _ if a.starts_with('-') && a != "-" => return ctags_fallback(fb_kind, raw_args, t0),
             _ => paths.push(PathBuf::from(a)),
         }
@@ -227,6 +290,13 @@ fn run_ctags_or_etags(default_etags: bool, raw_args: &[String]) -> i32 {
     if !recursive {
         if paths.is_empty() {
             return ctags_fallback(fb_kind, raw_args, t0);
+        }
+        if paths.iter().any(|p| p != Path::new("-") && !p.exists()) {
+            if has_real() {
+                return ctags_fallback(fb_kind, raw_args, t0);
+            }
+            eprintln!("ctags (zmap): input file does not exist");
+            return 1;
         }
         if paths.iter().any(|p| !p.is_dir() && Lang::from_path(p).is_none()) && has_real() {
             return ctags_fallback(fb_kind, raw_args, t0);
@@ -822,7 +892,12 @@ fn emit_tags(
 
 // ==================== READTAGS SHIM ====================
 
-fn write_readtags_line(out: &mut impl Write, line: &[u8], show_ext_fields: bool) -> usize {
+fn write_readtags_line(
+    out: &mut impl Write,
+    line: &[u8],
+    show_ext_fields: bool,
+    line_nums: bool,
+) -> usize {
     let line = line.strip_suffix(b"\r").unwrap_or(line);
     if show_ext_fields {
         let _ = out.write_all(line);
@@ -860,8 +935,19 @@ fn write_readtags_line(out: &mut impl Write, line: &[u8], show_ext_fields: bool)
         }
     }
     let _ = out.write_all(&line[..cut]);
+    let mut written = cut + 1;
+    if line_nums && cut < line.len() {
+        for field in line[cut..].split(|&b| b == b'\t') {
+            if field.starts_with(b"line:") {
+                let _ = out.write_all(b";\"\t");
+                let _ = out.write_all(field);
+                written += 3 + field.len();
+                break;
+            }
+        }
+    }
     let _ = out.write_all(b"\n");
-    cut + 1
+    written
 }
 
 enum TagData {
@@ -1111,7 +1197,7 @@ fn run_readtags(raw_args: &[String]) -> i32 {
     if list_all {
         for line in data.split(|&b| b == b'\n') {
             if !line.is_empty() && !line.starts_with(b"!") {
-                emitted_bytes += write_readtags_line(&mut out, line, show_ext);
+                emitted_bytes += write_readtags_line(&mut out, line, show_ext, line_nums);
             }
         }
         let _ = out.flush();
@@ -1172,7 +1258,7 @@ fn run_readtags(raw_args: &[String]) -> i32 {
                     let matched =
                         if prefix_match { name.starts_with(q_bytes) } else { name == q_bytes };
                     if matched {
-                        emitted_bytes += write_readtags_line(&mut out, line, show_ext);
+                        emitted_bytes += write_readtags_line(&mut out, line, show_ext, line_nums);
                     } else if name > q_bytes && (!prefix_match || !name.starts_with(q_bytes)) {
                         break;
                     }
@@ -1198,7 +1284,7 @@ fn run_readtags(raw_args: &[String]) -> i32 {
                 (false, false) => name == q_bytes,
             };
             if matched {
-                emitted_bytes += write_readtags_line(&mut out, line, show_ext);
+                emitted_bytes += write_readtags_line(&mut out, line, show_ext, line_nums);
             }
         }
     }
@@ -1473,7 +1559,12 @@ fn matches_standalone_ast_lang(lang_low: &str, df_lang: Lang, rel_ws: &str) -> b
         "py" | "python" => df_lang == Lang::Python,
         "go" | "golang" => df_lang == Lang::Go,
         "ts" | "typescript" => df_lang == Lang::TypeScript,
-        "js" | "javascript" | "mjs" | "cjs" => df_lang == Lang::JavaScript,
+        "js" | "javascript" | "mjs" | "cjs" => {
+            df_lang == Lang::JavaScript
+                || (df_lang == Lang::Tsx
+                    && rel_ws.len() >= 4
+                    && rel_ws.as_bytes()[rel_ws.len() - 4..].eq_ignore_ascii_case(b".jsx"))
+        }
         "tsx" => {
             df_lang == Lang::Tsx
                 && rel_ws.len() >= 4
@@ -1487,104 +1578,137 @@ fn matches_standalone_ast_lang(lang_low: &str, df_lang: Lang, rel_ws: &str) -> b
         "java" => df_lang == Lang::Java,
         "sol" | "solidity" => df_lang == Lang::Solidity,
         "sql" | "postgres" | "postgresql" | "sqlite" | "mysql" => df_lang == Lang::Sql,
-        "c" => df_lang == Lang::C,
+        "c" => matches!(df_lang, Lang::C | Lang::Cpp),
         "cpp" | "c++" | "cxx" | "cc" | "hpp" => matches!(df_lang, Lang::Cpp | Lang::C),
         _ => false,
     }
 }
 
+fn strip_leading_decl_modifiers(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if let Some(after_attr) = s.strip_prefix("#[") {
+            let Some(rb) = after_attr.find(']') else { break };
+            s = &after_attr[rb + 1..];
+            continue;
+        }
+        if let Some(after_at) = s.strip_prefix('@') {
+            let mut idx = 0usize;
+            let bytes = after_at.as_bytes();
+            while idx < bytes.len()
+                && (bytes[idx].is_ascii_alphanumeric() || matches!(bytes[idx], b'_' | b'.'))
+            {
+                idx += 1;
+            }
+            if idx == 0 {
+                break;
+            }
+            let rest = after_at[idx..].trim_start();
+            if let Some(in_paren) = rest.strip_prefix('(') {
+                let Some(rp) = in_paren.find(')') else { break };
+                s = &in_paren[rp + 1..];
+            } else {
+                s = rest;
+            }
+            continue;
+        }
+        if let Some(after_pub) = s.strip_prefix("pub(")
+            && let Some(rp) = after_pub.find(')')
+        {
+            s = &after_pub[rp + 1..];
+            continue;
+        }
+        let mut matched_mod = false;
+        for m in [
+            "export ",
+            "default ",
+            "declare ",
+            "pub ",
+            "public ",
+            "protected ",
+            "private ",
+            "internal ",
+            "abstract ",
+            "final ",
+            "static ",
+            "virtual ",
+            "inline ",
+            "constexpr ",
+            "unsafe ",
+            "async ",
+        ] {
+            if let Some(rest) = s.strip_prefix(m) {
+                s = rest;
+                matched_mod = true;
+                break;
+            }
+        }
+        if !matched_mod {
+            break;
+        }
+    }
+    s
+}
+
 fn decl_ident_from_pattern<'a>(lang_raw: &str, pat: &'a str) -> Option<(&'static [Lang], &'a str)> {
-    let p = pat.trim_start();
+    let mut p = strip_leading_decl_modifiers(pat);
     let l = lang_raw.to_ascii_lowercase();
+    if matches!(l.as_str(), "rs" | "rust")
+        && let Some(rest) = p.strip_prefix("const fn ")
+    {
+        p = &p[6..]; // leave `"fn "`
+        let _ = rest;
+    }
+    if matches!(l.as_str(), "go" | "golang")
+        && let Some(after_fn) = p.strip_prefix("func")
+        && after_fn.starts_with([' ', '\t', '('])
+    {
+        let mut r = after_fn.trim_start();
+        if let Some(in_recv) = r.strip_prefix('(') {
+            let rp = in_recv.find(')')?;
+            r = in_recv[rp + 1..].trim_start();
+        }
+        let end = r
+            .as_bytes()
+            .iter()
+            .position(|&c| !(c.is_ascii_alphanumeric() || c == b'_'))
+            .unwrap_or(r.len());
+        if end > 0
+            && (r.as_bytes()[0].is_ascii_alphabetic() || r.starts_with('_'))
+            && !r.as_bytes().get(end).is_some_and(|&b| b >= 0x80)
+        {
+            return Some((&[Lang::Go], &r[..end]));
+        }
+        return None;
+    }
     let (langs, prefixes): (&'static [Lang], &[&str]) = match l.as_str() {
         "rs" | "rust" => (
             &[Lang::Rust],
-            &[
-                "pub async fn ",
-                "pub const fn ",
-                "pub unsafe fn ",
-                "pub fn ",
-                "async fn ",
-                "fn ",
-                "pub struct ",
-                "struct ",
-                "pub enum ",
-                "enum ",
-                "pub trait ",
-                "trait ",
-                "pub type ",
-                "type ",
-            ],
+            &["fn ", "struct ", "enum ", "trait ", "type ", "const ", "static ", "mod "],
         ),
-        "go" | "golang" => (&[Lang::Go], &["func ", "type "]),
-        "py" | "python" => (&[Lang::Python], &["async def ", "def ", "class "]),
+        "go" | "golang" => (&[Lang::Go], &["type "]),
+        "py" | "python" => (&[Lang::Python], &["def ", "class "]),
         "ts" | "typescript" => (
             &[Lang::TypeScript, Lang::Tsx],
-            &[
-                "export async function ",
-                "export abstract class ",
-                "export interface ",
-                "export function ",
-                "export class ",
-                "export const ",
-                "export type ",
-                "export enum ",
-                "async function ",
-                "function ",
-                "interface ",
-                "class ",
-                "type ",
-                "enum ",
-            ],
+            &["function ", "interface ", "class ", "const enum ", "enum ", "type ", "const "],
         ),
         "tsx" => (
             &[Lang::Tsx, Lang::TypeScript],
-            &[
-                "export async function ",
-                "export interface ",
-                "export function ",
-                "export class ",
-                "export const ",
-                "export type ",
-                "async function ",
-                "function ",
-                "interface ",
-                "class ",
-            ],
+            &["function ", "interface ", "class ", "const enum ", "enum ", "type ", "const "],
         ),
-        "js" | "javascript" | "jsx" | "mjs" | "cjs" => (
-            &[Lang::JavaScript, Lang::Tsx],
-            &[
-                "export async function ",
-                "export function ",
-                "export class ",
-                "export const ",
-                "async function ",
-                "function ",
-                "class ",
-            ],
-        ),
-        "java" => (
-            &[Lang::Java],
-            &[
-                "public final class ",
-                "public abstract class ",
-                "public class ",
-                "public interface ",
-                "public record ",
-                "public enum ",
-                "class ",
-                "interface ",
-                "record ",
-                "enum ",
-            ],
-        ),
+        "js" | "javascript" | "jsx" | "mjs" | "cjs" => {
+            (&[Lang::JavaScript, Lang::Tsx], &["function ", "class ", "const "])
+        }
+        "java" => (&[Lang::Java], &["class ", "interface ", "record ", "enum "]),
         "c" | "cpp" | "c++" | "cxx" | "cc" | "hpp" => {
             (&[Lang::C, Lang::Cpp], &["class ", "struct ", "namespace ", "enum class ", "enum "])
         }
-        "sol" | "solidity" => (&[Lang::Solidity], &["contract ", "interface ", "library "]),
+        "sol" | "solidity" => {
+            (&[Lang::Solidity], &["contract ", "interface ", "library ", "function ", "event "])
+        }
         _ => return None,
     };
+    let is_c_family = matches!(l.as_str(), "c" | "cpp" | "c++" | "cxx" | "cc" | "hpp");
     for &kw in prefixes {
         if let Some(rest) = p.strip_prefix(kw) {
             let rest = rest.trim_start();
@@ -1593,7 +1717,19 @@ fn decl_ident_from_pattern<'a>(lang_raw: &str, pat: &'a str) -> Option<(&'static
                 .iter()
                 .position(|&c| !(c.is_ascii_alphanumeric() || c == b'_'))
                 .unwrap_or(rest.len());
-            if end > 0 && (rest.as_bytes()[0].is_ascii_alphabetic() || rest.starts_with('_')) {
+            if end > 0
+                && (rest.as_bytes()[0].is_ascii_alphabetic() || rest.starts_with('_'))
+                && !rest.as_bytes().get(end).is_some_and(|&b| b >= 0x80)
+            {
+                let tail = rest[end..].trim_start();
+                if is_c_family
+                    && (tail.starts_with(';')
+                        || tail.starts_with('*')
+                        || tail.starts_with('&')
+                        || tail.starts_with("::"))
+                {
+                    return None;
+                }
                 return Some((langs, &rest[..end]));
             }
         }
@@ -1645,58 +1781,135 @@ fn extract_single_scan_rule_pattern(yaml: &str) -> Option<(String, String)> {
     {
         body = rest.trim_start_matches(['\r', '\n']);
     }
-    for ln in body.lines() {
+    let lines: Vec<&str> = body.lines().collect();
+    for (li, &ln) in lines.iter().enumerate() {
         let t = ln.trim();
-        if t == "---" || t == "..." {
+        if t.starts_with("---") {
             return None;
+        }
+        if t == "..." {
+            if lines[li + 1..].iter().any(|r| !r.trim().is_empty() && !r.trim().starts_with('#')) {
+                return None;
+            }
+            break;
         }
     }
     let mut lang_out: Option<String> = None;
     let mut pat_out: Option<String> = None;
     let mut in_pattern_obj = false;
     let mut pattern_obj_indent = 0usize;
-    for ln in body.lines() {
+    let mut idx = 0usize;
+    while idx < lines.len() {
+        let ln = lines[idx];
         let trimmed = ln.trim();
+        if trimmed == "..." {
+            break;
+        }
         if trimmed.is_empty() || trimmed.starts_with('#') {
+            idx += 1;
             continue;
         }
         let indent = ln.len() - ln.trim_start().len();
         if in_pattern_obj && indent <= pattern_obj_indent {
             in_pattern_obj = false;
         }
-        let Some((k_raw, v_raw)) = trimmed.split_once(':') else {
-            continue;
-        };
+        let (k_raw, v_raw) = trimmed.split_once(':')?;
+        if v_raw.trim_start().starts_with('{') || v_raw.trim_start().starts_with('[') {
+            return None;
+        }
         let key = k_raw.trim_start_matches("- ").trim();
+        if key.starts_with('"') || key.starts_with('\'') {
+            return None;
+        }
         if matches!(
             key,
-            "fix" | "rewriters" | "any" | "not" | "matches" | "files" | "ignores" | "transform"
+            "fix"
+                | "rewriters"
+                | "any"
+                | "not"
+                | "matches"
+                | "files"
+                | "ignores"
+                | "transform"
+                | "utils"
+                | "constraints"
+                | "stopBy"
+                | "selector"
         ) {
             return None;
         }
+        let read_block_scalar =
+            |parent_indent: usize, start_li: usize, folded: bool| -> (String, usize) {
+                let mut j = start_li;
+                let mut block_indent: Option<usize> = None;
+                let mut buf = String::new();
+                while j < lines.len() {
+                    let bl = lines[j];
+                    if bl.trim().is_empty() {
+                        buf.push('\n');
+                        j += 1;
+                        continue;
+                    }
+                    let bi = bl.len() - bl.trim_start().len();
+                    if bi <= parent_indent {
+                        break;
+                    }
+                    let base_i = *block_indent.get_or_insert(bi);
+                    let content = if bi >= base_i { &bl[base_i..] } else { bl.trim_start() };
+                    if !buf.is_empty() {
+                        buf.push(if folded { ' ' } else { '\n' });
+                    }
+                    buf.push_str(content);
+                    j += 1;
+                }
+                (buf.trim_end().to_string(), j)
+            };
+        let vt = v_raw.trim();
         if key == "language" {
             if lang_out.is_some() {
                 return None;
             }
             lang_out = Some(unquote_yaml_scalar(v_raw)?);
         } else if key == "pattern" {
-            if pat_out.is_some() {
-                return None;
-            }
-            if v_raw.trim().is_empty() {
+            if matches!(vt, "|" | "|-" | "|+" | ">" | ">-" | ">+") {
+                let (blk, next_j) = read_block_scalar(indent, idx + 1, vt.starts_with('>'));
+                if pat_out.is_none() && !blk.is_empty() {
+                    pat_out = Some(blk);
+                }
+                idx = next_j;
+                continue;
+            } else if vt.is_empty() {
                 in_pattern_obj = true;
                 pattern_obj_indent = indent;
-            } else {
+            } else if pat_out.is_none() {
                 pat_out = Some(unquote_yaml_scalar(v_raw)?);
             }
         } else if in_pattern_obj && key == "context" {
-            if pat_out.is_some() {
-                return None;
+            if matches!(vt, "|" | "|-" | "|+" | ">" | ">-" | ">+") {
+                let (blk, next_j) = read_block_scalar(indent, idx + 1, vt.starts_with('>'));
+                if pat_out.is_none() && !blk.is_empty() {
+                    pat_out = Some(blk);
+                }
+                idx = next_j;
+                continue;
+            } else if pat_out.is_none() {
+                pat_out = Some(unquote_yaml_scalar(v_raw)?);
             }
-            pat_out = Some(unquote_yaml_scalar(v_raw)?);
         }
+        idx += 1;
     }
     lang_out.zip(pat_out)
+}
+
+fn has_ancestor_sgconfig(start: &Path) -> bool {
+    let mut cur = Some(start);
+    while let Some(d) = cur {
+        if d.join("sgconfig.yml").exists() || d.join("sgconfig.yaml").exists() {
+            return true;
+        }
+        cur = d.parent();
+    }
+    false
 }
 
 fn run_ast_grep(raw_args: &[String]) -> i32 {
@@ -2050,8 +2263,32 @@ fn run_ast_grep(raw_args: &[String]) -> i32 {
                 forwarded.push(a.to_string());
             }
             "--files-with-matches" => forwarded.push(a.to_string()),
-            "-k" | "--kind" | "--selector" | "-j" | "--threads" | "--color" | "--heading"
-            | "-A" | "--after" | "-B" | "--before" | "-C" | "--context" => {
+            "--selector" => {
+                let rc = fallback_or_err(ShimKind::AstGrep, raw_args);
+                maybe_record_shim_query(
+                    false,
+                    0,
+                    512,
+                    512,
+                    t0.elapsed().as_micros() as u64,
+                    TelemetryKind::ShimAstGrepFbRewriteCfg,
+                );
+                return rc;
+            }
+            _ if a.starts_with("--selector=") => {
+                let rc = fallback_or_err(ShimKind::AstGrep, raw_args);
+                maybe_record_shim_query(
+                    false,
+                    0,
+                    512,
+                    512,
+                    t0.elapsed().as_micros() as u64,
+                    TelemetryKind::ShimAstGrepFbRewriteCfg,
+                );
+                return rc;
+            }
+            "-k" | "--kind" | "-j" | "--threads" | "--color" | "--heading" | "-A" | "--after"
+            | "-B" | "--before" | "-C" | "--context" => {
                 idx += 1;
                 let Some(v) = raw_args.get(idx) else {
                     return fallback_or_err(ShimKind::AstGrep, raw_args);
@@ -2060,7 +2297,6 @@ fn run_ast_grep(raw_args: &[String]) -> i32 {
                 forwarded.push(v.clone());
             }
             _ if a.starts_with("--kind=")
-                || a.starts_with("--selector=")
                 || a.starts_with("--threads=")
                 || a.starts_with("--color=")
                 || a.starts_with("--heading=")
@@ -2111,10 +2347,8 @@ fn run_ast_grep(raw_args: &[String]) -> i32 {
     };
     if (target_paths.is_empty() && sys::is_umbrella_dir(&cwd))
         || sys::is_umbrella_dir(&index_base)
-        || cwd.join("sgconfig.yml").exists()
-        || cwd.join("sgconfig.yaml").exists()
-        || index_base.join("sgconfig.yml").exists()
-        || index_base.join("sgconfig.yaml").exists()
+        || has_ancestor_sgconfig(&cwd)
+        || has_ancestor_sgconfig(&index_base)
     {
         let rc = fallback_or_err(ShimKind::AstGrep, raw_args);
         maybe_record_shim_query(
@@ -2196,13 +2430,14 @@ fn run_ast_grep(raw_args: &[String]) -> i32 {
         )
     });
 
-    // Tier 1: Sub-0.2ms in-process ZMAPIDX1 declaration lookup when a warm `.zmi` already exists,
+    let warm_zmi_exists = crate::git::discover_workspace(&index_base)
+        .ok()
+        .and_then(|ws| crate::index::cache_paths_for_in(&ws, None).ok())
+        .is_some_and(|cp| cp.index_path.is_file());
+
+    // Tier 1A: Sub-0.2ms in-process ZMAPIDX1 declaration lookup when a warm `.zmi` already exists,
     // OR standalone build+lookup (~1-4 ms) when `zrg` is not installed.
-    let allow_idx_tier = zrg_bin.is_none()
-        || crate::git::discover_workspace(&index_base)
-            .ok()
-            .and_then(|ws| crate::index::cache_paths_for_in(&ws, None).ok())
-            .is_some_and(|cp| cp.index_path.is_file());
+    let allow_idx_tier = zrg_bin.is_none() || warm_zmi_exists;
     if allow_idx_tier
         && let Some(ref l) = lang
         && let Some((langs, decl_id)) = decl_ident_from_pattern(l, &pat)
@@ -2281,59 +2516,14 @@ fn run_ast_grep(raw_args: &[String]) -> i32 {
         }
     }
 
-    // Tier 2: Companion `zrg` trigram literal pre-filter (~5-10 ms across all languages & AST shapes),
-    // falling back to `rg` when `zrg` is absent so empty/nested/vendor queries stay fast and sound.
+    // Tier 1B / 3: Zero-fork in-process SIMD literal anchor pre-filter across ZMAPIDX1-indexed files!
+    // Runs BEFORE spawning an external `zrg`/`rg` process whenever a warm `.zmi` already exists on a
+    // `<= 512`-file workspace, OR up to `8,192` files when neither `zrg` nor `rg` is installed.
     let has_anchor = extract_ast_anchor(&pat, lang.as_deref());
+    let file_cap_for_inproc: u32 = if grep_bin.is_none() { 8192 } else { 512 };
     if narrowed.is_none()
         && !over_cap
-        && let Some(anchor) = has_anchor
-        && let Some(ref bin) = grep_bin
-    {
-        let mut cmd = Command::new(bin);
-        cmd.args(["--color=never", "--no-messages", "-l", "-F"]);
-        if is_sql {
-            cmd.arg("-i");
-        }
-        cmd.args(["-e", anchor, "--"]);
-        if target_paths.is_empty() {
-            cmd.arg(".");
-        } else {
-            cmd.args(&target_paths);
-        }
-        if let Ok(out) = cmd.stdin(Stdio::null()).stderr(Stdio::null()).output() {
-            match out.status.code() {
-                Some(1) if out.stdout.is_empty() => {
-                    narrowed = Some(Vec::new());
-                }
-                Some(0) => {
-                    let s = String::from_utf8_lossy(&out.stdout);
-                    let mut files: Vec<String> = Vec::new();
-                    for line in s.lines() {
-                        let norm = normalize_shim_path(line.trim_end_matches('\r'));
-                        let clean = norm.strip_prefix("./").unwrap_or(&norm);
-                        if !clean.is_empty() {
-                            files.push(clean.to_string());
-                            if files.len() > max_candidates {
-                                break;
-                            }
-                        }
-                    }
-                    if files.len() <= max_candidates {
-                        narrowed = Some(files);
-                    } else {
-                        over_cap = true;
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    // Tier 3: Zero-companion standalone literal pre-filter across ZMAPIDX1-indexed files when
-    // neither `zrg` nor `rg` is installed on the host (e.g. fresh Ubuntu, macOS, or Windows).
-    if narrowed.is_none()
-        && !over_cap
-        && grep_bin.is_none()
+        && (warm_zmi_exists || grep_bin.is_none())
         && let (Some(l), Some(anchor)) = (lang.as_deref(), has_anchor)
     {
         let lang_low = l.to_ascii_lowercase();
@@ -2383,7 +2573,7 @@ fn run_ast_grep(raw_args: &[String]) -> i32 {
             && !opened.ws.root.join("sgconfig.yaml").exists()
             && !opened.ws.root.join("vendor").exists()
             && !cwd.join("vendor").exists()
-            && opened.index.file_count() <= 8192
+            && opened.index.file_count() <= file_cap_for_inproc
         {
             rebuilt = rebuilt || opened.rebuilt;
             pool_hits = pool_hits.max(opened.build_stats.as_ref().map_or(0, |b| b.pool_hits));
@@ -2464,6 +2654,53 @@ fn run_ast_grep(raw_args: &[String]) -> i32 {
                         over_cap = true;
                     }
                 }
+            }
+        }
+    }
+
+    // Tier 2: Companion `zrg` trigram literal pre-filter (~5-10 ms on >512-file monorepos or cold dirs),
+    // falling back to `rg` when `zrg` is absent so empty/nested/vendor queries stay fast and sound.
+    if narrowed.is_none()
+        && !over_cap
+        && let Some(anchor) = has_anchor
+        && let Some(ref bin) = grep_bin
+    {
+        let mut cmd = Command::new(bin);
+        cmd.args(["--no-config", "--color=never", "--no-messages", "-l", "-F"]);
+        if is_sql {
+            cmd.arg("-i");
+        }
+        cmd.args(["-e", anchor, "--"]);
+        if target_paths.is_empty() {
+            cmd.arg(".");
+        } else {
+            cmd.args(&target_paths);
+        }
+        if let Ok(out) = cmd.stdin(Stdio::null()).stderr(Stdio::null()).output() {
+            match out.status.code() {
+                Some(1) if out.stdout.is_empty() => {
+                    narrowed = Some(Vec::new());
+                }
+                Some(0) => {
+                    let s = String::from_utf8_lossy(&out.stdout);
+                    let mut files: Vec<String> = Vec::new();
+                    for line in s.lines() {
+                        let norm = normalize_shim_path(line.trim_end_matches('\r'));
+                        let clean = norm.strip_prefix("./").unwrap_or(&norm);
+                        if !clean.is_empty() {
+                            files.push(clean.to_string());
+                            if files.len() > max_candidates {
+                                break;
+                            }
+                        }
+                    }
+                    if files.len() <= max_candidates {
+                        narrowed = Some(files);
+                    } else {
+                        over_cap = true;
+                    }
+                }
+                _ => {}
             }
         }
     }

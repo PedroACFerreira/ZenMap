@@ -1,4 +1,4 @@
-# ZenMap Architecture (`zmap` v0.1.14)
+# ZenMap Architecture (`zmap` v0.1.15)
 
 `ZenMap` (`zmap`) is a single-binary, zero-daemon structural code indexer and symbol graph query engine. It answers architectural and call-graph queries (`outline`, `def`, `refs`, `impact`, `slice`) in single-digit milliseconds while remaining safe under 100+ concurrent agent processes, 32+ linked git worktrees, untrusted repositories, and older Linux kernels.
 
@@ -19,7 +19,7 @@
         |
         |  3. Atomic temp-write + fsync + rename under private ~/.cache/zmap/v1 (0700)
         v
-  ZMAPIDX1 v4 Zero-Copy mmap + ZMAPDIR9 Dir Stamps + ZMAPWTP9 2-Level Worktree Pool
+  ZMAPIDX1 v8 Zero-Copy mmap + ZMAPDIR9 Dir Stamps + ZMAPWTPB 2-Level Worktree/Content Pool
         |
         |  4. Keyed 4 KiB per-page SipHash-2-4 MAC verification on mapped pages
         v
@@ -46,9 +46,9 @@ Allocating `Vec` or `String` containers per file or per function creates severe 
 
 All cache artifacts live under a private per-user root (`$XDG_CACHE_HOME/zmap/v1`, `~/.cache/zmap/v1`, or `%LOCALAPPDATA%\zmap\cache\v1`), never inside the target repository.
 
-### 3.1 `ZMAPIDX1` (`v4`) Structural Index
+### 3.1 `ZMAPIDX1` (`v8`) Structural Index
 
-- **Compact authenticated trailer (`224` bytes):** Magic `ZMAPIDX1`, format version `4`, flags, file/symbol/edge/import counts, aligned section offsets, random 64-bit `file_id_tag`, `page_tags_off`, and keyed `tags_table_mac` + trailer MAC.
+- **Compact authenticated trailer (`224` bytes):** Magic `ZMAPIDX1`, format version `8`, flags, file/symbol/edge/import counts, aligned section offsets, random 64-bit `file_id_tag`, `page_tags_off`, and keyed `tags_table_mac` + trailer MAC.
 - **Zero-copy sections:** `FileEntry` table, `SymbolEntry` table (with pre-computed quantized PageRank, line spans, kind, visibility, parent symbol index, and string-table slices), sorted name-hash lookup table, CSR forward/reverse call-edge arrays, and deduplicated UTF-8 string arena (`<= 64B` FNV-1a byte-verified dedup including signatures).
 - **Per-page 4 KiB authentication:** Every 4 KiB page carries an 8-byte `SipHash-2-4` tag keyed by a per-user secret (`~/.cache/zmap/v1/zmap.key`, mode `0600`) mixed with `(file_id_tag, page_idx)` and tracked in 64-page `AtomicU64` verification words. Warm queries verify only the trailer/tag directory plus the pages they touch; any mismatch triggers an automatic lock-serialized rebuild.
 

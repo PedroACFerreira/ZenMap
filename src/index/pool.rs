@@ -20,8 +20,8 @@ use crate::{
 };
 
 pub const POOL_MAGIC: &[u8; 8] = b"ZMAPWTPB";
-pub const POOL_DOMAIN_TAG: u64 = 0x5754_504F_4F4C_303B;
-pub const POOL_DIR_DOMAIN_TAG: u64 = 0x5754_5044_4952_303B;
+pub const POOL_DOMAIN_TAG: u64 = 0x5754_504F_4F4C_303C;
+pub const POOL_DIR_DOMAIN_TAG: u64 = 0x5754_5044_4952_303C;
 
 /// Zero-mmap 8-byte magic probe used by `prune_cache_dir` to sweep obsolete `.zmp` pool files.
 pub fn is_current_zmp_file(path: &Path) -> bool {

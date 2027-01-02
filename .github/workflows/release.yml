@@ -148,8 +148,14 @@ jobs:
             codesign --force --sign - "$STAGE/zmap"
             codesign --verify --verbose "$STAGE/zmap"
           elif [ "${{ matrix.musl }}" = "true" ]; then
-            ! readelf -l "$STAGE/zmap" | grep -q 'INTERP'
-            ! readelf -d "$STAGE/zmap" 2>/dev/null | grep -q 'NEEDED'
+            if readelf -lW "$STAGE/zmap" | grep -q 'INTERP'; then
+              echo "ERROR: musl release binary unexpectedly contains PT_INTERP" >&2
+              exit 1
+            fi
+            if readelf -d "$STAGE/zmap" 2>/dev/null | grep -q 'NEEDED'; then
+              echo "ERROR: musl release binary unexpectedly contains DT_NEEDED" >&2
+              exit 1
+            fi
           fi
 
           if [ "${{ matrix.target }}" = "aarch64-apple-darwin" ] && [ "$(uname -m)" != "arm64" ]; then
@@ -248,6 +254,7 @@ jobs:
               --repo "$GITHUB_REPOSITORY" \
               --tag "$GITHUB_REF_NAME" \
               --draft=false \
+              "${PRERELEASE_ARGS[@]+"${PRERELEASE_ARGS[@]}"}" \
               --title "ZenMap $GITHUB_REF_NAME" \
               --notes-file release-notes.md
           else

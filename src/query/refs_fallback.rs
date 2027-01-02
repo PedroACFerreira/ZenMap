@@ -452,7 +452,9 @@ pub(super) fn try_find_unindexed_code_refs(
     tty: bool,
 ) -> Result<Option<(String, bool, bool)>, IndexCorruptError> {
     let (path_opt, qual_opt, base_name) = parse_qualified_or_path_query(&opts.symbol);
-    if base_name.len() < 2 || is_noise_keyword(base_name) {
+    if base_name.len() < 2
+        || (qual_opt.is_none() && existing_defs.is_empty() && is_noise_keyword(base_name))
+    {
         return Ok(None);
     }
 
@@ -472,39 +474,54 @@ pub(super) fn try_find_unindexed_code_refs(
         }
     }
 
-    // Order candidate files: `path_opt`-matching files first, non-test before test, bounded to budget.
-    let mut cand_fids = Vec::with_capacity(all_files.len().min(MAX_FALLBACK_SCAN_FILES));
-    for want_path_match in [true, false] {
-        if want_path_match && path_opt.is_none() {
-            continue;
+    // Prioritize: (1) `site_filter` / `path_opt` / defining files + 1-hop reverse importers,
+    // (2) highest-PageRank (`rank_score`) production files, (3) test files.
+    let mut priority_fids: Vec<u32> = Vec::new();
+    for d in existing_defs {
+        let dfid = d.sym.file_id;
+        if !priority_fids.contains(&dfid) {
+            priority_fids.push(dfid);
         }
-        for want_test in [false, true] {
-            for (fid_usize, df) in all_files.iter().enumerate() {
-                if !file_matches_lang(df, lang_mask) {
-                    continue;
-                }
-                let is_t = (df.flags & FILE_FLAG_TEST) != 0;
-                if is_t != want_test {
-                    continue;
-                }
-                let rel = idx.str_span(df.path)?;
-                let pm = path_opt.is_some_and(|pf| path_matches_filter(rel, pf));
-                if want_path_match != pm {
-                    continue;
-                }
-                cand_fids.push(fid_usize as u32);
-                if cand_fids.len() >= MAX_FALLBACK_SCAN_FILES {
-                    break;
+        if let Ok(edges) = idx.reverse_importers_of(dfid) {
+            for e in edges {
+                if !priority_fids.contains(&e.from_file) && priority_fids.len() < 128 {
+                    priority_fids.push(e.from_file);
                 }
             }
-            if cand_fids.len() >= MAX_FALLBACK_SCAN_FILES {
-                break;
-            }
-        }
-        if cand_fids.len() >= MAX_FALLBACK_SCAN_FILES {
-            break;
         }
     }
+    let mut scored_fids: Vec<(i32, u32)> = Vec::with_capacity(all_files.len());
+    for (fid_usize, df) in all_files.iter().enumerate() {
+        if !file_matches_lang(df, lang_mask) {
+            continue;
+        }
+        let fid = fid_usize as u32;
+        let rel = idx.str_span(df.path)?;
+        let is_t = (df.flags & FILE_FLAG_TEST) != 0;
+        let site_ok = site_filter.is_none_or(|sf| path_matches_filter(rel, sf));
+        let path_ok = path_opt.is_some_and(|pf| path_matches_filter(rel, pf));
+        let is_prio = priority_fids.contains(&fid);
+        if site_filter.is_some() && !site_ok && !is_prio {
+            continue;
+        }
+        let mut prio = df.pagerank_milli.min(20_000) as i32;
+        if site_filter.is_some() && site_ok {
+            prio += 50_000;
+        }
+        if path_ok {
+            prio += 40_000;
+        }
+        if is_prio {
+            prio += 30_000;
+        }
+        if is_t {
+            prio -= 20_000;
+        }
+        scored_fids.push((prio, fid));
+    }
+    scored_fids.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let cand_fids: Vec<u32> =
+        scored_fids.into_iter().take(MAX_FALLBACK_SCAN_FILES).map(|(_, f)| f).collect();
     if cand_fids.is_empty() {
         return Ok(None);
     }
@@ -796,30 +813,31 @@ pub(super) fn try_find_unindexed_code_refs(
         }
     }
 
-    if let Some(sf) = site_filter {
-        def_rows.retain(|d| path_matches_filter(&d.path, sf));
-    }
-
+    let all_def_rows_empty = def_rows.is_empty();
     let inferred_scope: Option<String> = if let Some(q) = qual_opt {
         Some(q.to_string())
     } else if path_opt.is_some() && !def_rows.is_empty() {
         let first_sc = def_rows[0].scope.as_str();
-        let uniform = !first_sc.is_empty() && def_rows[1..].iter().all(|d| d.scope == first_sc);
+        let uniform = !first_sc.is_empty()
+            && def_rows[1..].iter().all(|d| d.scope.eq_ignore_ascii_case(first_sc));
         uniform.then(|| first_sc.to_string())
     } else {
         None
     };
+    let is_enum_variant_def =
+        !def_rows.is_empty() && def_rows.iter().all(|d| d.kind_label == "variant");
+
+    if let Some(sf) = site_filter {
+        def_rows.retain(|d| path_matches_filter(&d.path, sf));
+    }
 
     let filter_sites_by_path: Option<&str> = if let Some(sf) = site_filter {
         Some(sf)
-    } else if def_rows.is_empty() {
+    } else if all_def_rows_empty {
         path_opt
     } else {
         None
     };
-
-    let is_enum_variant_def =
-        !def_rows.is_empty() && def_rows.iter().all(|d| d.kind_label == "variant");
 
     let mut callers_prod: Vec<&RawUsageHit> = Vec::new();
     let mut callers_test: Vec<&RawUsageHit> = Vec::new();

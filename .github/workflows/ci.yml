@@ -50,6 +50,7 @@ jobs:
       - name: Verify repository URL & shell scripts
         run: |
           ./scripts/set-repo-url.sh --check
+          cmp -s skills/zenmap/SKILL.md .agents/skills/zenmap/SKILL.md
           sh -n scripts/install.sh && bash -n scripts/set-repo-url.sh
           if command -v shellcheck >/dev/null 2>&1; then
             shellcheck scripts/install.sh scripts/set-repo-url.sh
@@ -137,4 +138,7 @@ jobs:
           test ! -e "$BIN_OUT/zmap"
           test ! -L "$BIN_OUT/ctags"
           test ! -e "$FAKE_HOME/.claude/skills/zenmap/SKILL.md"
+          ln -s /bin/true "$BIN_OUT/ctags"
+          HOME="$FAKE_HOME" TMPDIR="$RUNNER_TEMP" "$DASH_SH" "$STAGE/install.sh" --uninstall --bin-dir "$BIN_OUT"
+          test -L "$BIN_OUT/ctags"
           rm -rf "$STAGE" "$BIN_OUT" "$FAKE_HOME"

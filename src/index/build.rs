@@ -342,7 +342,7 @@ fn build_hash_postings(hashes: &[u64]) -> (Vec<HashPostingSlot>, Vec<u32>) {
     if hashes.is_empty() {
         return (Vec::new(), Vec::new());
     }
-    let init_cap = (hashes.len() / 2).next_power_of_two().max(16);
+    let init_cap = (hashes.len() / 8).clamp(16, 65_536).next_power_of_two();
     let mut slots = vec![HashPostingSlot::default(); init_cap];
     let mut mask = init_cap - 1;
     let mut distinct = 0usize;
@@ -460,6 +460,7 @@ pub fn build_workspace_index(
     let root_ref = &root_h;
 
     let est_per_worker = num_files.div_ceil(n_threads.max(1));
+    let mut worker_panicked = false;
     let mut worker_batches: Vec<WorkerBatch> = std::thread::scope(|scope| {
         let run_worker = move |wid: usize| -> WorkerBatch {
             let mut batch = WorkerBatch::with_file_estimate(est_per_worker);
@@ -758,10 +759,15 @@ pub fn build_workspace_index(
                     }
                 }
                 batches.push(b);
+            } else {
+                worker_panicked = true;
             }
         }
         batches
     });
+    if worker_panicked {
+        return Err(io::Error::other("index build worker panicked"));
+    }
 
     let has_git_index = clean_git_oids.is_some();
     drop(clean_git_oids);
@@ -1214,17 +1220,18 @@ pub fn build_workspace_index(
         }
         return Err(e);
     }
-    if let Err(e) = sys::atomic_replace_file(&tmp_path, &cp.index_path) {
+    let Some(dt) = staged_dirs_tmp else {
         let _ = std::fs::remove_file(&tmp_path);
-        if let Some(dt) = staged_dirs_tmp {
-            let _ = std::fs::remove_file(&dt);
-        }
+        return Err(io::Error::other("failed to stage ZMAPDIR9 freshness table"));
+    };
+    if let Err(e) = sys::atomic_replace_file(&dt, &cp.dirs_path) {
+        let _ = std::fs::remove_file(&dt);
+        let _ = std::fs::remove_file(&tmp_path);
         return Err(e);
     }
-    if let Some(dt) = staged_dirs_tmp
-        && sys::atomic_replace_file(&dt, &cp.dirs_path).is_err()
-    {
-        let _ = std::fs::remove_file(&dt);
+    if let Err(e) = sys::atomic_replace_file(&tmp_path, &cp.index_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
     }
 
     sys::release_unused_heap();

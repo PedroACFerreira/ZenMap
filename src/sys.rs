@@ -2015,7 +2015,16 @@ fn validate_custom_cache_dir(custom: PathBuf) -> Option<PathBuf> {
 
 fn resolve_default_cache_dir() -> Option<PathBuf> {
     if let Some(xdg) = env_path("XDG_CACHE_HOME") {
-        let cand = xdg.join("zmap").join("v1");
+        let leaf = xdg.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let parent_leaf =
+            xdg.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()).unwrap_or("");
+        let cand = if leaf.eq_ignore_ascii_case("v1") && parent_leaf.eq_ignore_ascii_case("zmap") {
+            xdg
+        } else if leaf.eq_ignore_ascii_case("zmap") {
+            xdg.join("v1")
+        } else {
+            xdg.join("zmap").join("v1")
+        };
         if is_safe_cache_path(&cand) {
             return Some(cand);
         }

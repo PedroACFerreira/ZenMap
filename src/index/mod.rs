@@ -34,12 +34,20 @@ pub const ACTIVE_SCRATCH_GRACE_SECS: u64 = 300; // 5-minute active worktree grac
 pub const NORMAL_TTL_SECS: u64 = 14 * 86_400; // 14 days
 pub const SCRATCH_TTL_SECS: u64 = 2 * 3_600; // 2 hours
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RebuildCause {
+    Initial,
+    Changed,
+    Forced,
+}
+
 pub struct OpenIndexResult {
     pub ws: WorkspaceInfo,
     pub index: MappedIndex,
     pub index_path: PathBuf,
     pub cache_dir: PathBuf,
     pub rebuilt: bool,
+    pub rebuild_cause: Option<RebuildCause>,
     pub build_stats: Option<BuildStats>,
 }
 
@@ -52,6 +60,7 @@ impl OpenIndexResult {
             index_path: cp.index_path,
             cache_dir: cp.cache_dir,
             rebuilt: false,
+            rebuild_cause: None,
             build_stats: None,
         }
     }
@@ -109,7 +118,10 @@ pub fn cache_paths_for_in(
         let path = cache_dir.join(format!("{stem}.zmp"));
         (Some(stem), Some(path))
     } else {
-        (None, None)
+        let pfx = if is_scratch_like_path(&ws.root) { "wtpool_tmp_" } else { "wtpool_" };
+        let stem = format!("{pfx}{}", &ws_hash[..24]);
+        let path = cache_dir.join(format!("{stem}.zmp"));
+        (Some(stem), Some(path))
     };
 
     Ok(CachePaths { cache_dir, index_stem, index_path, dirs_path, lock_path, pool_stem, pool_path })
@@ -822,7 +834,12 @@ fn verify_or_retry_locked(
         if let Ok(idx) = MappedIndex::open(&cp.index_path, auth_key)
             && Some(idx.trailer.file_id_tag) != reject_tag
         {
-            if attempt < 2 && Some(idx.trailer.file_id_tag) != seen_tag {
+            if Some(idx.trailer.file_id_tag) == seen_tag {
+                // Already checked this exact `file_id_tag` right before acquiring the lock and
+                // proved it stale; do not repeat a redundant full-workspace `fstatat` scan!
+                break;
+            }
+            if attempt < 2 {
                 seen_tag = Some(idx.trailer.file_id_tag);
                 *lock = None;
                 if matches!(is_index_fresh(ws, &idx, &cp.dirs_path, auth_key), Ok(true)) {
@@ -864,6 +881,7 @@ pub fn open_or_build_index_in(
 
     let cp = cache_paths_for_in(&ws, cache_override)?;
     let auth_key = load_auth_key_lazy_mkdir(&cp.cache_dir)?;
+    let had_existing = cp.index_path.exists();
 
     let mut prev_tag: Option<u64> = None;
     if !force_rebuild && let Ok(idx) = MappedIndex::open(&cp.index_path, &auth_key) {
@@ -883,7 +901,14 @@ pub fn open_or_build_index_in(
         return Ok(OpenIndexResult::warm(ws, idx, cp));
     }
 
-    let res = build_locked(&ws, &cp, &auth_key, force_rebuild);
+    let cause = if force_rebuild {
+        RebuildCause::Forced
+    } else if !had_existing {
+        RebuildCause::Initial
+    } else {
+        RebuildCause::Changed
+    };
+    let res = build_locked(&ws, &cp, &auth_key, force_rebuild, cause);
     drop(lock);
     res
 }
@@ -893,7 +918,15 @@ pub fn rebuild_after_corruption(
     ws: &WorkspaceInfo,
     corrupt_file_id_tag: u64,
 ) -> io::Result<OpenIndexResult> {
-    let cp = cache_paths_for_in(ws, None)?;
+    rebuild_after_corruption_in(ws, corrupt_file_id_tag, None)
+}
+
+pub fn rebuild_after_corruption_in(
+    ws: &WorkspaceInfo,
+    corrupt_file_id_tag: u64,
+    cache_override: Option<&Path>,
+) -> io::Result<OpenIndexResult> {
+    let cp = cache_paths_for_in(ws, cache_override)?;
     let auth_key = load_auth_key_lazy_mkdir(&cp.cache_dir)?;
     sys::create_private_dir_all(&cp.cache_dir)?;
     let mut lock = Some(sys::acquire_exclusive_lock(&cp.lock_path)?);
@@ -907,7 +940,7 @@ pub fn rebuild_after_corruption(
     )? {
         return Ok(OpenIndexResult::warm(ws.clone(), idx, cp));
     }
-    let res = build_locked(ws, &cp, &auth_key, true);
+    let res = build_locked(ws, &cp, &auth_key, true, RebuildCause::Changed);
     drop(lock);
     res
 }
@@ -917,6 +950,7 @@ fn build_locked(
     cp: &CachePaths,
     auth_key: &AuthKey,
     bypass_pool_read: bool,
+    cause: RebuildCause,
 ) -> io::Result<OpenIndexResult> {
     let file_id_tag = random_build_tag(ws.root.to_string_lossy().as_bytes());
     let stats = build_workspace_index(ws, cp, bypass_pool_read, auth_key, file_id_tag)?;
@@ -938,6 +972,7 @@ fn build_locked(
         index_path: cp.index_path.clone(),
         cache_dir: cp.cache_dir.clone(),
         rebuilt: true,
+        rebuild_cause: Some(cause),
         build_stats: Some(stats),
     })
 }

@@ -4,6 +4,17 @@ All notable changes to `ZenMap` (`zmap`) are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.15] - 2027-01-02
+
+### Fixed & Improved
+
+- **Full 6-lane Grok 5 audit + 3,924-query live telemetry overhaul:**
+  - **Eliminated 4 input/CLI panic paths (`panic = "abort"` in release):** Fixed C/C++ `#if 0 /*/` EOF slice panic in `src/scan/lex.rs`, Go unclosed `import (` slice panic in `src/scan/lang_brace.rs`, multibyte UTF-8 scope char-boundary panic in `outline_sym_matches_filter` (`src/query/mod.rs`), and empty comma selector `zmap slice file:,` slice-index panic in `src/cli.rs`.
+  - **Cold-build latency & incremental pool reuse (`79.2%` of wall-clock time):** Enabled `ZMAPWTPB` content-fingerprint parse-unit pooling for non-Git workspaces (`0` -> full unchanged-file reuse on incremental edits), eliminated duplicate full-tree `is_index_fresh` `fstatat` scans inside `verify_or_retry_locked` when the cached index tag was already proved stale, right-sized `build_hash_postings` initial slot capacity, ordered `.dirs` publication before `.zmi`, propagated worker panics cleanly, and prevented double-nested `zmap/zmap/v1` cache paths when `XDG_CACHE_HOME` already ends with `zmap`.
+  - **10-language scanner precision:** Stripped leading UTF-8 BOMs across all tokenizers, handled `\r\n` backslash string continuations, enabled `::` (`Colon2`) qualified `TypeRef` emission (`foo::Bar`), preserved documented/attributed enum variants, deferred LHS local shadowing (`let x = x()`, `session = session()`) until statement end, indexed dotted member calls named like keywords (`re.match()`, `p.catch()`, `f.open()`), fixed plain C++ `~Foo()` destructors, TypeScript `const enum`, Go `interface{}`/`struct{}` return types and `const (...)` trailing `//` comments, and Rust `#[cfg(any(test, feature = "std"))]` compound predicate evaluation.
+  - **Wrapper shims (`ast-grep` & `ctags`):** Promoted zero-fork in-process SIMD literal anchor narrowing ahead of external process spawning on warm `<= 512`-file workspaces, added YAML block-scalar (`pattern: |`, `|-`, `>`) and `rule.all:` support to `ast-grep scan` while safely passing `--selector` and ancestor `sgconfig.yml` rules through to stock `ast-grep`, served `ctags --languages=...` / `--fields=...` / `--extras=...` natively when supported, and added `readtags -n` line-number emission.
+  - **Query engine, security hardening, & telemetry clarity:** Fixed `--kind trait|union|contract|macro|type|field`, `src/foo` directory prefix lookup alongside `src/foo.rs` / `src/foo-bar/`, `file:line:col` (`Single(line)`) vs `<citing_code>` `start:end:file` (`Range`), gitignored on-disk file priority over fuzzy basename matching, exact member/declaration priority over substring matches in `slice`, imported value-passed callback discovery in `refs`, consistent `zmap refs -i` (`--ignore-case`), strict `-l` language validation, `self_update` `--quiet-auto` env-override lockout + `curl -q --proto-redir =https`, foreign symlink preservation in `install.sh --uninstall` / `--shims`, and `cmd_files` + `miss_slice_bare` + cold-rebuild cause/recency counters in `--stats`.
+
 ## [0.1.14] - 2026-12-31
 
 ### Changed

@@ -8,7 +8,7 @@ REPO_SLUG="${ZMAP_GITHUB_REPO:-PedroACFerreira/ZenMap}"
 INSTALL_DIR="${ZMAP_INSTALL_DIR:-${HOME}/.local/bin}"
 WIRE_AGENTS=1
 WIRE_SHIMS=1
-AUTO_UPDATE=1
+AUTO_UPDATE=""
 TELEMETRY=""
 UNINSTALL=0
 DRY_RUN=0
@@ -20,17 +20,21 @@ while [ "$#" -gt 0 ]; do
       WIRE_SHIMS=1
       shift
       ;;
-    --no-shims|--bin-only)
+    --no-shims)
       WIRE_SHIMS=0
       shift
       ;;
-    --no-wire-agents)
+    --bin-only|--no-wire-agents)
       WIRE_AGENTS=0
       WIRE_SHIMS=0
       shift
       ;;
+    --auto-update)
+      AUTO_UPDATE="on"
+      shift
+      ;;
     --no-auto-update)
-      AUTO_UPDATE=0
+      AUTO_UPDATE="off"
       shift
       ;;
     --telemetry)
@@ -91,10 +95,20 @@ if [ "${UNINSTALL}" -eq 1 ]; then
   for shim in zenmap ctags universal-ctags etags readtags ast-grep; do
     target_shim="${INSTALL_DIR}/${shim}"
     backup_shim="${INSTALL_DIR}/${shim}.bak-pre-zmap"
-    if [ -L "${target_shim}" ] || { [ -f "${target_shim}" ] && LC_ALL=C grep -q 'ZMAP_SELF_7C3E9A' "${target_shim}" 2>/dev/null; }; then
+    removed_managed=0
+    if [ -L "${target_shim}" ]; then
+      link_dest="$(readlink "${target_shim}" 2>/dev/null || true)"
+      case "${link_dest}" in
+        zmap|*/zmap|zmap.exe|*/zmap.exe)
+          rm -f "${target_shim}"
+          removed_managed=1
+          ;;
+      esac
+    elif [ -f "${target_shim}" ] && LC_ALL=C grep -q 'ZMAP_SELF_7C3E9A' "${target_shim}" 2>/dev/null; then
       rm -f "${target_shim}"
+      removed_managed=1
     fi
-    if [ -e "${backup_shim}" ] || [ -L "${backup_shim}" ]; then
+    if { [ -e "${backup_shim}" ] || [ -L "${backup_shim}" ]; } && { [ "${removed_managed}" -eq 1 ] || [ ! -e "${target_shim}" ]; }; then
       mv -f "${backup_shim}" "${target_shim}"
     fi
   done
@@ -109,13 +123,15 @@ fi
 finish_install() {
   src_bin="$1"
   mkdir -p "${INSTALL_DIR}"
-  cp "${src_bin}" "${INSTALL_DIR}/zmap.tmp.$$"
-  chmod 0755 "${INSTALL_DIR}/zmap.tmp.$$"
-  mv -f "${INSTALL_DIR}/zmap.tmp.$$" "${INSTALL_DIR}/zmap"
+  tmp_bin="${INSTALL_DIR}/.zmap.tmp.$$"
+  rm -f "${tmp_bin}"
+  cp "${src_bin}" "${tmp_bin}"
+  chmod 0755 "${tmp_bin}"
+  mv -f "${tmp_bin}" "${INSTALL_DIR}/zmap"
   echo "Installed zmap to ${INSTALL_DIR}/zmap"
-  if [ "${AUTO_UPDATE}" -eq 1 ]; then
+  if [ "${AUTO_UPDATE}" = "on" ]; then
     "${INSTALL_DIR}/zmap" --auto-update on >/dev/null 2>&1 || true
-  else
+  elif [ "${AUTO_UPDATE}" = "off" ] || [ "${VERSION}" != "latest" ]; then
     "${INSTALL_DIR}/zmap" --auto-update off >/dev/null 2>&1 || true
   fi
   if [ -n "${TELEMETRY}" ]; then
@@ -128,6 +144,10 @@ finish_install() {
   elif [ "${WIRE_SHIMS}" -eq 1 ]; then
     ZMAP_INSTALL_DIR="${INSTALL_DIR}" "${INSTALL_DIR}/zmap" --audit-agents --shims || true
   fi
+  case ":${PATH:-}:" in
+    *":${INSTALL_DIR}:"*) ;;
+    *) echo "Note: add ${INSTALL_DIR} to your PATH: export PATH=\"${INSTALL_DIR}:\$PATH\"" ;;
+  esac
 }
 
 if [ -f "$0" ] && [ "$(basename -- "$0")" = "install.sh" ] && [ "${VERSION}" = "latest" ] && [ -z "${ZMAP_FORCE_DOWNLOAD:-}" ]; then

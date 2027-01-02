@@ -13,7 +13,7 @@ use crate::{
     },
     query::{
         ImpactOpts, OutlineExtra, OutlineOpts, OutlinePlan, RefsOpts, has_glob_meta,
-        looks_like_file_path, parse_kind_mask, parse_lang_mask, parse_slice_spec,
+        looks_like_file_path, parse_kind_mask, parse_lang_mask_strict, parse_slice_spec,
         resolve_outline_plan, run_def_filtered_budget, run_files, run_impact_in_dir_budget,
         run_outline_with_plan, run_refs_with_site_filter_budget_ws,
         run_slice_in_dir_budget_with_miss, try_find_enclosing_field_def,
@@ -22,7 +22,7 @@ use crate::{
     shim::run_shim,
     stats::{
         CliErrCategory, TelemetryKind, clear_stats, format_ledger_json, load_ledger,
-        maybe_record_cli_error_detail, maybe_record_query, set_telemetry,
+        maybe_record_cli_error_detail, maybe_record_query_with_cause, set_telemetry,
     },
     sys,
     tools::{run_audit_agents, run_bench, run_doctor, run_unwire_agents, run_verify},
@@ -109,6 +109,7 @@ where
 #[derive(Clone, Copy)]
 enum DirectCmd {
     Outline,
+    Files,
     Def { qualified: bool },
     Refs { qualified: bool, sym_known: bool },
     Impact,
@@ -127,6 +128,7 @@ fn finish_query(
             let pool_h = opened.build_stats.as_ref().map_or(0, |b| b.pool_hits);
             let tkind = match cmd {
                 DirectCmd::Outline => TelemetryKind::Outline,
+                DirectCmd::Files => TelemetryKind::Files,
                 DirectCmd::Def { qualified } => TelemetryKind::Def { found, qualified },
                 DirectCmd::Refs { qualified, sym_known } => {
                     TelemetryKind::Refs { found: found || sym_known, qualified }
@@ -134,9 +136,10 @@ fn finish_query(
                 DirectCmd::Impact => TelemetryKind::Impact { found },
                 DirectCmd::Slice { miss } => TelemetryKind::Slice { found, miss },
             };
-            maybe_record_query(
+            maybe_record_query_with_cause(
                 &opened.cache_dir,
                 opened.rebuilt,
+                opened.rebuild_cause,
                 pool_h,
                 out.len(),
                 est_raw_bytes,
@@ -269,7 +272,13 @@ fn try_parse_limit_or_lang(
             };
             v.as_str()
         };
-        let m = parse_lang_mask(val_s);
+        let Some(m) = parse_lang_mask_strict(val_s) else {
+            maybe_record_cli_error_detail(CliErrCategory::Arg, "bad-lang");
+            eprintln!(
+                "zmap {cmd}: unknown language '{val_s}' (supported: rust, ts, tsx, js, py, go, c, cpp, java, sol, sql)"
+            );
+            return Some(Err(2));
+        };
         if !*has_lang {
             *has_lang = true;
             *lang_mask = m;
@@ -317,17 +326,14 @@ fn try_parse_kind_or_type(
         }
         return Some(Ok(()));
     }
-    if is_type_ambig {
-        let lm = parse_lang_mask(val_s);
-        if lm != u64::MAX {
-            if !*has_lang {
-                *has_lang = true;
-                *lang_mask = lm;
-            } else if *lang_mask != u64::MAX {
-                *lang_mask |= lm;
-            }
-            return Some(Ok(()));
+    if is_type_ambig && let Some(lm) = parse_lang_mask_strict(val_s) {
+        if !*has_lang {
+            *has_lang = true;
+            *lang_mask = lm;
+        } else if *lang_mask != u64::MAX && lm != u64::MAX {
+            *lang_mask |= lm;
         }
+        return Some(Ok(()));
     }
     maybe_record_cli_error_detail(CliErrCategory::Arg, "bad-kind");
     eprintln!(
@@ -981,16 +987,25 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
             + l.ag_fb_flag;
         let cli_err_disp = if l.cli_errors > 0 && !l.last_cli_err_hint.is_empty() {
             format!(
-                "{} (subcmd={}, flag={}, arg={}, last={})",
-                l.cli_errors, l.cli_err_subcmd, l.cli_err_flag, l.cli_err_arg, l.last_cli_err_hint
+                "{} (subcmd={}, flag={}, arg={}, last={} [{}q ago])",
+                l.cli_errors,
+                l.cli_err_subcmd,
+                l.cli_err_flag,
+                l.cli_err_arg,
+                l.last_cli_err_hint,
+                l.queries_since_err
             )
         } else {
             l.cli_errors.to_string()
         };
         let slice_miss_disp = if l.miss_slice > 0 {
             format!(
-                "{} [file={}, sym={}, line={}]",
-                l.miss_slice, l.miss_slice_file, l.miss_slice_sym, l.miss_slice_line
+                "{} [file={}, sym={}, bare={}, line={}]",
+                l.miss_slice,
+                l.miss_slice_file,
+                l.miss_slice_sym,
+                l.miss_slice_bare,
+                l.miss_slice_line
             )
         } else {
             "0".to_string()
@@ -998,18 +1013,27 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
         let last_miss_disp = if l.last_miss_hint.is_empty() {
             String::new()
         } else {
-            format!(", last_miss={}", l.last_miss_hint)
+            format!(", last_miss={} [{}q ago]", l.last_miss_hint, l.queries_since_miss)
+        };
+        let cold_disp = if l.cold_initial + l.cold_changed + l.cold_forced > 0 {
+            format!(
+                "{} cold builds [init={}, chg={}, force={}]",
+                l.cold_builds, l.cold_initial, l.cold_changed, l.cold_forced
+            )
+        } else {
+            format!("{} cold builds", l.cold_builds)
         };
         return write_stdout(&format!(
-            "ZenMap Local Stats (telemetry: {}):\n  Queries      : {} ({} direct, {} wrapper; {} warm, {} cold builds, {} worktree pool hits)\n  Direct mix   : outline={}, def={} (miss={}), refs={} (miss={}), impact={} (miss={}), slice={} (miss={}), cli_err={}, qual_miss={}{}\n  Wrapper mix  : ast-grep fast={} (idx={}, zrg={}, empty={}, <=2f={}), ast-grep passthrough={} (subcmd={}, rw/cfg={}, $={}, >cap={}, no_anc={}, flag={}), ctags={} (fb={}), readtags={}\n  Tokens saved : ~{} est. tokens ({} emitted)\n  Total time   : {:.2} ms (direct {:.2} ms, wrapper {:.2} ms, cold {:.2} ms, max {:.2} ms)\n",
+            "ZenMap Local Stats (telemetry: {}):\n  Queries      : {} ({} direct, {} wrapper; {} warm, {}, {} worktree pool hits)\n  Direct mix   : outline={}, files={}, def={} (miss={}), refs={} (miss={}), impact={} (miss={}), slice={} (miss={}), cli_err={}, qual_miss={}{}\n  Wrapper mix  : ast-grep fast={} (idx={}, zrg={}, empty={}, <=2f={}), ast-grep passthrough={} (subcmd={}, rw/cfg={}, $={}, >cap={}, no_anc={}, flag={}), ctags={} (fb={}), readtags={}\n  Tokens saved : ~{} est. tokens ({} emitted)\n  Total time   : {:.2} ms (direct {:.2} ms, wrapper {:.2} ms, cold {:.2} ms, max {:.2} ms)\n",
             if l.telemetry_enabled { "on" } else { "off" },
             l.total_queries,
             direct_q,
             l.shim_queries,
             l.warm_hits,
-            l.cold_builds,
+            cold_disp,
             l.worktree_pool_hits,
             l.cmd_outline,
+            l.cmd_files,
             l.cmd_def,
             l.miss_def,
             l.cmd_refs,
@@ -1818,12 +1842,12 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                             k += 1;
                             continue;
                         }
-                        "--impls" | "-i" => {
+                        "--impls" => {
                             impls_only = true;
                             k += 1;
                             continue;
                         }
-                        "--ignore-case" => {
+                        "-i" | "--ignore-case" => {
                             ignore_case = true;
                             k += 1;
                             continue;
@@ -2370,6 +2394,11 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
             };
             let specs_refs: Vec<&str> = owned_specs.iter().map(String::as_str).collect();
             let specs = specs_refs.as_slice();
+            if specs.is_empty() {
+                maybe_record_cli_error_detail(CliErrCategory::Arg, "missing-arg");
+                eprintln!("zmap slice: empty selector in slice specification");
+                return 2;
+            }
             if trailing_path.is_none() && file_opt.is_none() {
                 if let Some(d) = dir_from_abs_file_spec(&work_dir, specs[0]) {
                     target_dir = d;
@@ -2539,7 +2568,7 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
                 est_raw = scoped_bytes.clamp(1024, 131_072);
                 Ok((out, true))
             });
-            finish_query(res, est_raw, true, t0, DirectCmd::Outline)
+            finish_query(res, est_raw, true, t0, DirectCmd::Files)
         }
         "index" | "build" | "warm" => {
             let target = sub_args

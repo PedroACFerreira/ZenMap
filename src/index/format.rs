@@ -16,7 +16,7 @@ use crate::{
 };
 
 pub const INDEX_MAGIC: &[u8; 8] = b"ZMAPIDX1";
-pub const INDEX_VERSION: u32 = 7;
+pub const INDEX_VERSION: u32 = 8;
 pub const PAGE_SIZE: usize = 4096;
 
 #[cfg(target_endian = "little")]

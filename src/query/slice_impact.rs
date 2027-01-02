@@ -367,6 +367,31 @@ pub(crate) fn looks_like_file_path(s: &str) -> bool {
     s.contains('/') || s.contains('\\') || Lang::from_path(Path::new(s)).is_some()
 }
 
+fn has_file_ext_for_stacktrace(s: &str) -> bool {
+    looks_like_file_path(s)
+        || Path::new(s).extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "cs" | "rb"
+                    | "kt"
+                    | "kts"
+                    | "swift"
+                    | "php"
+                    | "lua"
+                    | "scala"
+                    | "zig"
+                    | "toml"
+                    | "yaml"
+                    | "yml"
+                    | "json"
+                    | "md"
+                    | "mdx"
+                    | "sh"
+                    | "bash"
+            )
+        })
+}
+
 pub(crate) fn resolve_query_file_ids(
     ws_root: &Path,
     idx: &MappedIndex,
@@ -385,6 +410,20 @@ pub(crate) fn resolve_query_file_ids(
         && let Some(fid) = idx.find_exact_file_id(norm_clean)?
     {
         return Ok(vec![fid]);
+    }
+    // Never fuzzy-hijack an explicit path that already exists on disk (e.g. gitignored `gen/config.py`)!
+    let rh = sys::RootDirHandle::open(ws_root);
+    if let Some(wdc) = wd_clean
+        && !sys::is_invalid_rel_path(wdc)
+        && rh.stat_rel_nofollow(wdc).is_ok_and(|m| m.is_reg && !m.is_symlink)
+    {
+        return Ok(Vec::new());
+    }
+    if !norm_clean.is_empty()
+        && !sys::is_invalid_rel_path(norm_clean)
+        && rh.stat_rel_nofollow(norm_clean).is_ok_and(|m| m.is_reg && !m.is_symlink)
+    {
+        return Ok(Vec::new());
     }
     if !looks_like_file_path(raw) {
         return Ok(Vec::new());
@@ -758,7 +797,7 @@ pub(crate) fn run_impact_in_dir_budget(
         }
     }
 
-    let mut prod_files: Vec<(usize, &str)> = Vec::new();
+    let mut prod_file_depth: HashMap<String, usize> = HashMap::new();
     let mut test_files: HashSet<String> = HashSet::new();
     for (&fid, &d) in &file_depth {
         if d == 0 {
@@ -769,14 +808,30 @@ pub(crate) fn run_impact_in_dir_budget(
         if (df.flags & FILE_FLAG_TEST) != 0 {
             test_files.insert(p.to_string());
         } else {
-            prod_files.push((d, p));
+            prod_file_depth
+                .entry(p.to_string())
+                .and_modify(|prev| *prev = (*prev).min(d))
+                .or_insert(d);
         }
     }
-    for (_, p, _, _, is_test) in &caller_hits {
+    let seed_paths: HashSet<String> = seed_files
+        .iter()
+        .filter_map(|&sf| idx.file(sf).ok().and_then(|df| idx.str_span(df.path).ok()))
+        .map(str::to_string)
+        .collect();
+    for (hop, p, _, _, is_test) in &caller_hits {
         if *is_test {
             test_files.insert(p.clone());
+        } else if !seed_paths.contains(p.as_str()) {
+            let eff_hop = (*hop).max(1);
+            prod_file_depth
+                .entry(p.clone())
+                .and_modify(|prev| *prev = (*prev).min(eff_hop))
+                .or_insert(eff_hop);
         }
     }
+    let mut prod_files: Vec<(usize, String)> =
+        prod_file_depth.into_iter().map(|(p, d)| (d, p)).collect();
     prod_files.sort_unstable();
     let mut sorted_tests: Vec<String> = test_files.into_iter().collect();
     sorted_tests.sort_unstable();
@@ -922,6 +977,13 @@ fn parse_line_endpoint_ignoring_col(s: &str) -> Option<u32> {
 }
 
 pub(crate) fn parse_line_selector(sel: &str) -> Option<SliceLineSel> {
+    parse_line_selector_ext(sel, false)
+}
+
+pub(crate) fn parse_line_selector_ext(
+    sel: &str,
+    colon_pair_is_range: bool,
+) -> Option<SliceLineSel> {
     let t = sel.trim().trim_end_matches(':');
     if let Ok(n) = strip_line_prefix(t).parse::<u32>() {
         return Some(if n == 0 { SliceLineSel::ZeroInvalid } else { SliceLineSel::Single(n) });
@@ -957,15 +1019,37 @@ pub(crate) fn parse_line_selector(sel: &str) -> Option<SliceLineSel> {
         {
             return Some(if la == 0 {
                 SliceLineSel::ZeroInvalid
-            } else if lb == 0 || lb < la {
-                // `file:42:0` (0-indexed LSP column) or `file:120:15` (`line:col` where `col < line`)
-                SliceLineSel::Single(la)
+            } else if colon_pair_is_range || b_head.starts_with(['L', 'l']) {
+                // `<citing_code>` `start:end:file` or explicit `file:L12:L40`
+                if lb == 0 {
+                    SliceLineSel::ZeroInvalid
+                } else {
+                    SliceLineSel::Range(la, lb.max(la))
+                }
             } else {
-                SliceLineSel::Range(la, lb)
+                // Compiler / ripgrep / LSP `file:line:col` (`src/a.rs:12:40` -> line 12!)
+                let _ = lb;
+                SliceLineSel::Single(la)
             });
         }
     }
     None
+}
+
+fn is_citing_code_range_spec(spec: &str) -> bool {
+    if let Some(c1) = spec.find(':') {
+        let file_part = &spec[..c1];
+        let sel = spec[c1 + 1..].trim_start_matches(':');
+        if strip_line_prefix(file_part).parse::<u32>().is_ok()
+            && let Some(c2) = sel.find(':')
+        {
+            let mid = &sel[..c2];
+            let tail_file = &sel[c2 + 1..];
+            return strip_line_prefix(mid).parse::<u32>().is_ok()
+                && looks_like_file_path(tail_file);
+        }
+    }
+    false
 }
 
 pub fn parse_slice_spec(spec: &str) -> Option<(&str, &str)> {
@@ -1011,7 +1095,7 @@ pub fn parse_slice_spec(spec: &str) -> Option<(&str, &str)> {
         let file_part = &spec[..lp];
         let inner = &spec[lp + 1..spec.len() - 1];
         let line_tok = inner.split(',').next().unwrap_or(inner).trim();
-        if (looks_like_file_path(file_part) || file_part.contains('.'))
+        if has_file_ext_for_stacktrace(file_part)
             && strip_line_prefix(line_tok).parse::<u32>().is_ok()
         {
             return Some((file_part, line_tok));
@@ -2063,53 +2147,7 @@ fn try_resolve_in_file_fallback_slice(
         }
     }
 
-    // Tier 2B: partial word-subsequence / substring `DiskSym` match within narrow `fids` (`<= 8`)
-    if norm_q.len() >= 4 && fids.len() <= 8 {
-        let q_words = split_ident_words(q_name);
-        let mut best: Option<(u32, usize, i32)> = None;
-        for &fid in fids {
-            let df = idx.file(fid)?;
-            let rel_path = idx.str_span(df.path)?;
-            let syms = idx.file_syms(&df)?;
-            for (si, s) in syms.iter().enumerate() {
-                let s_name = strip_raw_ident(idx.str_span(s.name)?);
-                let Some(sub_sc) = ident_word_subseq_score(s_name, &q_words, &norm_q) else {
-                    continue;
-                };
-                let mut scope_bonus = 0i32;
-                if let Some(qs) = q_scope {
-                    let sc = strip_raw_ident(idx.str_span(s.scope)?);
-                    if sc == qs || norm_ident_alnum_lower(sc) == norm_ident_alnum_lower(qs) {
-                        scope_bonus = 1000;
-                    } else if sc.is_empty() && path_seg_match(rel_path, qs) {
-                        scope_bonus = 400;
-                    } else {
-                        continue;
-                    }
-                }
-                let score = s.rank_score as i32
-                    + sub_sc
-                    + scope_bonus
-                    + if (s.flags & SYM_FLAG_PROTOTYPE) == 0 { 10_000 } else { 0 };
-                if best.is_none_or(|(_, _, bs)| score > bs) {
-                    best = Some((fid, si, score));
-                }
-            }
-        }
-        if let Some((fid, si, _)) = best {
-            let df = idx.file(fid)?;
-            let syms = idx.file_syms(&df)?;
-            return Ok(InFileFallback::Hit {
-                fid,
-                matched_sym_idx: Some(si),
-                start_ln: syms[si].attr_start_line,
-                end_ln: syms[si].end_line,
-                explicit_line_req: None,
-            });
-        }
-    }
-
-    // Tiers 3-5: bounded on-disk inspection of `fids` (up to 32 scoped files)
+    // Tiers 3 & 4 BEFORE fuzzy substring match: exact member/variant or exact unindexed declaration!
     if fids.len() <= 32 {
         let mut src_buf = Vec::new();
         let mut line_offs = Vec::new();
@@ -2175,30 +2213,10 @@ fn try_resolve_in_file_fallback_slice(
                 }
             }
 
-            // Tier 4 & Tier 5: unindexed local/nested declaration, module variable/dict/prompt,
-            // or (when a single target file was explicitly requested) whole-word identifier context
-            let allow_occ = fids.len() == 1 && q_scope.is_none();
-            if let Some((s_ln, e_ln, hit_ln, is_decl)) =
-                find_unindexed_decl_or_ident_span(&src_buf, q_name, allow_occ)
+            // Tier 4: exact unindexed local/nested declaration or module variable/dict/prompt
+            if let Some((s_ln, e_ln, _, true)) =
+                find_unindexed_decl_or_ident_span(&src_buf, q_name, false)
             {
-                if !is_decl && let Some((si, span)) = enclosing_sym_at_line(syms, hit_ln) {
-                    if span <= 70 {
-                        return Ok(InFileFallback::Hit {
-                            fid,
-                            matched_sym_idx: Some(si),
-                            start_ln: syms[si].attr_start_line,
-                            end_ln: syms[si].end_line,
-                            explicit_line_req: None,
-                        });
-                    }
-                    return Ok(InFileFallback::Hit {
-                        fid,
-                        matched_sym_idx: Some(si),
-                        start_ln: s_ln,
-                        end_ln: e_ln,
-                        explicit_line_req: None,
-                    });
-                }
                 return Ok(InFileFallback::Hit {
                     fid,
                     matched_sym_idx: None,
@@ -2207,6 +2225,92 @@ fn try_resolve_in_file_fallback_slice(
                     explicit_line_req: None,
                 });
             }
+        }
+    }
+
+    // Tier 4B (formerly 2B): partial word-subsequence / substring `DiskSym` match within narrow `fids` (`<= 8`)
+    if norm_q.len() >= 4 && fids.len() <= 8 {
+        let q_words = split_ident_words(q_name);
+        let mut best: Option<(u32, usize, i32)> = None;
+        for &fid in fids {
+            let df = idx.file(fid)?;
+            let rel_path = idx.str_span(df.path)?;
+            let syms = idx.file_syms(&df)?;
+            for (si, s) in syms.iter().enumerate() {
+                let s_name = strip_raw_ident(idx.str_span(s.name)?);
+                let Some(sub_sc) = ident_word_subseq_score(s_name, &q_words, &norm_q) else {
+                    continue;
+                };
+                let mut scope_bonus = 0i32;
+                if let Some(qs) = q_scope {
+                    let sc = strip_raw_ident(idx.str_span(s.scope)?);
+                    if sc == qs || norm_ident_alnum_lower(sc) == norm_ident_alnum_lower(qs) {
+                        scope_bonus = 1000;
+                    } else if sc.is_empty() && path_seg_match(rel_path, qs) {
+                        scope_bonus = 400;
+                    } else {
+                        continue;
+                    }
+                }
+                let score = s.rank_score as i32
+                    + sub_sc
+                    + scope_bonus
+                    + if (s.flags & SYM_FLAG_PROTOTYPE) == 0 { 10_000 } else { 0 };
+                if best.is_none_or(|(_, _, bs)| score > bs) {
+                    best = Some((fid, si, score));
+                }
+            }
+        }
+        if let Some((fid, si, _)) = best {
+            let df = idx.file(fid)?;
+            let syms = idx.file_syms(&df)?;
+            return Ok(InFileFallback::Hit {
+                fid,
+                matched_sym_idx: Some(si),
+                start_ln: syms[si].attr_start_line,
+                end_ln: syms[si].end_line,
+                explicit_line_req: None,
+            });
+        }
+    }
+
+    // Tier 5: when a single target file was explicitly requested, whole-word identifier context
+    if fids.len() == 1 && q_scope.is_none() {
+        let mut src_buf = Vec::new();
+        let fid = fids[0];
+        let df = idx.file(fid)?;
+        let rel = idx.str_span(df.path)?;
+        if rh.read_rel_bounded_into(rel, MAX_SOURCE_FILE_BYTES, &mut src_buf).is_ok()
+            && !src_buf.is_empty()
+            && let Some((s_ln, e_ln, hit_ln, _)) =
+                find_unindexed_decl_or_ident_span(&src_buf, q_name, true)
+        {
+            let syms = idx.file_syms(&df)?;
+            if let Some((si, span)) = enclosing_sym_at_line(syms, hit_ln) {
+                if span <= 70 {
+                    return Ok(InFileFallback::Hit {
+                        fid,
+                        matched_sym_idx: Some(si),
+                        start_ln: syms[si].attr_start_line,
+                        end_ln: syms[si].end_line,
+                        explicit_line_req: None,
+                    });
+                }
+                return Ok(InFileFallback::Hit {
+                    fid,
+                    matched_sym_idx: Some(si),
+                    start_ln: s_ln,
+                    end_ln: e_ln,
+                    explicit_line_req: None,
+                });
+            }
+            return Ok(InFileFallback::Hit {
+                fid,
+                matched_sym_idx: None,
+                start_ln: s_ln,
+                end_ln: e_ln,
+                explicit_line_req: None,
+            });
         }
     }
 
@@ -2288,12 +2392,13 @@ pub(crate) fn run_slice_in_dir_budget_with_miss(
 
     let mut target_slice: Option<ResolvedSlice<'_>> = None;
 
+    let citing_range = is_citing_code_range_spec(spec);
     if let Some((raw_file, selector)) = parsed_spec {
         let fids = resolve_query_file_ids(&ws.root, idx, work_dir, raw_file)?;
         if !fids.is_empty() {
             let allow_line_sel = fids.len() == 1
                 || Lang::from_path(Path::new(raw_file.trim_end_matches('/'))).is_some();
-            match parse_line_selector(selector) {
+            match parse_line_selector_ext(selector, citing_range) {
                 Some(SliceLineSel::ZeroInvalid) => {
                     return Ok(slice_miss(json, SliceMissKind::OutOfBoundsLine));
                 }
@@ -2464,7 +2569,7 @@ pub(crate) fn run_slice_in_dir_budget_with_miss(
         } else if let Some(non_idx_rel) =
             resolve_existing_rel_path(&ws.root, &rh, work_dir, raw_file)
         {
-            match parse_line_selector(selector) {
+            match parse_line_selector_ext(selector, citing_range) {
                 Some(SliceLineSel::Range(la, lb)) => {
                     target_slice = Some(ResolvedSlice::NonIndexed {
                         rel_path: non_idx_rel,
@@ -2499,7 +2604,9 @@ pub(crate) fn run_slice_in_dir_budget_with_miss(
                     }
                 }
             }
-        } else if looks_like_file_path(raw_file) || parse_line_selector(selector).is_some() {
+        } else if looks_like_file_path(raw_file)
+            || parse_line_selector_ext(selector, citing_range).is_some()
+        {
             return Ok(slice_miss(json, SliceMissKind::MissingFile));
         }
     }

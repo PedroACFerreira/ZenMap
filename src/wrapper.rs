@@ -172,6 +172,9 @@ pub(crate) fn find_in_search_paths(
     let exe_name = |b: &str| -> String { format!("{b}{}", env::consts::EXE_SUFFIX) };
     if let Some(path_os) = env::var_os("PATH") {
         for dir in env::split_paths(&path_os) {
+            if dir.as_os_str().is_empty() || !dir.is_absolute() {
+                continue;
+            }
             for &b in bin_names {
                 let cand = dir.join(exe_name(b));
                 if accept(&cand) {
@@ -398,8 +401,8 @@ pub(crate) fn wire_tool_shims(install_dir: &Path) -> io::Result<Vec<String>> {
         let dst = install_dir.join(format!("{shim}{exe_sfx}"));
         let bak = install_dir.join(format!("{shim}{exe_sfx}.bak-pre-zmap"));
         if fs::symlink_metadata(&dst).is_ok() {
-            if !is_managed_shim_file(&dst, Some(&target_exe)) && fs::symlink_metadata(&bak).is_err()
-            {
+            if !is_managed_shim_file(&dst, Some(&target_exe)) {
+                let _ = fs::remove_file(&bak);
                 fs::rename(&dst, &bak)?;
             } else {
                 let _ = fs::remove_file(&dst);

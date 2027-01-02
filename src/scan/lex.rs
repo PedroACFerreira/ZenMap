@@ -277,7 +277,8 @@ fn skip_quoted_escaped_line(
             return len;
         }
         if src[i] == b'\\' {
-            i = (i + 2).min(len);
+            let bnl = backslash_nl_len(src, i);
+            i = if bnl > 0 { (i + bnl).min(len) } else { (i + 2).min(len) };
         } else if stop_nl && src[i] == b'\n' {
             return i;
         } else {
@@ -653,7 +654,8 @@ fn is_c_if_zero(cond: &[u8]) -> bool {
     let rest = s[1..].trim_ascii_start();
     rest.is_empty()
         || rest.starts_with(b"//")
-        || (rest.starts_with(b"/*")
+        || (rest.len() >= 4
+            && rest.starts_with(b"/*")
             && rest.ends_with(b"*/")
             && !rest[2..rest.len() - 2].windows(2).any(|w| w == b"*/"))
 }
@@ -765,7 +767,8 @@ pub(crate) fn tokenize(src: &[u8], lang: Lang, tier: SimdTier, out: &mut LexScra
 }
 
 fn tokenize_brace(src: &[u8], lang: Lang, tier: SimdTier, out: &mut LexScratch) {
-    let (mut i, len) = (0usize, src.len());
+    let mut i = if src.starts_with(b"\xEF\xBB\xBF") { 3usize } else { 0usize };
+    let len = src.len();
     let is_rust = lang == Lang::Rust;
     let is_c_like = matches!(lang, Lang::C | Lang::Cpp);
     let is_js_like = matches!(lang, Lang::TypeScript | Lang::Tsx | Lang::JavaScript);
@@ -1303,7 +1306,8 @@ fn skip_py_string(
 }
 
 fn tokenize_python(src: &[u8], tier: SimdTier, out: &mut LexScratch) {
-    let (mut i, len) = (0usize, src.len());
+    let mut i = if src.starts_with(b"\xEF\xBB\xBF") { 3usize } else { 0usize };
+    let len = src.len();
     out.indent_stack.push(0);
     let mut bol = true;
     let mut bracket_depth: u32 = 0;
@@ -1443,7 +1447,8 @@ fn tokenize_python(src: &[u8], tier: SimdTier, out: &mut LexScratch) {
 }
 
 fn tokenize_sql(src: &[u8], tier: SimdTier, out: &mut LexScratch) {
-    let (mut i, len) = (0usize, src.len());
+    let mut i = if src.starts_with(b"\xEF\xBB\xBF") { 3usize } else { 0usize };
+    let len = src.len();
     while i < len {
         let b = src[i];
         match b {

@@ -1857,8 +1857,9 @@ fn walk_workspace_inner(ws: &WorkspaceInfo, need_stamps: bool) -> io::Result<Wal
             let mut res: Vec<SubWalkPart> = Vec::with_capacity(handles.len() + 1);
             res.push(run_walk_worker());
             for h in handles {
-                if let Ok(p) = h.join() {
-                    res.push(p);
+                match h.join() {
+                    Ok(p) => res.push(p),
+                    Err(_) => res.push(Err(io::Error::other("workspace walk worker panicked"))),
                 }
             }
             res

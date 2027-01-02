@@ -436,22 +436,21 @@ fn test_verify_session_rejects_empty() {
         "re-export barrel file must appear in impacted_files at hop 1, got:\n{reexp_imp}"
     );
 
-    let code_sl = zenmap::cli::run_from_args(vec![
-        "zmap".into(),
-        "-C".into(),
-        non_git.to_string_lossy().into_owned(),
-        "slice".into(),
-        "sub/mod.rs:local_fn".into(),
-    ]);
-    assert_eq!(code_sl, 0, "non-Git `zmap -C <dir> slice sub/mod.rs:local_fn` must succeed");
-    let code_im = zenmap::cli::run_from_args(vec![
-        "zmap".into(),
-        "-C".into(),
-        non_git.to_string_lossy().into_owned(),
-        "impact".into(),
-        "sub/mod.rs".into(),
-    ]);
-    assert_eq!(code_im, 0, "non-Git `zmap -C <dir> impact sub/mod.rs` must succeed");
+    let sl_out = std::process::Command::new(env!("CARGO_BIN_EXE_zmap"))
+        .env("ZMAP_CACHE_DIR", &cache)
+        .args(["-C", non_git.to_str().unwrap(), "slice", "sub/mod.rs:local_fn"])
+        .output()
+        .unwrap();
+    assert!(
+        sl_out.status.success(),
+        "non-Git `zmap -C <dir> slice sub/mod.rs:local_fn` must succeed"
+    );
+    let im_out = std::process::Command::new(env!("CARGO_BIN_EXE_zmap"))
+        .env("ZMAP_CACHE_DIR", &cache)
+        .args(["-C", non_git.to_str().unwrap(), "impact", "sub/mod.rs"])
+        .output()
+        .unwrap();
+    assert!(im_out.status.success(), "non-Git `zmap -C <dir> impact sub/mod.rs` must succeed");
 
     // Monorepo `-C crates/b slice src/lib.rs:only_in_b`, TS overload body-over-prototype
     // on `file:sym`, `.mts` ESM resolution, and Rust `mod.rs` priority over `index.rs`!
@@ -768,4 +767,233 @@ fn v014_cpp_ctor_braces_typedefs_cjs_require_priv_hash_and_fixtures() {
     let (plus_sl, plus_ok) =
         run_slice(&opened.ws, &opened.index, "src/init.rs:1+1", false, false).unwrap();
     assert!(plus_ok && plus_sl.contains("GLOBAL_TABLE"));
+}
+
+#[test]
+fn v0115_grok5_scanner_and_query_regressions() {
+    let scratch = TestScratchDir::new("v0115_grok5");
+    let cache = scratch.path().join("cache");
+    let ws = scratch.path().join("poly_ws");
+    fs::create_dir_all(ws.join(".git/info")).unwrap();
+    fs::create_dir_all(ws.join("src/foo")).unwrap();
+    fs::create_dir_all(ws.join("src/foo-bar")).unwrap();
+    fs::create_dir_all(ws.join("gen")).unwrap();
+    fs::write(ws.join(".gitignore"), "gen/\n").unwrap();
+
+    // 1. C/C++ `#if 0 /*/` panic repro + CRLF backslash continuation + plain `~Widget()` destructor
+    fs::write(
+        ws.join("src/edge.cpp"),
+        "const char* MSG = \"hello \\\r\nworld\";\r\nclass Widget {\r\npublic:\r\n  Widget() {}\r\n  ~Widget() {}\r\n};\r\n#if 0\n/*/",
+    )
+    .unwrap();
+
+    // 2. Go unclosed `import (` panic repro + `interface{}` return type + `const (...)` trailing comment
+    fs::write(ws.join("src/broken_imp.go"), "package main\nimport (").unwrap();
+    fs::write(
+        ws.join("src/good.go"),
+        "\u{FEFF}package main\nconst (\n\tAlpha = 1 // comment\n\tBeta = 2\n)\nfunc MakeAny() interface{} { return Alpha }\n",
+    )
+    .unwrap();
+
+    // 3. Rust `Colon2` TypeRef, documented enum variants, `let x = x()`, `#[cfg(any(test, feature = "std"))]`, trait `--kind`
+    fs::write(
+        ws.join("src/foo.rs"),
+        "pub trait StorageEngine {\n    fn load(&self);\n}\npub enum Mode {\n    /// Documented variant\n    Fast,\n    #[allow(dead_code)]\n    Safe,\n}\npub mod api {\n    pub struct Payload;\n}\npub fn config() -> i32 { 7 }\n#[cfg(any(test, feature = \"std\"))]\npub fn prod_bridge(_p: api::Payload) -> i32 {\n    let config = config();\n    config\n}\n",
+    )
+    .unwrap();
+    fs::write(ws.join("src/foo/nested.rs"), "pub fn inside_foo_dir() -> i32 { 1 }\n").unwrap();
+    fs::write(ws.join("src/foo-bar/other.rs"), "pub fn inside_foobar() -> i32 { 2 }\n").unwrap();
+
+    // 4. Python UTF-8 BOM + `session = session()` + `re.match()` + imported callback passed by value
+    fs::write(ws.join("src/handlers.py"), "\u{FEFF}def on_event(ev):\n    return ev\n").unwrap();
+    fs::write(
+        ws.join("src/app.py"),
+        "from handlers import on_event\ndef session():\n    return 1\ndef boot(re, bus):\n    s = re.match('a', 'a')\n    session = session()\n    bus.register(on_event)\n    return (s, session)\n",
+    )
+    .unwrap();
+
+    // 5. TS `const enum`, UTF-8 `Café` scope for outline filter, field `name` vs `username_valid`
+    fs::write(
+        ws.join("src/types.ts"),
+        "export const enum TokenKind {\n  Ident = 1,\n}\nexport class Café {\n  brew(): number { return TokenKind.Ident; }\n}\nexport interface Account {\n  name: string;\n}\nexport function username_valid(u: string): boolean { return u.length > 0; }\n",
+    )
+    .unwrap();
+
+    // 6. Gitignored `gen/config.py` vs indexed `src/config.py`
+    fs::write(
+        ws.join("src/config.py"),
+        "REAL_SRC_CFG = 1\ndef load_cfg():\n    return REAL_SRC_CFG\n",
+    )
+    .unwrap();
+    fs::write(ws.join("gen/config.py"), "GENERATED_CFG_SENTINEL = 999\n").unwrap();
+
+    let opened = open_or_build_index_in(&ws, false, Some(&cache)).unwrap();
+
+    // C++ `~Widget`, CRLF string not eating `class Widget`, Go `MakeAny` & `Beta`, TS `TokenKind`
+    assert!(
+        run_def(&opened.index, "~Widget", false, false).unwrap().1,
+        "missing ~Widget destructor"
+    );
+    assert!(
+        run_def(&opened.index, "MakeAny", false, false).unwrap().1,
+        "UTF-8 BOM or interface{{}} broke Go MakeAny"
+    );
+    assert!(
+        run_def(&opened.index, "Beta", false, false).unwrap().1,
+        "Go const // comment ate Beta"
+    );
+    let (tk_def, tk_ok) = run_def(&opened.index, "TokenKind", true, false).unwrap();
+    assert!(tk_ok && tk_def.contains("\"kind\":\"enum\""), "TS const enum misparsed: {tk_def}");
+
+    // Rust `Colon2` TypeRef `api::Payload`, `let config = config()`, non-test `#[cfg(any(test, ...))]`, documented enum variant
+    let (pl_refs, pl_ok) = run_refs(
+        &opened.index,
+        &RefsOpts {
+            symbol: "api::Payload".into(),
+            callers_only: true,
+            impls_only: false,
+            no_tests: true,
+            json: false,
+        },
+        false,
+    )
+    .unwrap();
+    assert!(
+        pl_ok && pl_refs.contains("prod_bridge"),
+        "Colon2 TypeRef or #[cfg(any(test,...))] failed: {pl_refs}"
+    );
+
+    let (cfg_refs, cfg_ok) = run_refs(
+        &opened.index,
+        &RefsOpts {
+            symbol: "config".into(),
+            callers_only: true,
+            impls_only: false,
+            no_tests: true,
+            json: false,
+        },
+        false,
+    )
+    .unwrap();
+    assert!(
+        cfg_ok && cfg_refs.contains("prod_bridge"),
+        "let config = config() shadowed RHS call: {cfg_refs}"
+    );
+
+    // Python `session = session()`, `re.match()`, and imported callback `on_event` passed by value!
+    let (sess_refs, sess_ok) = run_refs(
+        &opened.index,
+        &RefsOpts {
+            symbol: "session".into(),
+            callers_only: true,
+            impls_only: false,
+            no_tests: false,
+            json: false,
+        },
+        false,
+    )
+    .unwrap();
+    assert!(
+        sess_ok && sess_refs.contains("boot"),
+        "session = session() shadowed RHS call: {sess_refs}"
+    );
+    let (m_refs, m_ok) = run_refs(
+        &opened.index,
+        &RefsOpts {
+            symbol: "match".into(),
+            callers_only: true,
+            impls_only: false,
+            no_tests: false,
+            json: false,
+        },
+        false,
+    )
+    .unwrap();
+    assert!(m_ok && m_refs.contains("boot"), "re.match() dropped as keyword: {m_refs}");
+
+    let cb_out = std::process::Command::new(env!("CARGO_BIN_EXE_zmap"))
+        .env("ZMAP_CACHE_DIR", &cache)
+        .current_dir(&ws)
+        .args(["refs", "on_event"])
+        .output()
+        .unwrap();
+    assert!(cb_out.status.success());
+    let cb_s = String::from_utf8_lossy(&cb_out.stdout);
+    assert!(
+        cb_s.contains("app.py:7") && cb_s.contains("boot"),
+        "imported callback value-ref missed: {cb_s}"
+    );
+
+    // `--kind trait` and UTF-8 `Café` outline selector (panic #3 repro!)
+    let trait_out = std::process::Command::new(env!("CARGO_BIN_EXE_zmap"))
+        .env("ZMAP_CACHE_DIR", &cache)
+        .current_dir(&ws)
+        .args(["def", "StorageEngine", "--kind", "trait"])
+        .output()
+        .unwrap();
+    assert!(trait_out.status.success(), "--kind trait missed SymKind::Trait");
+
+    let utf8_outline = std::process::Command::new(env!("CARGO_BIN_EXE_zmap"))
+        .env("ZMAP_CACHE_DIR", &cache)
+        .current_dir(&ws)
+        .args(["outline", "src/types.ts:ab"])
+        .output()
+        .unwrap();
+    assert_ne!(utf8_outline.status.code(), Some(101), "UTF-8 Café scope panicked!");
+
+    // `src/foo` directory scope when `src/foo.rs` and `src/foo-bar/` also exist!
+    let dir_outline = std::process::Command::new(env!("CARGO_BIN_EXE_zmap"))
+        .env("ZMAP_CACHE_DIR", &cache)
+        .current_dir(&ws)
+        .args(["outline", "src/foo"])
+        .output()
+        .unwrap();
+    assert!(dir_outline.status.success());
+    assert!(
+        String::from_utf8_lossy(&dir_outline.stdout).contains("inside_foo_dir"),
+        "src/foo.rs shadowed src/foo/ directory scope: {}",
+        String::from_utf8_lossy(&dir_outline.stdout)
+    );
+
+    // `file:12:40` (`Single(12)`) vs `<citing_code>` `1:4:src/foo.rs` (`Range(1, 4)`)
+    let col_sl = run_slice(&opened.ws, &opened.index, "src/foo.rs:2:40", false, false).unwrap();
+    assert!(
+        col_sl.1 && col_sl.0.contains("fn load") && !col_sl.0.contains("prod_bridge"),
+        "file:line:col treated col as end line: {}",
+        col_sl.0
+    );
+    let cite_sl = run_slice(&opened.ws, &opened.index, "1:3:src/foo.rs", false, false).unwrap();
+    assert!(cite_sl.1 && cite_sl.0.contains("StorageEngine"));
+
+    // Exact field `name` in `src/types.ts:name` beats substring `username_valid`!
+    let fld_sl = run_slice(&opened.ws, &opened.index, "src/types.ts:name", false, false).unwrap();
+    assert!(
+        fld_sl.1 && fld_sl.0.contains("interface Account"),
+        "substring username_valid hijacked exact field name: {}",
+        fld_sl.0
+    );
+
+    // Gitignored `gen/config.py:1-1` reads `gen/config.py`, NOT fuzzy `src/config.py`!
+    let gen_sl = run_slice(&opened.ws, &opened.index, "gen/config.py:1-1", false, false).unwrap();
+    assert!(
+        gen_sl.1 && gen_sl.0.contains("GENERATED_CFG_SENTINEL"),
+        "gen/config.py hijacked to src/config.py: {}",
+        gen_sl.0
+    );
+
+    // Non-Git workspace content pool reuse (`pool_hits > 0` on incremental edit!)
+    let non_git = scratch.path().join("plain_dir_pool");
+    fs::create_dir_all(non_git.join("src")).unwrap();
+    fs::write(non_git.join("src/a.rs"), "pub fn unchanged_fn() -> i32 { 1 }\n").unwrap();
+    fs::write(non_git.join("src/b.rs"), "pub fn mutable_fn() -> i32 { 2 }\n").unwrap();
+    let ng1 = open_or_build_index_in(&non_git, false, Some(&cache)).unwrap();
+    assert!(ng1.rebuilt);
+    fs::write(non_git.join("src/b.rs"), "pub fn mutable_fn() -> i32 { 3 }\n").unwrap();
+    let ng2 = open_or_build_index_in(&non_git, false, Some(&cache)).unwrap();
+    assert!(ng2.rebuilt);
+    assert!(
+        ng2.build_stats.as_ref().is_some_and(|b| b.pool_hits >= 1),
+        "expected non-Git pool reuse on unchanged src/a.rs, got {:?}",
+        ng2.build_stats
+    );
 }

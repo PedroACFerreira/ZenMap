@@ -253,15 +253,18 @@ pub(super) fn split_qualified_query(q: &str) -> (Option<&str>, &str) {
     (sc, nm)
 }
 
-pub(crate) fn parse_lang_mask(raw: &str) -> u64 {
+pub(crate) fn parse_lang_mask_strict(raw: &str) -> Option<u64> {
     use crate::model::Lang;
     const fn bit(l: Lang) -> u64 {
         1u64 << ((l as u8) & 63)
     }
     let mut acc = 0u64;
-    for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+    let mut saw_any = false;
+    for part in raw.split([',', '|']).map(str::trim).filter(|s| !s.is_empty()) {
+        saw_any = true;
         let low = part.to_ascii_lowercase();
         let m = match low.as_str() {
+            "all" | "*" => u64::MAX,
             "rs" | "rust" => bit(Lang::Rust),
             "ts" | "typescript" | "mts" | "cts" => bit(Lang::TypeScript) | bit(Lang::Tsx),
             "tsx" => bit(Lang::Tsx) | bit(Lang::TypeScript),
@@ -277,27 +280,21 @@ pub(crate) fn parse_lang_mask(raw: &str) -> u64 {
             "sol" | "solidity" => bit(Lang::Solidity),
             "sql" | "postgres" | "postgresql" | "sqlite" | "mysql" => bit(Lang::Sql),
             other => {
-                let ext = match other {
-                    "csharp" | "c#" => "cs",
-                    "ruby" => "rb",
-                    "kotlin" => "kt",
-                    "elixir" => "ex",
-                    "haskell" => "hs",
-                    "ocaml" => "ml",
-                    "shell" | "bash" | "zsh" => "sh",
-                    s => s.trim_start_matches('.'),
-                };
-                let probe = format!("x.{ext}");
+                let probe = format!("x.{}", other.trim_start_matches('.'));
                 Lang::from_path_bytes(probe.as_bytes()).map_or(0, bit)
             }
         };
         if m == 0 {
-            // Tolerate unrecognized language hints without failing the query
-            return u64::MAX;
+            return None;
         }
         acc |= m;
     }
-    if acc == 0 { u64::MAX } else { acc }
+    saw_any.then_some(acc)
+}
+
+#[allow(dead_code)]
+pub(crate) fn parse_lang_mask(raw: &str) -> u64 {
+    parse_lang_mask_strict(raw).unwrap_or(u64::MAX)
 }
 
 #[inline]
@@ -322,31 +319,42 @@ pub(crate) fn parse_kind_mask(raw: &str) -> Option<u32> {
                 (1u32 << (SymKind::Function as u8))
                     | (1u32 << (SymKind::Method as u8))
                     | (1u32 << (SymKind::Constructor as u8))
+                    | (1u32 << (SymKind::Macro as u8))
+                    | (1u32 << (SymKind::Endpoint as u8))
             }
-            "struct" | "structs" | "record" | "records" | "union" => {
-                1u32 << (SymKind::Struct as u8)
+            "struct" | "structs" | "record" | "records" | "union" | "unions" => {
+                (1u32 << (SymKind::Struct as u8)) | (1u32 << (SymKind::Union as u8))
             }
-            "class" | "classes" | "contract" | "contracts" => 1u32 << (SymKind::Class as u8),
+            "class" | "classes" | "contract" | "contracts" => {
+                (1u32 << (SymKind::Class as u8)) | (1u32 << (SymKind::Contract as u8))
+            }
             "enum" | "enums" => 1u32 << (SymKind::Enum as u8),
-            "interface" | "interfaces" | "trait" | "traits" | "concept" => {
-                1u32 << (SymKind::Interface as u8)
+            "interface" | "interfaces" | "trait" | "traits" | "concept" | "concepts" => {
+                (1u32 << (SymKind::Interface as u8)) | (1u32 << (SymKind::Trait as u8))
             }
             "type" | "types" | "alias" | "typedef" => {
                 (1u32 << (SymKind::TypeAlias as u8))
                     | (1u32 << (SymKind::Struct as u8))
+                    | (1u32 << (SymKind::Union as u8))
                     | (1u32 << (SymKind::Class as u8))
+                    | (1u32 << (SymKind::Contract as u8))
                     | (1u32 << (SymKind::Enum as u8))
                     | (1u32 << (SymKind::Interface as u8))
+                    | (1u32 << (SymKind::Trait as u8))
             }
             "typealias" | "type-alias" | "type_alias" => 1u32 << (SymKind::TypeAlias as u8),
-            "const" | "consts" | "constant" | "constants" | "static" | "var" => {
-                1u32 << (SymKind::Constant as u8)
-            }
+            "const" | "consts" | "constant" | "constants" | "static" | "var" | "field"
+            | "fields" => (1u32 << (SymKind::Constant as u8)) | (1u32 << (SymKind::Field as u8)),
             "mod" | "mods" | "module" | "modules" | "namespace" | "pkg" | "package" => {
                 1u32 << (SymKind::Module as u8)
             }
-            "event" | "events" => 1u32 << (SymKind::Event as u8),
-            "modifier" | "modifiers" | "macro" | "macros" => 1u32 << (SymKind::Modifier as u8),
+            "event" | "events" | "error" | "errors" => {
+                (1u32 << (SymKind::Event as u8)) | (1u32 << (SymKind::ErrorDef as u8))
+            }
+            "modifier" | "modifiers" | "macro" | "macros" => {
+                (1u32 << (SymKind::Modifier as u8)) | (1u32 << (SymKind::Macro as u8))
+            }
+            "endpoint" | "endpoints" | "route" | "routes" => 1u32 << (SymKind::Endpoint as u8),
             "table" | "tables" | "view" | "views" => 1u32 << (SymKind::Table as u8),
             "all" | "*" => u32::MAX,
             _ => return None,
@@ -374,12 +382,20 @@ pub(super) fn index_has_scope_prefix(
     idx: &MappedIndex,
     scope_norm: &str,
 ) -> Result<bool, IndexCorruptError> {
+    let clean = scope_norm.trim_matches('/');
+    if clean.is_empty() {
+        return Ok(idx.trailer.files.count > 0);
+    }
+    if idx.find_exact_file_id(clean)?.is_some() {
+        return Ok(true);
+    }
+    let dir_pfx = format!("{clean}/");
     let total_files = idx.trailer.files.count as usize;
     let (mut lo, mut hi) = (0usize, total_files);
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         let df_mid = idx.file(mid as u32)?;
-        if idx.str_span(df_mid.path)? < scope_norm {
+        if idx.str_span(df_mid.path)? < dir_pfx.as_str() {
             lo = mid + 1;
         } else {
             hi = mid;
@@ -389,7 +405,7 @@ pub(super) fn index_has_scope_prefix(
         return Ok(false);
     }
     let rel = idx.str_span(idx.file(lo as u32)?.path)?;
-    Ok(rel == scope_norm || rel.strip_prefix(scope_norm).is_some_and(|r| r.starts_with('/')))
+    Ok(rel.starts_with(&dir_pfx))
 }
 
 #[derive(Clone, Debug)]
@@ -411,6 +427,27 @@ fn str_eq_opt_case(a: &str, b: &str, ignore_case: bool) -> bool {
     if ignore_case { a.eq_ignore_ascii_case(b) } else { a == b }
 }
 
+#[inline]
+fn bytes_eq_opt_case(a: &[u8], b: &[u8], ignore_case: bool) -> bool {
+    if ignore_case { a.eq_ignore_ascii_case(b) } else { a == b }
+}
+
+#[inline]
+fn scope_ends_with_seg(sc: &str, seg: &str, ignore_case: bool) -> bool {
+    let (sb, qb) = (sc.as_bytes(), seg.as_bytes());
+    sb.len() > qb.len()
+        && bytes_eq_opt_case(&sb[sb.len() - qb.len()..], qb, ignore_case)
+        && (sb[..sb.len() - qb.len()].ends_with(b"::") || sb[..sb.len() - qb.len()].ends_with(b"."))
+}
+
+#[inline]
+fn scope_starts_with_seg(sc: &str, seg: &str, ignore_case: bool) -> bool {
+    let (sb, qb) = (sc.as_bytes(), seg.as_bytes());
+    sb.len() > qb.len()
+        && bytes_eq_opt_case(&sb[..qb.len()], qb, ignore_case)
+        && (sb[qb.len()..].starts_with(b"::") || sb[qb.len()..].starts_with(b"."))
+}
+
 fn outline_sym_matches_filter(
     raw_name: &str,
     raw_scope: &str,
@@ -427,22 +464,12 @@ fn outline_sym_matches_filter(
                 if !str_eq_opt_case(nm, name, *ignore_case) {
                     return false;
                 }
-                str_eq_opt_case(sc, qs, *ignore_case)
-                    || (sc.len() > qs.len()
-                        && str_eq_opt_case(&sc[sc.len() - qs.len()..], qs, *ignore_case)
-                        && (sc[..sc.len() - qs.len()].ends_with("::")
-                            || sc[..sc.len() - qs.len()].ends_with('.')))
+                str_eq_opt_case(sc, qs, *ignore_case) || scope_ends_with_seg(sc, qs, *ignore_case)
             } else {
                 str_eq_opt_case(nm, name, *ignore_case)
                     || str_eq_opt_case(sc, name, *ignore_case)
-                    || (sc.len() > name.len()
-                        && str_eq_opt_case(&sc[sc.len() - name.len()..], name, *ignore_case)
-                        && (sc[..sc.len() - name.len()].ends_with("::")
-                            || sc[..sc.len() - name.len()].ends_with('.')))
-                    || (sc.len() > name.len()
-                        && str_eq_opt_case(&sc[..name.len()], name, *ignore_case)
-                        && (sc[name.len()..].starts_with("::")
-                            || sc[name.len()..].starts_with('.')))
+                    || scope_ends_with_seg(sc, name, *ignore_case)
+                    || scope_starts_with_seg(sc, name, *ignore_case)
             }
         }
     }
@@ -1335,6 +1362,7 @@ pub(crate) fn run_outline_with_plan(
 
 // ==================== 2. DEF ====================
 
+#[derive(Clone, Copy)]
 pub struct DefMatch {
     pub sym_id: u32,
     pub sym: DiskSym,
@@ -1354,15 +1382,80 @@ pub(crate) fn find_ranked_defs_ext(
     query: &str,
     ignore_case: bool,
 ) -> Result<Vec<DefMatch>, IndexCorruptError> {
+    find_ranked_defs_filtered(idx, query, ignore_case, false, false, u64::MAX, u32::MAX)
+}
+
+pub(crate) fn find_ranked_defs_filtered(
+    idx: &MappedIndex,
+    query: &str,
+    ignore_case: bool,
+    no_tests: bool,
+    exported_only: bool,
+    lang_mask: u64,
+    kind_mask: u32,
+) -> Result<Vec<DefMatch>, IndexCorruptError> {
     let (path_opt, qual_opt, base_name) = parse_qualified_or_path_query(query);
+    let score_ids = |ids: &[u32]| -> Result<Vec<DefMatch>, IndexCorruptError> {
+        let mut out = Vec::with_capacity(ids.len());
+        for &sid in ids {
+            let sym = idx.sym(sid)?;
+            let file = idx.file(sym.file_id)?;
+            if !file_matches_lang(&file, lang_mask)
+                || !sym_matches_kind(&sym, kind_mask)
+                || (exported_only && (sym.flags & SYM_FLAG_EXPORTED) == 0)
+                || (no_tests
+                    && ((sym.flags & SYM_FLAG_TEST) != 0 || (file.flags & FILE_FLAG_TEST) != 0))
+            {
+                continue;
+            }
+            let scope = strip_raw_ident(idx.str_span(sym.scope)?);
+            let path = idx.str_span(file.path)?;
+            if let Some(pf) = path_opt
+                && !path_matches_filter(path, pf)
+            {
+                continue;
+            }
+            let mut score = sym.rank_score as i32;
+            if strip_raw_ident(idx.str_span(sym.name)?) == base_name {
+                score += 60;
+            }
+            if path_opt.is_some() {
+                score += 1000;
+            }
+            if let Some(q) = qual_opt {
+                if scope == q {
+                    score += 1000;
+                } else if scope.eq_ignore_ascii_case(q)
+                    || (scope.is_empty() && path_seg_match(path, q))
+                {
+                    score += 400;
+                } else {
+                    continue;
+                }
+            }
+            if (sym.flags & SYM_FLAG_REEXPORT) != 0 {
+                score -= 200;
+            }
+            if (sym.flags & SYM_FLAG_PROTOTYPE) != 0 {
+                score -= 180;
+            }
+            if (sym.flags & SYM_FLAG_TEST) != 0 {
+                score -= 250;
+            }
+            out.push(DefMatch { sym_id: sid, sym, file, score });
+        }
+        Ok(out)
+    };
+
     let mut ids = Vec::with_capacity(8);
+    let mut matches = Vec::new();
     if !ignore_case {
         idx.lookup_syms_by_name(base_name, &mut ids)?;
+        matches = score_ids(&ids)?;
     }
-    // Zero-cost-on-hit case-insensitive fallback when exact hash lookup finds 0 symbols
-    // (or when `-i` / `--ignore-case` was explicitly requested).
-    if (ignore_case || ids.is_empty()) && !base_name.is_empty() {
+    if (ignore_case || matches.is_empty()) && !base_name.is_empty() {
         let total_syms = idx.sym_count();
+        ids.clear();
         for sid in 0..total_syms {
             let s = idx.sym(sid)?;
             let s_name = strip_raw_ident(idx.str_span(s.name)?);
@@ -1370,10 +1463,11 @@ pub(crate) fn find_ranked_defs_ext(
                 ids.push(sid);
             }
         }
-        // Zero-I/O `_` / `snake_case` <-> `camelCase` fallback when exact + case-insensitive miss!
-        if ids.is_empty() {
+        matches = score_ids(&ids)?;
+        if matches.is_empty() {
             let norm_q = norm_ident_alnum_lower(base_name);
             if norm_q.len() >= 3 {
+                ids.clear();
                 for sid in 0..total_syms {
                     let s = idx.sym(sid)?;
                     let s_name = strip_raw_ident(idx.str_span(s.name)?);
@@ -1381,12 +1475,12 @@ pub(crate) fn find_ranked_defs_ext(
                         ids.push(sid);
                     }
                 }
+                matches = score_ids(&ids)?;
             }
-            // Multi-word exact-token-subsequence fallback (`KgWriter` -> `KgWriterAgent`,
-            // `build_prompt` -> `_build_system_prompt`) when exact/normalized found 0 hits!
-            if ids.is_empty() && qual_opt.is_none() && norm_q.len() >= 6 {
+            if matches.is_empty() && qual_opt.is_none() && norm_q.len() >= 6 {
                 let q_words = split_ident_words(base_name);
                 if q_words.len() >= 2 {
+                    ids.clear();
                     for sid in 0..total_syms {
                         let s = idx.sym(sid)?;
                         let s_name = strip_raw_ident(idx.str_span(s.name)?);
@@ -1410,52 +1504,12 @@ pub(crate) fn find_ranked_defs_ext(
                             ids.push(sid);
                         }
                     }
+                    matches = score_ids(&ids)?;
                 }
             }
         }
     }
 
-    let mut matches = Vec::with_capacity(ids.len());
-    for sid in ids {
-        let sym = idx.sym(sid)?;
-        let file = idx.file(sym.file_id)?;
-        let scope = strip_raw_ident(idx.str_span(sym.scope)?);
-        let path = idx.str_span(file.path)?;
-
-        if let Some(pf) = path_opt
-            && !path_matches_filter(path, pf)
-        {
-            continue;
-        }
-
-        let mut score = sym.rank_score as i32;
-        if strip_raw_ident(idx.str_span(sym.name)?) == base_name {
-            score += 60;
-        }
-        if path_opt.is_some() {
-            score += 1000;
-        }
-        if let Some(q) = qual_opt {
-            if scope == q {
-                score += 1000;
-            } else if scope.eq_ignore_ascii_case(q) || (scope.is_empty() && path_seg_match(path, q))
-            {
-                score += 400;
-            } else {
-                continue;
-            }
-        }
-        if (sym.flags & SYM_FLAG_REEXPORT) != 0 {
-            score -= 200;
-        }
-        if (sym.flags & SYM_FLAG_PROTOTYPE) != 0 {
-            score -= 180;
-        }
-        if (sym.flags & SYM_FLAG_TEST) != 0 {
-            score -= 250;
-        }
-        matches.push(DefMatch { sym_id: sid, sym, file, score });
-    }
     matches.sort_unstable_by(|a, b| {
         b.score
             .cmp(&a.score)
@@ -1529,16 +1583,15 @@ pub(crate) fn run_def_filtered_budget(
     json: bool,
     tty: bool,
 ) -> Result<(String, bool), IndexCorruptError> {
-    let mut defs = find_ranked_defs_ext(idx, symbol, ignore_case)?;
-    if no_tests || exported_only || lang_mask != u64::MAX || kind_mask != u32::MAX {
-        defs.retain(|d| {
-            file_matches_lang(&d.file, lang_mask)
-                && sym_matches_kind(&d.sym, kind_mask)
-                && (!exported_only || (d.sym.flags & SYM_FLAG_EXPORTED) != 0)
-                && (!no_tests
-                    || ((d.sym.flags & SYM_FLAG_TEST) == 0 && (d.file.flags & FILE_FLAG_TEST) == 0))
-        });
-    }
+    let mut defs = find_ranked_defs_filtered(
+        idx,
+        symbol,
+        ignore_case,
+        no_tests,
+        exported_only,
+        lang_mask,
+        kind_mask,
+    )?;
     if let Some(lim) = limit {
         defs.truncate(lim);
     }
@@ -2100,22 +2153,28 @@ pub(crate) fn run_refs_with_site_filter_budget_ws(
     tty: bool,
 ) -> Result<(String, bool, bool), IndexCorruptError> {
     let (path_opt, qual_opt, base_name) = parse_qualified_or_path_query(&opts.symbol);
-    let mut defs = find_ranked_defs_ext(idx, &opts.symbol, ignore_case)?;
+    let mut all_defs = find_ranked_defs_ext(idx, &opts.symbol, ignore_case)?;
     if lang_mask != u64::MAX {
-        defs.retain(|d| file_matches_lang(&d.file, lang_mask));
+        all_defs.retain(|d| file_matches_lang(&d.file, lang_mask));
     }
     let filter_ref_sites_by_path: Option<&str> = if let Some(sf) = site_filter {
         Some(sf)
-    } else if defs.is_empty() {
+    } else if all_defs.is_empty() {
         path_opt
     } else {
         None
     };
-    if let Some(sf) = site_filter {
-        defs.retain(|d| idx.str_span(d.file.path).is_ok_and(|p| path_matches_filter(p, sf)));
-    }
+    let defs: Vec<DefMatch> = if let Some(sf) = site_filter {
+        all_defs
+            .iter()
+            .filter(|d| idx.str_span(d.file.path).is_ok_and(|p| path_matches_filter(p, sf)))
+            .cloned()
+            .collect()
+    } else {
+        all_defs.clone()
+    };
     let path_exists_when_empty = if let Some(pf) = path_opt
-        && defs.is_empty()
+        && all_defs.is_empty()
     {
         let mut any_file = false;
         for df in idx.all_files()? {
@@ -2134,10 +2193,10 @@ pub(crate) fn run_refs_with_site_filter_budget_ws(
         if !ignore_case {
             idx.lookup_refs_by_name(base_name, &mut ref_ids)?;
             // If exact ref lookup found 0 hits, check all distinct canonical symbol names
-            // resolved in `defs` (e.g. `zmap refs mappedindex` -> `MappedIndex`, `_eval_claim`).
+            // resolved in `all_defs` (e.g. `zmap refs mappedindex` -> `MappedIndex`, `_eval_claim`).
             if ref_ids.is_empty() {
                 let mut seen_canon: Vec<&str> = Vec::new();
-                for d in &defs {
+                for d in &all_defs {
                     let canon = strip_raw_ident(idx.str_span(d.sym.name)?);
                     if canon != base_name && !seen_canon.contains(&canon) {
                         seen_canon.push(canon);
@@ -2168,7 +2227,10 @@ pub(crate) fn run_refs_with_site_filter_budget_ws(
                         }
                     }
                 }
-                if ref_ids.is_empty() && defs.is_empty() && qual_opt.is_none() && norm_q.len() >= 6
+                if ref_ids.is_empty()
+                    && all_defs.is_empty()
+                    && qual_opt.is_none()
+                    && norm_q.len() >= 6
                 {
                     let q_words = split_ident_words(base_name);
                     if q_words.len() >= 2 {
@@ -2203,11 +2265,11 @@ pub(crate) fn run_refs_with_site_filter_budget_ws(
 
     let inferred_scope: Option<String> = if let Some(q) = qual_opt {
         Some(q.to_string())
-    } else if path_opt.is_some() && !defs.is_empty() {
-        let first_sc = strip_raw_ident(idx.str_span(defs[0].sym.scope)?);
+    } else if path_opt.is_some() && !all_defs.is_empty() {
+        let first_sc = strip_raw_ident(idx.str_span(all_defs[0].sym.scope)?);
         let mut uniform = !first_sc.is_empty();
-        for d in &defs[1..] {
-            if strip_raw_ident(idx.str_span(d.sym.scope)?) != first_sc {
+        for d in &all_defs[1..] {
+            if !strip_raw_ident(idx.str_span(d.sym.scope)?).eq_ignore_ascii_case(first_sc) {
                 uniform = false;
                 break;
             }
@@ -2311,8 +2373,13 @@ pub(crate) fn run_refs_with_site_filter_budget_ws(
     let show_impls = !any_filter || opts.impls_only;
     let show_callers = !any_filter || opts.callers_only;
 
-    // Zero-cost-on-hit SIMD-lexer fallback when `DiskSym` + `DiskRef` have 0 matching refs
-    // (fields, enum variants, module dicts/vars, or functions/callbacks passed without `()`).
+    let has_non_import_callers = callers_prod.iter().any(|r| r.kind != RefKind::Import)
+        || (!opts.no_tests && callers_test.iter().any(|r| r.kind != RefKind::Import));
+    let had_any_indexed_callers =
+        !callers_prod.is_empty() || (!opts.no_tests && !callers_test.is_empty());
+
+    // Zero-cost-on-hit SIMD-lexer fallback when `DiskSym` + `DiskRef` have 0 non-import refs
+    // (fields, enum variants, module dicts/vars, or imported functions/callbacks passed without `()`).
     if let Some(ws_info) = ws
         && path_exists_when_empty
         && (!opts.impls_only || opts.callers_only)
@@ -2320,10 +2387,9 @@ pub(crate) fn run_refs_with_site_filter_budget_ws(
         && limit != Some(0)
         && impls.is_empty()
         && reexports.is_empty()
-        && callers_prod.is_empty()
-        && (opts.no_tests || callers_test.is_empty())
-        && (defs.is_empty()
-            || defs.iter().all(|d| {
+        && !has_non_import_callers
+        && (all_defs.is_empty()
+            || all_defs.iter().all(|d| {
                 matches!(
                     d.sym.sym_kind(),
                     SymKind::Function
@@ -2347,9 +2413,10 @@ pub(crate) fn run_refs_with_site_filter_budget_ws(
             ignore_case,
             limit,
             token_budget,
-            &defs,
+            &all_defs,
             tty,
         )?
+        && (!had_any_indexed_callers || fb.1)
     {
         return Ok(fb);
     }
@@ -2361,7 +2428,8 @@ pub(crate) fn run_refs_with_site_filter_budget_ws(
                 || ((d.sym.flags & SYM_FLAG_TEST) == 0 && (d.file.flags & FILE_FLAG_TEST) == 0)
         })
         .collect();
-    let primary_def = visible_defs.first().copied().or_else(|| defs.first());
+    let primary_def =
+        visible_defs.first().copied().or_else(|| defs.first()).or_else(|| all_defs.first());
 
     let budget_item_cap = token_budget.map(|b| if b == 0 { 0 } else { (b / 12).max(1) });
     let eff_limit = match (limit, budget_item_cap) {

@@ -632,7 +632,8 @@ pub(in crate::scan) fn extract_c_cpp(ctx: &mut ExtractCtx<'_>) {
                     {
                         let name_tok = operator_idx.unwrap_or(op - 1);
                         let is_dtor = operator_idx.is_none()
-                            && op >= i + 2
+                            && op > i
+                            && op >= 2
                             && toks[op - 2].kind == TKind::Other
                             && toks[op - 2].slice(ctx.src) == b"~";
                         let base_fname = toks[name_tok].slice(ctx.src);
@@ -649,6 +650,7 @@ pub(in crate::scan) fn extract_c_cpp(ctx: &mut ExtractCtx<'_>) {
                             || is_dtor
                             || !is_non_call_keyword(ctx.lang, base_fname))
                             && (op >= i + 2
+                                || is_dtor
                                 || scopes.last().is_some_and(|sc| {
                                     sc.is_type_body && ctx.out.bytes_at(sc.name) == base_fname
                                 }))

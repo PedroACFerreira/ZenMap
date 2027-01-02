@@ -404,10 +404,8 @@ impl<'a> ExtractCtx<'a> {
             {
                 continue;
             }
-            // Skip `field: Type` / `param?: Type` declaration names (preserving `Mod::Type`).
-            let next_is_single_colon = k + 1 < n
-                && toks[k + 1].kind == TKind::Colon
-                && !(k + 2 < n && toks[k + 2].kind == TKind::Colon);
+            // Skip `field: Type` / `param?: Type` declaration names (`::` is lexed as `Colon2`).
+            let next_is_single_colon = k + 1 < n && toks[k + 1].kind == TKind::Colon;
             let next_is_opt_colon = k + 2 < n
                 && toks[k + 1].slice(self.src) == b"?"
                 && toks[k + 2].kind == TKind::Colon;
@@ -440,12 +438,11 @@ impl<'a> ExtractCtx<'a> {
             let (qual_b, extra_flags) =
                 if k >= 2 && toks[k - 1].kind == TKind::Dot && toks[k - 2].kind == TKind::Ident {
                     (toks[k - 2].slice(self.src), 0)
-                } else if k >= 3
-                    && toks[k - 1].kind == TKind::Colon
-                    && toks[k - 2].kind == TKind::Colon
-                    && toks[k - 3].kind == TKind::Ident
+                } else if k >= 2
+                    && toks[k - 1].kind == TKind::Colon2
+                    && toks[k - 2].kind == TKind::Ident
                 {
-                    (toks[k - 3].slice(self.src), REF_FLAG_STATIC_PATH)
+                    (toks[k - 2].slice(self.src), REF_FLAG_STATIC_PATH)
                 } else {
                     (&b""[..], 0)
                 };
@@ -870,7 +867,9 @@ pub(in crate::scan) fn emit_brace_enum_variants(
             break;
         }
         while k < end {
-            if toks[k].kind == TKind::Hash
+            if matches!(toks[k].kind, TKind::Doc | TKind::Preproc) {
+                k += 1;
+            } else if toks[k].kind == TKind::Hash
                 && k + 1 < end
                 && toks[k + 1].kind == TKind::LBrack
                 && let Some(cb) = ctx.lex.close_of(k + 1)
@@ -966,8 +965,51 @@ pub(in crate::scan) fn scan_stmt_calls(
     let toks = &ctx.lex.toks;
     let mut i = start_tok;
     let end = end_tok.min(toks.len());
+    let mut pending_local: Option<(u64, u32, u32)> = None;
+    let mut group_depth = 0u32;
     while i < end {
         let t = toks[i];
+        match t.kind {
+            TKind::LParen | TKind::LBrack | TKind::LBrace => group_depth += 1,
+            TKind::RParen | TKind::RBrack => group_depth = group_depth.saturating_sub(1),
+            TKind::RBrace => {
+                group_depth = group_depth.saturating_sub(1);
+                if let Some((h, base_d, _)) = pending_local
+                    && group_depth <= base_d
+                {
+                    locals.push(h);
+                    pending_local = None;
+                }
+            }
+            TKind::Semi => {
+                if let Some((h, base_d, _)) = pending_local
+                    && group_depth <= base_d
+                {
+                    locals.push(h);
+                    pending_local = None;
+                }
+            }
+            _ => {
+                if let Some((h, base_d, pln)) = pending_local
+                    && group_depth == base_d
+                    && ctx.line(t.off) > pln
+                    && i > start_tok
+                    && !matches!(
+                        toks[i - 1].kind,
+                        TKind::Eq
+                            | TKind::Dot
+                            | TKind::Colon2
+                            | TKind::Arrow
+                            | TKind::Comma
+                            | TKind::Colon
+                    )
+                    && !matches!(t.kind, TKind::Dot | TKind::Colon2 | TKind::Arrow)
+                {
+                    locals.push(h);
+                    pending_local = None;
+                }
+            }
+        }
         if t.kind == TKind::LAngle && matches!(ctx.lang, Lang::Tsx | Lang::JavaScript) {
             lang_ts_jvm::try_scan_jsx_opening_tag(ctx, i, end, enclosing_sym, in_test);
             i += 1;
@@ -1004,7 +1046,11 @@ pub(in crate::scan) fn scan_stmt_calls(
                     v += 1;
                 }
                 if v < end && toks[v].kind == TKind::Ident {
-                    locals.push(fnv1a_64(toks[v].slice(ctx.src)));
+                    let h = fnv1a_64(toks[v].slice(ctx.src));
+                    let ln = ctx.line(toks[v].off);
+                    if let Some((prev_h, _, _)) = pending_local.replace((h, group_depth, ln)) {
+                        locals.push(prev_h);
+                    }
                 }
                 i += 1;
                 continue;
@@ -1081,14 +1127,16 @@ pub(in crate::scan) fn scan_stmt_calls(
                 && (toks[after].kind == TKind::LParen
                     || (is_macro_bang
                         && matches!(toks[after].kind, TKind::LBrack | TKind::LBrace)));
+            let has_member_op = i >= 2
+                && ((toks[i - 1].kind == TKind::Dot && toks[i - 2].kind != TKind::Dot)
+                    || toks[i - 1].kind == TKind::Colon2
+                    || (toks[i - 1].kind == TKind::Arrow
+                        && (toks[i - 1].flags & TOK_FLAG_FAT_ARROW) == 0));
             if is_call
-                && ((t.flags & TOK_FLAG_RAW_IDENT) != 0 || !is_non_call_keyword(ctx.lang, ident))
+                && (has_member_op
+                    || (t.flags & TOK_FLAG_RAW_IDENT) != 0
+                    || !is_non_call_keyword(ctx.lang, ident))
             {
-                let has_member_op = i >= 2
-                    && ((toks[i - 1].kind == TKind::Dot && toks[i - 2].kind != TKind::Dot)
-                        || toks[i - 1].kind == TKind::Colon2
-                        || (toks[i - 1].kind == TKind::Arrow
-                            && (toks[i - 1].flags & TOK_FLAG_FAT_ARROW) == 0));
                 let mut self_buf = [0u8; 256];
                 let (qual, unshadowed_path, extra_ref_flags) = if has_member_op
                     && toks[i - 2].kind == TKind::Ident
@@ -1446,6 +1494,76 @@ fn trim_byte_quotes(mut b: &[u8]) -> &[u8] {
     }
 }
 
+fn eval_cfg_pred_is_test(
+    src: &[u8],
+    lex: &LexScratch,
+    start: usize,
+    end: usize,
+    depth: u8,
+) -> bool {
+    if depth > 8 || start >= end {
+        return false;
+    }
+    let toks = &lex.toks;
+    let mut s = start;
+    while s < end && toks[s].kind == TKind::Doc {
+        s += 1;
+    }
+    let mut e = end;
+    while e > s && matches!(toks[e - 1].kind, TKind::Doc | TKind::Comma) {
+        e -= 1;
+    }
+    if s >= e {
+        return false;
+    }
+    if s + 1 == e && toks[s].kind == TKind::Ident {
+        return matches!(toks[s].slice(src), b"test" | b"doctest");
+    }
+    if toks[s].kind == TKind::Ident
+        && s + 1 < e
+        && toks[s + 1].kind == TKind::LParen
+        && lex.close_of(s + 1) == Some(e - 1)
+    {
+        let op = toks[s].slice(src);
+        if op == b"not" {
+            return false;
+        }
+        if matches!(op, b"all" | b"any") {
+            let inner_s = s + 2;
+            let inner_e = e - 1;
+            let mut item_s = inner_s;
+            let mut cur = inner_s;
+            let mut saw_item = false;
+            let mut all_items_test = true;
+            while cur <= inner_e {
+                if cur < inner_e
+                    && matches!(toks[cur].kind, TKind::LParen | TKind::LBrack | TKind::LBrace)
+                    && let Some(cp) = lex.close_of(cur)
+                {
+                    cur = (cp + 1).min(inner_e);
+                    continue;
+                }
+                if cur == inner_e || toks[cur].kind == TKind::Comma {
+                    if item_s < cur {
+                        saw_item = true;
+                        let sub = eval_cfg_pred_is_test(src, lex, item_s, cur, depth + 1);
+                        if op == b"all" && sub {
+                            return true;
+                        }
+                        if op == b"any" && !sub {
+                            all_items_test = false;
+                        }
+                    }
+                    item_s = cur + 1;
+                }
+                cur += 1;
+            }
+            return op == b"any" && saw_item && all_items_test;
+        }
+    }
+    false
+}
+
 fn extract_rust_attr_meta(
     lex: &LexScratch,
     src: &[u8],
@@ -1460,35 +1578,12 @@ fn extract_rust_attr_meta(
     }
     let name = toks[open_b + 1].slice(src);
     if name == b"cfg" {
-        let mut not_closes = [0usize; 8];
-        let mut not_depth = 0usize;
-        let mut k = open_b + 2;
-        while k < close_b {
-            while not_depth > 0 && k > not_closes[not_depth.min(8) - 1] {
-                not_depth -= 1;
-            }
-            let tk = toks[k];
-            if tk.kind == TKind::Ident
-                && tk.slice(src) == b"not"
-                && k + 1 < close_b
-                && toks[k + 1].kind == TKind::LParen
-            {
-                let cp = lex.close_of(k + 1).unwrap_or(close_b);
-                if not_depth < 8 {
-                    not_closes[not_depth] = cp;
-                }
-                not_depth += 1;
-                k += 2;
-                continue;
-            }
-            if tk.kind == TKind::Ident && tk.slice(src) == b"test" {
-                let is_kv = (k > open_b + 2 && toks[k - 1].kind == TKind::Eq)
-                    || (k + 1 < close_b && toks[k + 1].kind == TKind::Eq);
-                if !is_kv && not_depth == 0 {
-                    meta.cfg_test = true;
-                }
-            }
-            k += 1;
+        if open_b + 2 < close_b
+            && toks[open_b + 2].kind == TKind::LParen
+            && let Some(cp) = lex.close_of(open_b + 2)
+            && eval_cfg_pred_is_test(src, lex, open_b + 3, cp.min(close_b), 0)
+        {
+            meta.cfg_test = true;
         }
     } else if matches!(name, b"get" | b"post" | b"put" | b"delete" | b"patch" | b"route") {
         for t in &toks[open_b + 2..close_b] {
@@ -2172,17 +2267,20 @@ fn extract_go(ctx: &mut ExtractCtx<'_>) {
                 match kw {
                     b"import" => {
                         if i + 1 < n && toks[i + 1].kind == TKind::LParen {
-                            let cp = ctx.lex.close_of(i + 1).unwrap_or(i + 1);
-                            for tk in &toks[i + 2..cp] {
-                                if tk.kind == TKind::Str {
-                                    let ms =
-                                        ctx.out.push_bytes(trim_byte_quotes(tk.slice(ctx.src)));
-                                    ctx.out
-                                        .imports
-                                        .push(ExtractedImport::new(ms, Span32::default()));
+                            if let Some(cp) = ctx.lex.close_of(i + 1) {
+                                for tk in &toks[i + 2..cp.min(n)] {
+                                    if tk.kind == TKind::Str {
+                                        let ms =
+                                            ctx.out.push_bytes(trim_byte_quotes(tk.slice(ctx.src)));
+                                        ctx.out
+                                            .imports
+                                            .push(ExtractedImport::new(ms, Span32::default()));
+                                    }
                                 }
+                                i = (cp + 1).min(n);
+                            } else {
+                                i = (i + 2).min(n);
                             }
-                            i = cp + 1;
                         } else {
                             let str_idx = if i + 1 < n && toks[i + 1].kind == TKind::Str {
                                 Some(i + 1)
@@ -2333,6 +2431,16 @@ fn extract_go(ctx: &mut ExtractCtx<'_>) {
                                 let q_ln = ctx.line(toks[q].off);
                                 if q_ln > base_ln && q > p && toks[q - 1].kind != TKind::Comma {
                                     break;
+                                }
+                                if toks[q].kind == TKind::Ident
+                                    && matches!(toks[q].slice(ctx.src), b"interface" | b"struct")
+                                    && q + 1 < lim
+                                    && toks[q + 1].kind == TKind::LBrace
+                                    && let Some(cb) = ctx.lex.close_of(q + 1)
+                                {
+                                    base_ln = ctx.line(toks[cb].off);
+                                    q = cb + 1;
+                                    continue;
                                 }
                                 if matches!(toks[q].kind, TKind::LParen | TKind::LBrack)
                                     && let Some(cp) = ctx.lex.close_of(q)
@@ -2504,6 +2612,10 @@ fn parse_go_value_spec(
     let mut eq_idx: Option<usize> = None;
     g += 1;
     while g < lim && toks[g].kind != TKind::Semi {
+        if toks[g].kind == TKind::Doc {
+            g += 1;
+            continue;
+        }
         let tok_ln = ctx.line(toks[g].off);
         if tok_ln > cur_ln && go_tok_inserts_semi(prev_tok, src) {
             break;

@@ -37,6 +37,7 @@ impl SliceMissKind {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum TelemetryKind {
     Outline,
+    Files,
     Def { found: bool, qualified: bool },
     Refs { found: bool, qualified: bool },
     Impact { found: bool },
@@ -63,6 +64,7 @@ impl TelemetryKind {
         !matches!(
             self,
             Self::Outline
+                | Self::Files
                 | Self::Def { .. }
                 | Self::Refs { .. }
                 | Self::Impact { .. }
@@ -121,6 +123,13 @@ pub struct StatsLedger {
     pub ag_fb_over_cap: u64,
     pub ag_fb_no_anchor: u64,
     pub ag_fb_flag: u64,
+    pub cmd_files: u64,
+    pub miss_slice_bare: u64,
+    pub cold_initial: u64,
+    pub cold_changed: u64,
+    pub cold_forced: u64,
+    pub queries_since_err: u64,
+    pub queries_since_miss: u64,
 }
 
 fn find_json_val<'a>(json: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
@@ -190,9 +199,8 @@ pub(crate) fn sanitize_cli_err_hint(raw_hint: &str) -> String {
         return "bad-flag".to_string();
     }
     match raw_hint {
-        "unknown-subcmd" | "missing-arg" | "bad-number" | "bad-kind" | "empty-scope" => {
-            raw_hint.to_string()
-        }
+        "unknown-subcmd" | "missing-arg" | "bad-number" | "bad-kind" | "bad-lang"
+        | "empty-scope" => raw_hint.to_string(),
         _ => "cli-error".to_string(),
     }
 }
@@ -218,7 +226,7 @@ fn format_ledger_json_inner(l: &StatsLedger, pad_to: Option<usize>) -> String {
     let mut s = String::with_capacity(pad_to.unwrap_or(960));
     let _ = write!(
         s,
-        "{{\"telemetry_enabled\":{},\"total_queries\":{},\"direct_queries\":{},\"shim_queries\":{},\"warm_hits\":{},\"cold_builds\":{},\"worktree_pool_hits\":{},\"est_tokens_emitted\":{},\"est_tokens_saved\":{},\"total_elapsed_us\":{},\"direct_elapsed_us\":{},\"shim_elapsed_us\":{},\"cold_build_elapsed_us\":{},\"max_elapsed_us\":{},\"cmd_outline\":{},\"cmd_def\":{},\"cmd_refs\":{},\"cmd_impact\":{},\"cmd_slice\":{},\"cli_errors\":{},\"cli_err_subcmd\":{},\"cli_err_flag\":{},\"cli_err_arg\":{},\"last_cli_err_hint\":\"{}\",\"miss_def\":{},\"miss_refs\":{},\"miss_impact\":{},\"miss_slice\":{},\"miss_slice_file\":{},\"miss_slice_sym\":{},\"miss_slice_line\":{},\"miss_qualified\":{},\"last_miss_hint\":\"{}\",\"shim_ctags\":{},\"shim_ctags_fb\":{},\"shim_readtags\":{},\"ag_narrowed_idx\":{},\"ag_narrowed_zrg\":{},\"ag_empty\":{},\"ag_small_files\":{},\"ag_fb_subcmd\":{},\"ag_fb_rewrite_cfg\":{},\"ag_fb_dollar_nolang\":{},\"ag_fb_over_cap\":{},\"ag_fb_no_anchor\":{},\"ag_fb_flag\":{}}}",
+        "{{\"telemetry_enabled\":{},\"total_queries\":{},\"direct_queries\":{},\"shim_queries\":{},\"warm_hits\":{},\"cold_builds\":{},\"worktree_pool_hits\":{},\"est_tokens_emitted\":{},\"est_tokens_saved\":{},\"total_elapsed_us\":{},\"direct_elapsed_us\":{},\"shim_elapsed_us\":{},\"cold_build_elapsed_us\":{},\"max_elapsed_us\":{},\"cmd_outline\":{},\"cmd_def\":{},\"cmd_refs\":{},\"cmd_impact\":{},\"cmd_slice\":{},\"cli_errors\":{},\"cli_err_subcmd\":{},\"cli_err_flag\":{},\"cli_err_arg\":{},\"last_cli_err_hint\":\"{}\",\"miss_def\":{},\"miss_refs\":{},\"miss_impact\":{},\"miss_slice\":{},\"miss_slice_file\":{},\"miss_slice_sym\":{},\"miss_slice_line\":{},\"miss_qualified\":{},\"last_miss_hint\":\"{}\",\"shim_ctags\":{},\"shim_ctags_fb\":{},\"shim_readtags\":{},\"ag_narrowed_idx\":{},\"ag_narrowed_zrg\":{},\"ag_empty\":{},\"ag_small_files\":{},\"ag_fb_subcmd\":{},\"ag_fb_rewrite_cfg\":{},\"ag_fb_dollar_nolang\":{},\"ag_fb_over_cap\":{},\"ag_fb_no_anchor\":{},\"ag_fb_flag\":{},\"cmd_files\":{},\"miss_slice_bare\":{},\"cold_initial\":{},\"cold_changed\":{},\"cold_forced\":{},\"queries_since_err\":{},\"queries_since_miss\":{}}}",
         l.telemetry_enabled,
         l.total_queries,
         direct_q,
@@ -265,6 +273,13 @@ fn format_ledger_json_inner(l: &StatsLedger, pad_to: Option<usize>) -> String {
         l.ag_fb_over_cap,
         l.ag_fb_no_anchor,
         l.ag_fb_flag,
+        l.cmd_files,
+        l.miss_slice_bare,
+        l.cold_initial,
+        l.cold_changed,
+        l.cold_forced,
+        l.queries_since_err,
+        l.queries_since_miss,
     );
     if let Some(target) = pad_to
         && s.len() + 1 < target
@@ -327,6 +342,13 @@ fn parse_ledger_bytes(raw: &[u8]) -> StatsLedger {
         ag_fb_over_cap: parse_u64_field(raw, b"ag_fb_over_cap"),
         ag_fb_no_anchor: parse_u64_field(raw, b"ag_fb_no_anchor"),
         ag_fb_flag: parse_u64_field(raw, b"ag_fb_flag"),
+        cmd_files: parse_u64_field(raw, b"cmd_files"),
+        miss_slice_bare: parse_u64_field(raw, b"miss_slice_bare"),
+        cold_initial: parse_u64_field(raw, b"cold_initial"),
+        cold_changed: parse_u64_field(raw, b"cold_changed"),
+        cold_forced: parse_u64_field(raw, b"cold_forced"),
+        queries_since_err: parse_u64_field(raw, b"queries_since_err"),
+        queries_since_miss: parse_u64_field(raw, b"queries_since_miss"),
     }
 }
 
@@ -390,6 +412,7 @@ pub(crate) fn maybe_record_cli_error_detail(cat: CliErrCategory, raw_hint: &str)
         maybe_record_query_inner(
             &dir,
             false,
+            None,
             0,
             0,
             0,
@@ -400,6 +423,7 @@ pub(crate) fn maybe_record_cli_error_detail(cat: CliErrCategory, raw_hint: &str)
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn maybe_record_query(
     dir: &Path,
     rebuilt: bool,
@@ -409,9 +433,34 @@ pub(crate) fn maybe_record_query(
     elapsed_us: u64,
     kind: TelemetryKind,
 ) {
+    let cause = rebuilt.then_some(crate::index::RebuildCause::Changed);
+    maybe_record_query_with_cause(
+        dir,
+        rebuilt,
+        cause,
+        pool_hits,
+        emitted_bytes,
+        est_raw_repo_bytes,
+        elapsed_us,
+        kind,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn maybe_record_query_with_cause(
+    dir: &Path,
+    rebuilt: bool,
+    rebuild_cause: Option<crate::index::RebuildCause>,
+    pool_hits: usize,
+    emitted_bytes: usize,
+    est_raw_repo_bytes: usize,
+    elapsed_us: u64,
+    kind: TelemetryKind,
+) {
     maybe_record_query_inner(
         dir,
         rebuilt,
+        rebuild_cause,
         pool_hits,
         emitted_bytes,
         est_raw_repo_bytes,
@@ -430,9 +479,11 @@ pub(crate) fn maybe_record_shim_query(
     kind: TelemetryKind,
 ) {
     if let Some(dir) = sys::cache_root_dir() {
+        let cause = rebuilt.then_some(crate::index::RebuildCause::Changed);
         maybe_record_query_inner(
             &dir,
             rebuilt,
+            cause,
             pool_hits,
             emitted_bytes,
             est_raw_repo_bytes,
@@ -447,6 +498,7 @@ pub(crate) fn maybe_record_shim_query(
 fn maybe_record_query_inner(
     dir: &Path,
     rebuilt: bool,
+    rebuild_cause: Option<crate::index::RebuildCause>,
     pool_hits: usize,
     emitted_bytes: usize,
     est_raw_repo_bytes: usize,
@@ -488,6 +540,7 @@ fn maybe_record_query_inner(
 
     if let TelemetryKind::CliError { cat } = kind {
         l.cli_errors = l.cli_errors.saturating_add(1);
+        l.queries_since_err = 0;
         match cat {
             CliErrCategory::Subcmd => l.cli_err_subcmd = l.cli_err_subcmd.saturating_add(1),
             CliErrCategory::Flag => l.cli_err_flag = l.cli_err_flag.saturating_add(1),
@@ -499,6 +552,7 @@ fn maybe_record_query_inner(
     } else {
         let is_shim = kind.is_shim();
         l.total_queries = l.total_queries.saturating_add(1);
+        l.queries_since_err = l.queries_since_err.saturating_add(1);
         if is_shim {
             l.shim_queries = l.shim_queries.saturating_add(1);
             l.shim_elapsed_us = l.shim_elapsed_us.saturating_add(elapsed_us);
@@ -508,6 +562,17 @@ fn maybe_record_query_inner(
         if rebuilt {
             l.cold_builds = l.cold_builds.saturating_add(1);
             l.cold_build_elapsed_us = l.cold_build_elapsed_us.saturating_add(elapsed_us);
+            match rebuild_cause {
+                Some(crate::index::RebuildCause::Initial) => {
+                    l.cold_initial = l.cold_initial.saturating_add(1);
+                }
+                Some(crate::index::RebuildCause::Forced) => {
+                    l.cold_forced = l.cold_forced.saturating_add(1);
+                }
+                Some(crate::index::RebuildCause::Changed) | None => {
+                    l.cold_changed = l.cold_changed.saturating_add(1);
+                }
+            }
         } else {
             l.warm_hits = l.warm_hits.saturating_add(1);
         }
@@ -522,11 +587,14 @@ fn maybe_record_query_inner(
             l.est_tokens_saved.saturating_add(raw_toks.saturating_sub(emitted_toks));
         l.total_elapsed_us = l.total_elapsed_us.saturating_add(elapsed_us);
 
+        let mut was_miss = false;
         match kind {
             TelemetryKind::Outline => l.cmd_outline = l.cmd_outline.saturating_add(1),
+            TelemetryKind::Files => l.cmd_files = l.cmd_files.saturating_add(1),
             TelemetryKind::Def { found, qualified } => {
                 l.cmd_def = l.cmd_def.saturating_add(1);
                 if !found {
+                    was_miss = true;
                     l.miss_def = l.miss_def.saturating_add(1);
                     if qualified {
                         l.miss_qualified = l.miss_qualified.saturating_add(1);
@@ -537,6 +605,7 @@ fn maybe_record_query_inner(
             TelemetryKind::Refs { found, qualified } => {
                 l.cmd_refs = l.cmd_refs.saturating_add(1);
                 if !found {
+                    was_miss = true;
                     l.miss_refs = l.miss_refs.saturating_add(1);
                     if qualified {
                         l.miss_qualified = l.miss_qualified.saturating_add(1);
@@ -548,6 +617,7 @@ fn maybe_record_query_inner(
             TelemetryKind::Impact { found } => {
                 l.cmd_impact = l.cmd_impact.saturating_add(1);
                 if !found {
+                    was_miss = true;
                     l.miss_impact = l.miss_impact.saturating_add(1);
                     l.last_miss_hint = "impact-miss".to_string();
                 }
@@ -555,14 +625,18 @@ fn maybe_record_query_inner(
             TelemetryKind::Slice { found, miss } => {
                 l.cmd_slice = l.cmd_slice.saturating_add(1);
                 if !found {
+                    was_miss = true;
                     l.miss_slice = l.miss_slice.saturating_add(1);
                     if let Some(mk) = miss {
                         match mk {
                             SliceMissKind::MissingFile => {
                                 l.miss_slice_file = l.miss_slice_file.saturating_add(1);
                             }
-                            SliceMissKind::MissingSymInFile | SliceMissKind::BareSym => {
+                            SliceMissKind::MissingSymInFile => {
                                 l.miss_slice_sym = l.miss_slice_sym.saturating_add(1);
+                            }
+                            SliceMissKind::BareSym => {
+                                l.miss_slice_bare = l.miss_slice_bare.saturating_add(1);
                             }
                             SliceMissKind::OutOfBoundsLine => {
                                 l.miss_slice_line = l.miss_slice_line.saturating_add(1);
@@ -570,6 +644,7 @@ fn maybe_record_query_inner(
                         }
                         l.last_miss_hint = mk.hint_tag().to_string();
                     } else {
+                        l.miss_slice_bare = l.miss_slice_bare.saturating_add(1);
                         l.last_miss_hint = "slice-bare-sym".to_string();
                     }
                 }
@@ -602,6 +677,11 @@ fn maybe_record_query_inner(
                 l.ag_fb_no_anchor = l.ag_fb_no_anchor.saturating_add(1)
             }
             TelemetryKind::ShimAstGrepFbFlag => l.ag_fb_flag = l.ag_fb_flag.saturating_add(1),
+        }
+        if was_miss {
+            l.queries_since_miss = 0;
+        } else {
+            l.queries_since_miss = l.queries_since_miss.saturating_add(1);
         }
     }
 
